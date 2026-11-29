@@ -85,27 +85,27 @@ class AudioEngine {
           if (typeof data.currentTime === 'number') this.currentTime = data.currentTime;
           if (typeof data.duration === 'number') this.duration = data.duration;
           this.timeUpdateCallbacks.forEach((cb) => cb(this.currentTime, this.duration));
-        });
+        }).catch(() => {});
 
         JtecAudioPlayerNative.addListener('playStateChange', (data: { isPlaying?: boolean }) => {
           if (typeof data.isPlaying === 'boolean') {
             this.isPlaying = data.isPlaying;
             this.playStateCallbacks.forEach((cb) => cb(this.isPlaying));
           }
-        });
+        }).catch(() => {});
 
         JtecAudioPlayerNative.addListener('ended', () => {
           this.isPlaying = false;
           this.playStateCallbacks.forEach((cb) => cb(false));
           this.endedCallbacks.forEach((cb) => cb());
-        });
+        }).catch(() => {});
 
         JtecAudioPlayerNative.addListener('error', (data: { message?: string }) => {
           this.isPlaying = false;
           this.playStateCallbacks.forEach((cb) => cb(false));
           const err = data.message || "JTEC MUSIC couldn't play this track on native Android.";
           this.errorCallbacks.forEach((cb) => cb(err));
-        });
+        }).catch(() => {});
 
         this.nativeListenersRegistered = true;
       } catch (e) {
@@ -415,39 +415,48 @@ class AudioEngine {
     this.currentSource = blobOrUrl;
 
     if (this.isNativeAndroid()) {
-      let base64Data = '';
-      if (blobOrUrl instanceof Blob) {
-        base64Data = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = reject;
-          reader.readAsDataURL(blobOrUrl);
-        });
-      } else if (typeof blobOrUrl === 'string' && blobOrUrl.startsWith('blob:')) {
-        try {
-          const res = await fetch(blobOrUrl);
-          const blob = await res.blob();
-          base64Data = await new Promise<string>((resolve, reject) => {
+      const readBlobAsDataUrl = async (blob: Blob): Promise<string> => {
+        if (typeof FileReader !== 'undefined') {
+          return new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result as string);
-            reader.onerror = reject;
+            reader.onerror = () => reject(reader.error || new Error('Failed to read audio blob'));
             reader.readAsDataURL(blob);
           });
-        } catch (e) {
-          console.warn('Failed to fetch blob url for native android:', e);
         }
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const mime = blob.type || 'audio/mpeg';
+        return `data:${mime};base64,${btoa(binary)}`;
+      };
+
+      let base64Data = '';
+      if (blobOrUrl instanceof Blob) {
+        base64Data = await readBlobAsDataUrl(blobOrUrl);
+      } else if (typeof blobOrUrl === 'string' && blobOrUrl.startsWith('blob:')) {
+        const res = await fetch(blobOrUrl);
+        if (!res.ok) {
+          throw new Error(`Failed to read local blob URL (${res.status})`);
+        }
+        const blob = await res.blob();
+        base64Data = await readBlobAsDataUrl(blob);
       }
 
       if (base64Data) {
         await JtecAudioPlayerNative.loadBase64Audio({ data: base64Data });
+      } else if (typeof blobOrUrl === 'string' && !blobOrUrl.startsWith('blob:')) {
+        await JtecAudioPlayerNative.loadSource({ url: blobOrUrl });
       } else {
-        await JtecAudioPlayerNative.loadSource({ url: blobOrUrl as string });
+        throw new Error('WebView blob URLs cannot be passed directly to ExoPlayer');
       }
 
       if (typeof initialPosition === 'number' && initialPosition > 0) {
         await JtecAudioPlayerNative.seek({ time: initialPosition });
       }
-      this.enforcePlaybackRateAndPitch();
       this.applyEffects(this.currentEffectsConfig);
       return;
     }
@@ -567,7 +576,11 @@ class AudioEngine {
   public setFadeMultiplier(multiplier: number): void {
     const clamped = Math.max(0, Math.min(1, multiplier));
     this.fadeMultiplier = clamped;
-    if (this.isNativeAndroid()) return;
+    if (this.isNativeAndroid()) {
+      const baseVol = typeof this.currentEffectsConfig.volume === 'number' ? this.currentEffectsConfig.volume : 1.0;
+      JtecAudioPlayerNative.setVolume({ volume: baseVol * clamped }).catch(() => {});
+      return;
+    }
 
     if (this.masterGain && this.audioCtx) {
       const now = this.audioCtx.currentTime;
@@ -628,10 +641,10 @@ class AudioEngine {
       JtecAudioPlayerNative.setEffects({
         playbackRate: this.isPartyModeActive ? this.partyDriftSpeed : speed,
         preservesPitch: this.isPartyModeActive ? true : preservesPitch,
-        reverbWet: config.reverbWet || 0,
-        echoWet: config.echoWet || 0,
-        bassGain: config.bassGain || 0,
-        trebleGain: config.trebleGain || 0,
+        reverbWet: this.isPartyModeActive ? 0 : (config.reverbWet || 0),
+        echoWet: this.isPartyModeActive ? 0 : (config.echoWet || 0),
+        bassGain: this.isPartyModeActive ? 0 : (config.bassGain || 0),
+        trebleGain: this.isPartyModeActive ? 0 : (config.trebleGain || 0),
       }).catch(() => {});
       JtecAudioPlayerNative.setVolume({
         volume: Math.max(0, Math.min(1, typeof config.volume === 'number' ? config.volume : 1.0)) * this.fadeMultiplier,
