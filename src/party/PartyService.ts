@@ -2631,7 +2631,7 @@ class PartyServiceClass {
     // Clear party media session and restore preserved normal metadata/state
     this.lastMediaSessionSignature = '';
     MediaSessionManager.registerPartyActionHandlers(null);
-    MediaSessionManager.clearPartyMediaSession().catch(() => {});
+    const clearMediaPromise = MediaSessionManager.clearPartyMediaSession().catch(() => {});
 
     // Clear sync tracking caches so stale messages or subsequent rooms cannot collide
     this.lastSeenSeqBySender.clear();
@@ -2682,6 +2682,7 @@ class PartyServiceClass {
 
     this.isIntentionalDisconnect = false;
     this.emitState();
+    await clearMediaPromise;
 
     if (activeChannel) {
       if (closePayload) {

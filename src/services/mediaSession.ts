@@ -869,6 +869,7 @@ export const MediaSessionManager = {
         album,
         artwork: [{ src: immediateCover, sizes: '512x512', type: 'image/jpeg' }],
       });
+      if (!partyMediaSessionActive || token !== partySessionToken) return;
       await MediaSession.setPlaybackState({
         playbackState: info.playing ? 'playing' : 'paused',
       });
@@ -878,7 +879,7 @@ export const MediaSessionManager = {
       const pos = typeof info.position === 'number' && isFinite(info.position) && info.position >= 0
         ? info.position
         : 0;
-      if (dur > 0) {
+      if (dur > 0 && partyMediaSessionActive && token === partySessionToken) {
         await MediaSession.setPositionState({
           duration: dur,
           position: Math.min(pos, dur),

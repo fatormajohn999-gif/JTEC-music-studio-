@@ -778,7 +778,9 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         if (targetIdx + 1 < mediaItems.size()) {
                             activePlayer.addMediaItems(targetIdx + 1, mediaItems.subList(targetIdx + 1, mediaItems.size()));
                         }
-                        activePlayer.replaceMediaItem(targetIdx, targetItem);
+                        if (!targetItem.equals(currentItem)) {
+                            activePlayer.replaceMediaItem(targetIdx, targetItem);
+                        }
                         lastNotifiedMediaId = targetItem.mediaId;
                         requestUpcomingPendingSourceOnMain(activePlayer, targetIdx);
                         call.resolve();

@@ -226,6 +226,7 @@ describe('JTEC Party Audio Isolation & Lifecycle', () => {
   afterEach(async () => {
     await PartyService.leaveRoom(false);
     partyAudioEngine.stopAndUnload();
+    await MediaSessionManager.publishNowPlaying(null, { playing: false });
     await MediaSessionManager.clearPartyMediaSession();
   });
 

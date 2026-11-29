@@ -1,4 +1,4 @@
-import { describe, test, beforeEach } from 'node:test';
+import { describe, test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 // Provide minimal browser Web Storage / navigator mocks before importing PartyService
@@ -45,6 +45,7 @@ if (!(globalThis as any).window) {
 
 import { isShareablePartyAudioUrl } from '../../party/utils/audioValidation';
 import { PartyService } from '../../party/PartyService';
+import { MediaSessionManager } from '../mediaSession';
 import type { PartyTrack } from '../../party/types';
 
 function createFakeChannel(sendStatus: 'ok' | 'timed out' | 'error' = 'ok') {
@@ -108,6 +109,15 @@ describe('PartyService chat & queue audit', () => {
   beforeEach(async () => {
     await PartyService.leaveRoom(false);
     PartyService.clearErrorMessage();
+    await MediaSessionManager.publishNowPlaying(null, { playing: false });
+    await MediaSessionManager.clearPartyMediaSession();
+  });
+
+  afterEach(async () => {
+    await PartyService.leaveRoom(false);
+    PartyService.clearErrorMessage();
+    await MediaSessionManager.publishNowPlaying(null, { playing: false });
+    await MediaSessionManager.clearPartyMediaSession();
   });
 
   test('sendChatMessage fails cleanly when not in a room or disconnected', async () => {

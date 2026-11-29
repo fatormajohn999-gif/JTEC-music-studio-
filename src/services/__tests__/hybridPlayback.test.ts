@@ -5,6 +5,7 @@ import path from 'node:path';
 import { Capacitor } from '@capacitor/core';
 import { audioEngine, JtecAudioPlayerPluginInterface } from '../audioEngine';
 import { MediaSessionManager } from '../mediaSession';
+import { PartyService } from '../../party/PartyService';
 import { AudioEffectsConfig, Song } from '../../types/music';
 
 const PLUGIN_JAVA_PATH = path.resolve(
@@ -301,7 +302,18 @@ function softClipLimiter(sample: number): number {
 
 test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite', async (t) => {
   const restoreMocks = installMinimalBrowserMocks();
+  const origSuiteIsNative = Capacitor.isNativePlatform;
+  const origSuiteGetPlatform = Capacitor.getPlatform;
+  const resetSingletons = async () => {
+    await PartyService.leaveRoom(false);
+    PartyService.clearErrorMessage();
+    await MediaSessionManager.publishNowPlaying(null, { playing: false });
+    await MediaSessionManager.clearPartyMediaSession();
+  };
+
   try {
+    await resetSingletons();
+
     await t.test('1. Platform detection & browser Web Audio isolation work cleanly on web', () => {
       const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
       assert.strictEqual(isNativeAndroid, false);
@@ -455,6 +467,7 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
     });
 
     await t.test('4. Competing @jofr MediaSession OS notifications are skipped on normal native Android while Party isolation & Widget stay intact', async () => {
+      await resetSingletons();
       const origIsNative = Capacitor.isNativePlatform;
       const origGetPlatform = Capacitor.getPlatform;
       const pluginJava = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
@@ -487,9 +500,20 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
         await MediaSessionManager.updatePlaybackState('paused');
         await MediaSessionManager.updatePositionState(15, 180, 1.0, true);
         assert.strictEqual(MediaSessionManager.isPartyMediaSessionActive(), false);
+
+        // Concurrent Party publish interrupted by clearPartyMediaSession() must stay false
+        const publishPromise = MediaSessionManager.publishPartyNowPlaying({
+          roomCode: 'RACE01',
+          track: { id: 'p_race', title: 'Party Race', artist: 'Host', duration: 120 },
+          playing: true,
+        });
+        await MediaSessionManager.clearPartyMediaSession();
+        await publishPromise;
+        assert.strictEqual(MediaSessionManager.isPartyMediaSessionActive(), false);
       } finally {
         (Capacitor as any).isNativePlatform = origIsNative;
         (Capacitor as any).getPlatform = origGetPlatform;
+        await resetSingletons();
       }
 
       // Ensure native plugin defines artwork file cache so Media3 never hits UnsupportedOperationException on data: URIs
@@ -644,6 +668,9 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(engineSrc.includes("!blobOrUrl.startsWith('blob:')"), true);
     });
   } finally {
+    (Capacitor as any).isNativePlatform = origSuiteIsNative;
+    (Capacitor as any).getPlatform = origSuiteGetPlatform;
+    await resetSingletons();
     restoreMocks();
   }
 });

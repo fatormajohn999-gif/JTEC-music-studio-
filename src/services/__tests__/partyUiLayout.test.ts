@@ -42,6 +42,7 @@ if (!(globalThis as any).window) {
 }
 
 import { PartyService } from '../../party/PartyService';
+import { MediaSessionManager } from '../mediaSession';
 import {
   DEFAULT_PARTY_HOST_PREFERENCES,
   getPartyHostPreferencesSync,
@@ -158,10 +159,12 @@ describe('JTEC Party pre-create room settings validation, sync & enforcement', (
     (globalThis as any).localStorage.clear();
     await PartyService.leaveRoom(false);
     PartyService.clearErrorMessage();
+    await MediaSessionManager.clearPartyMediaSession();
   });
 
   afterEach(async () => {
     await PartyService.leaveRoom(false);
+    await MediaSessionManager.clearPartyMediaSession();
   });
 
   test('validatePartyHostPreferences uses safe defaults and persists preferences', async () => {
