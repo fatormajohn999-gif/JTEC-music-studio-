@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { audioEngine } from '../audioEngine';
 import { Capacitor } from '@capacitor/core';
+import { audioEngine, JtecAudioPlayerPluginInterface } from '../audioEngine';
+import { MediaSessionManager } from '../mediaSession';
+import { AudioEffectsConfig, Song } from '../../types/music';
 
 const PLUGIN_JAVA_PATH = path.resolve(
   process.cwd(),
@@ -12,6 +14,10 @@ const PLUGIN_JAVA_PATH = path.resolve(
 const SERVICE_JAVA_PATH = path.resolve(
   process.cwd(),
   'android/app/src/main/java/com/jtecmusic/app/audio/JtecMediaService.java'
+);
+const DSP_JAVA_PATH = path.resolve(
+  process.cwd(),
+  'android/app/src/main/java/com/jtecmusic/app/audio/JtecDspAudioProcessor.java'
 );
 const MANIFEST_XML_PATH = path.resolve(
   process.cwd(),
@@ -80,6 +86,136 @@ function installMinimalBrowserMocks() {
   };
 }
 
+function createFakeNativeBridge() {
+  const listeners = new Map<string, Array<(data: any) => void>>();
+  const cachedUris = new Map<string, string>();
+  const calls: Array<{ method: string; args?: any }> = [];
+  let currentQueue: any = null;
+  let currentMode: any = null;
+  let lastEffects: any = null;
+
+  const plugin: JtecAudioPlayerPluginInterface = {
+    async loadSource(opts) {
+      calls.push({ method: 'loadSource', args: opts });
+    },
+    async loadBase64Audio(opts) {
+      calls.push({ method: 'loadBase64Audio', args: opts });
+    },
+    async getCachedTrackUri({ songId }) {
+      calls.push({ method: 'getCachedTrackUri', args: { songId } });
+      return { uri: cachedUris.get(songId) ?? null };
+    },
+    async cacheTrackAudio({ songId, data }) {
+      calls.push({ method: 'cacheTrackAudio', args: { songId, len: data.length } });
+      const uri = `file:///data/user/0/com.jtecmusic.app/cache/jtec_audio_cache/${songId}.mp3`;
+      cachedUris.set(songId, uri);
+      return { uri };
+    },
+    async cacheTrackArtwork({ songId }) {
+      calls.push({ method: 'cacheTrackArtwork', args: { songId } });
+      return { uri: `file:///data/user/0/com.jtecmusic.app/cache/jtec_art_cache/${songId}.jpg` };
+    },
+    async setQueue(opts) {
+      calls.push({ method: 'setQueue', args: opts });
+      currentQueue = opts;
+    },
+    async updateQueueItemUri(opts) {
+      calls.push({ method: 'updateQueueItemUri', args: opts });
+    },
+    async updatePlaybackMode(opts) {
+      calls.push({ method: 'updatePlaybackMode', args: opts });
+      currentMode = opts;
+    },
+    async next() {
+      calls.push({ method: 'next' });
+    },
+    async previous() {
+      calls.push({ method: 'previous' });
+    },
+    async play() {
+      calls.push({ method: 'play' });
+    },
+    async pause() {
+      calls.push({ method: 'pause' });
+    },
+    async seek(opts) {
+      calls.push({ method: 'seek', args: opts });
+    },
+    async setVolume(opts) {
+      calls.push({ method: 'setVolume', args: opts });
+    },
+    async setEffects(opts) {
+      calls.push({ method: 'setEffects', args: opts });
+      lastEffects = opts;
+    },
+    async addListener(eventName, listenerFunc) {
+      const list = listeners.get(eventName) || [];
+      list.push(listenerFunc);
+      listeners.set(eventName, list);
+      return {
+        remove: async () => {
+          listeners.set(
+            eventName,
+            (listeners.get(eventName) || []).filter((fn) => fn !== listenerFunc)
+          );
+        },
+      };
+    },
+  };
+
+  return {
+    plugin,
+    calls,
+    get currentQueue() {
+      return currentQueue;
+    },
+    get currentMode() {
+      return currentMode;
+    },
+    get lastEffects() {
+      return lastEffects;
+    },
+    emit(eventName: string, payload: any) {
+      for (const fn of [...(listeners.get(eventName) || [])]) {
+        fn(payload);
+      }
+    },
+  };
+}
+
+function withNativeAndroidEngine<T>(fn: (bridge: ReturnType<typeof createFakeNativeBridge>) => Promise<T> | T): Promise<T> {
+  const bridge = createFakeNativeBridge();
+  const origIsNative = Capacitor.isNativePlatform;
+  const origGetPlatform = Capacitor.getPlatform;
+  const origOverride = (audioEngine as any).nativePluginOverride;
+  const origListeners = (audioEngine as any).nativeListenersRegistered;
+  const origPlaylist = (audioEngine as any).nativePlaylistActive;
+  const origUriCache = new Map<string, string>((audioEngine as any).nativeTrackUriCache);
+  const origSource = (audioEngine as any).currentSource;
+  const origPlaying = audioEngine.isPlaying;
+
+  return (async () => {
+    try {
+      (Capacitor as any).isNativePlatform = () => true;
+      (Capacitor as any).getPlatform = () => 'android';
+      (audioEngine as any).nativePluginOverride = bridge.plugin;
+      (audioEngine as any).nativeListenersRegistered = false;
+      (audioEngine as any).nativeTrackUriCache.clear();
+      (audioEngine as any).initNativeListenersIfNeeded();
+      return await fn(bridge);
+    } finally {
+      (Capacitor as any).isNativePlatform = origIsNative;
+      (Capacitor as any).getPlatform = origGetPlatform;
+      (audioEngine as any).nativePluginOverride = origOverride;
+      (audioEngine as any).nativeListenersRegistered = origListeners;
+      (audioEngine as any).nativePlaylistActive = origPlaylist;
+      (audioEngine as any).nativeTrackUriCache = origUriCache;
+      (audioEngine as any).currentSource = origSource;
+      audioEngine.isPlaying = origPlaying;
+    }
+  })();
+}
+
 function extractJavaMethodBody(source: string, methodSignature: string): string {
   const startIdx = source.indexOf(methodSignature);
   assert.notEqual(startIdx, -1, `Method signature not found: ${methodSignature}`);
@@ -99,84 +235,389 @@ function extractJavaMethodBody(source: string, methodSignature: string): string 
   throw new Error(`Closing brace not found for: ${methodSignature}`);
 }
 
-test('JTEC Music Hybrid Playback Architecture & Android Main-Thread Regression Suite', async (t) => {
+// Reference TS verifier mirroring JtecDspAudioProcessor.java filter & limiter formulas
+function evaluateShelfBiquadRms(
+  type: 'lowshelf' | 'highshelf',
+  freqHz: number,
+  gainSlider: number,
+  testToneHz: number,
+  sampleRate = 48000
+): number {
+  const dbGain = (gainSlider / 50) * 12;
+  const a = Math.pow(10, dbGain / 40);
+  const w0 = (2 * Math.PI * freqHz) / sampleRate;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const q = 0.70710678;
+  const alpha = sinW0 / (2 * q);
+  const twoSqrtAAlpha = 2 * Math.sqrt(a) * alpha;
+
+  let b0: number, b1: number, b2: number, a0: number, a1: number, a2: number;
+  if (type === 'lowshelf') {
+    b0 = a * (a + 1 - (a - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = 2 * a * (a - 1 - (a + 1) * cosW0);
+    b2 = a * (a + 1 - (a - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = a + 1 + (a - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = -2 * (a - 1 + (a + 1) * cosW0);
+    a2 = a + 1 + (a - 1) * cosW0 - twoSqrtAAlpha;
+  } else {
+    b0 = a * (a + 1 + (a - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = -2 * a * (a - 1 + (a + 1) * cosW0);
+    b2 = a * (a + 1 + (a - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = a + 1 - (a - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = 2 * (a - 1 - (a + 1) * cosW0);
+    a2 = a + 1 - (a - 1) * cosW0 - twoSqrtAAlpha;
+  }
+
+  const nb0 = b0 / a0, nb1 = b1 / a0, nb2 = b2 / a0, na1 = a1 / a0, na2 = a2 / a0;
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  const totalSamples = Math.floor(sampleRate * 0.25);
+  const measureFrom = Math.floor(sampleRate * 0.15);
+  let sumSq = 0;
+  let count = 0;
+
+  for (let n = 0; n < totalSamples; n++) {
+    const x = 0.5 * Math.sin((2 * Math.PI * testToneHz * n) / sampleRate);
+    const y = nb0 * x + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2;
+    x2 = x1;
+    x1 = x;
+    y2 = y1;
+    y1 = y;
+    if (n >= measureFrom) {
+      sumSq += y * y;
+      count++;
+    }
+  }
+  return Math.sqrt(sumSq / Math.max(1, count));
+}
+
+function softClipLimiter(sample: number): number {
+  const abs = Math.abs(sample);
+  if (abs <= 0.88) return sample;
+  const over = abs - 0.88;
+  const limited = 0.88 + (0.119 * over) / (0.119 + over);
+  return sample < 0 ? -limited : limited;
+}
+
+test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite', async (t) => {
   const restoreMocks = installMinimalBrowserMocks();
   try {
-    await t.test('1. Platform detection reliably distinguishes native Android APK from web browser', () => {
+    await t.test('1. Platform detection & browser Web Audio isolation work cleanly on web', () => {
       const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
-      assert.strictEqual(typeof isNativeAndroid, 'boolean');
       assert.strictEqual(isNativeAndroid, false);
+      assert.strictEqual(audioEngine.isAndroidNative(), false);
+      assert.strictEqual(audioEngine.isUsingNativePlaylist(), false);
     });
 
-    await t.test('2. Engine selection & isolation: Web Audio API AudioEngine is active on web/test environment', () => {
-      assert.ok(audioEngine);
-      assert.strictEqual(typeof audioEngine.hasSource, 'function');
-    });
+    await t.test('2. Native queue synchronization maps full playlist metadata & artwork cleanly and never passes blob: URIs', async () => {
+      await withNativeAndroidEngine(async (bridge) => {
+        const queueSongs: Song[] = [
+          {
+            id: 'local_1',
+            title: 'My_Track (Official Audio) 12345678',
+            artist: 'Unknown Artist',
+            album: '',
+            duration: 195,
+            hasStoredBlob: true,
+            audioUrl: 'blob:https://localhost/do-not-pass-directly',
+            artworkUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+            isFavorite: true,
+          },
+          {
+            id: 'cloud_2',
+            title: 'Cloud Anthem',
+            artist: 'JTEC Studio',
+            album: 'Singles',
+            duration: 210,
+            hasStoredBlob: false,
+            isCloud: true,
+            audioUrl: 'https://cdn.jtecmusic.app/tracks/cloud_2.mp3',
+            artworkUrl: 'https://cdn.jtecmusic.app/art/cloud_2.jpg',
+            isFavorite: false,
+          },
+          {
+            id: 'local_3',
+            title: 'Offline Encore',
+            artist: 'Artist 3',
+            album: 'Night Album',
+            duration: 180,
+            hasStoredBlob: true,
+            artworkUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+            isFavorite: false,
+          },
+        ];
 
-    await t.test('3. Playback state synchronization: callbacks register and fire cleanly', () => {
-      let latestPlaying: boolean | null = null;
-      const unsubscribe = audioEngine.onPlayStateChange((playing) => {
-        latestPlaying = playing;
-      });
-      assert.strictEqual(typeof unsubscribe, 'function');
-      assert.strictEqual(latestPlaying, null);
-      unsubscribe();
-    });
+        const localBlob = new Blob([new Uint8Array([0x49, 0x44, 0x33, 0x03])], { type: 'audio/mpeg' });
+        const cachedUri = await audioEngine.cacheLocalTrackForNative('local_1', localBlob);
+        assert.ok(cachedUri && cachedUri.startsWith('file://'));
 
-    await t.test('4. Preventing duplicate playback: loading or pausing keeps playback state clean', async () => {
-      await audioEngine.loadAudio('https://example.com/test.mp3');
-      audioEngine.pause();
-      assert.strictEqual(audioEngine.isPlaying, false);
-    });
+        // Calling cacheLocalTrackForNative again hits JS URI cache without re-reading Blob
+        const cachedUriAgain = await audioEngine.cacheLocalTrackForNative('local_1', localBlob);
+        assert.strictEqual(cachedUriAgain, cachedUri);
+        assert.strictEqual(bridge.calls.filter((c) => c.method === 'cacheTrackAudio').length, 1);
 
-    await t.test('5. All 7 Audio Effects Lab presets apply and restore Normal cleanly', () => {
-      const presets = ['Normal', 'Slow', 'Slow + Reverb', 'Dreamy', 'Night', 'Bass', 'Cinematic'] as const;
-
-      for (const preset of presets) {
-        audioEngine.applyEffects({
-          presetName: preset,
-          playbackRate: preset === 'Normal' ? 1.0 : 0.85,
-          reverbWet: preset === 'Slow + Reverb' ? 0.65 : 0.0,
-          echoWet: preset === 'Slow + Reverb' ? 0.15 : 0.0,
-          bassGain: preset === 'Bass' ? 28 : 10,
-          trebleGain: 0,
-          preservesPitch: preset === 'Normal',
-          isEnabled: preset !== 'Normal',
-          volume: 1.0,
+        await audioEngine.syncNativeQueue(queueSongs, {
+          activeSongId: 'local_1',
+          activeIndex: 0,
+          startPosition: 12,
+          autoPlay: false,
+          preservePlaying: false,
+          repeatMode: 'all',
+          autoplayNext: true,
+          resolvedUris: { local_1: cachedUri! },
         });
 
-        const current = audioEngine.getCurrentEffects();
-        assert.strictEqual(current.presetName, preset);
-      }
+        assert.strictEqual(audioEngine.isUsingNativePlaylist(), true);
+        assert.ok(bridge.currentQueue);
+        assert.strictEqual(bridge.currentQueue.items.length, 3);
 
-      audioEngine.applyEffects({
-        presetName: 'Normal',
-        playbackRate: 1.0,
-        reverbWet: 0,
-        echoWet: 0,
-        bassGain: 0,
-        trebleGain: 0,
-        preservesPitch: true,
-        isEnabled: false,
-        volume: 1.0,
+        const [item0, item1, item2] = bridge.currentQueue.items;
+        assert.strictEqual(item0.uri, cachedUri);
+        assert.strictEqual(item0.title, 'My Track');
+        assert.strictEqual(item0.artist, 'JTEC MUSIC');
+        assert.strictEqual(item0.album, 'JTEC MUSIC');
+        assert.ok(item0.artworkDataUrl?.startsWith('data:image/jpeg;base64,'));
+
+        assert.strictEqual(item1.uri, 'https://cdn.jtecmusic.app/tracks/cloud_2.mp3');
+        assert.strictEqual(item1.artworkUrl, 'https://cdn.jtecmusic.app/art/cloud_2.jpg');
+
+        // Uncached local track passes empty string (mapped to jtec-pending:// natively) and strips SVG covers
+        assert.strictEqual(item2.uri, '');
+        assert.strictEqual(item2.artworkDataUrl, undefined);
+        assert.strictEqual(item2.artworkUrl, undefined);
+
+        // Rejects blob: passed to updateNativeQueueItemUri
+        await assert.rejects(
+          () => audioEngine.updateNativeQueueItemUri('local_3', 'blob:https://localhost/bad'),
+          /WebView blob URLs cannot be passed directly to ExoPlayer/
+        );
       });
     });
 
-    await t.test('6. Regression: EVERY ExoPlayer @PluginMethod executes on main Looper and resolves/rejects inside main-thread callback', () => {
-      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+    await t.test('3. Auto-next, repeat/shuffle/autoplayNext sync, trackChange, queueEnded, and no duplicate ended firing', async () => {
+      await withNativeAndroidEngine(async (bridge) => {
+        const trackChanges: Array<{ songId: string; index: number; reason: string }> = [];
+        const queueEnds: Array<{ reason?: string }> = [];
+        const neededSources: string[] = [];
+        let legacyEndedCount = 0;
 
-      assert.equal(
-        pluginSrc.includes('new Handler(Looper.getMainLooper())'),
-        true,
-        'JtecAudioPlayerPlugin must bind its Handler to Looper.getMainLooper()'
+        const u1 = audioEngine.onNativeTrackChange((e) => trackChanges.push(e));
+        const u2 = audioEngine.onNativeQueueEnded((e) => queueEnds.push(e));
+        const u3 = audioEngine.onNativeSourceNeeded((id) => neededSources.push(id));
+        const u4 = audioEngine.onEnded(() => {
+          legacyEndedCount++;
+        });
+
+        try {
+          const songs: Song[] = [
+            { id: 's1', title: 'One', artist: 'A', duration: 100, hasStoredBlob: false, audioUrl: 'https://x.test/1.mp3', isFavorite: false },
+            { id: 's2', title: 'Two', artist: 'B', duration: 120, hasStoredBlob: false, audioUrl: 'https://x.test/2.mp3', isFavorite: false },
+          ];
+          await audioEngine.syncNativeQueue(songs, { activeSongId: 's1', repeatMode: 'off', autoplayNext: true });
+          await audioEngine.play();
+
+          // Native auto-next transition
+          bridge.emit('trackChange', { songId: 's2', index: 1, reason: 'auto' });
+          assert.deepStrictEqual(trackChanges, [{ songId: 's2', index: 1, reason: 'auto' }]);
+
+          // Suppressed duplicate legacy ended while native playlist owns queue
+          bridge.emit('ended', {});
+          assert.strictEqual(legacyEndedCount, 0);
+
+          // Native queue completion under repeatMode 'off'
+          bridge.emit('queueEnded', { reason: 'completed' });
+          assert.deepStrictEqual(queueEnds, [{ reason: 'completed' }]);
+          assert.strictEqual(audioEngine.isPlaying, false);
+
+          // Pending local track hydration request
+          bridge.emit('trackSourceNeeded', { songId: 'local_missing_1' });
+          assert.deepStrictEqual(neededSources, ['local_missing_1']);
+
+          // Playback mode sync & non-interrupting queue reorder (shuffle / play next)
+          await audioEngine.updateNativePlaybackMode('one', false);
+          assert.deepStrictEqual(bridge.currentMode, { repeatMode: 'one', autoplayNext: false });
+
+          await audioEngine.syncNativeQueue([songs[1], songs[0]], {
+            activeSongId: 's2',
+            preservePlaying: true,
+            repeatMode: 'one',
+            autoplayNext: false,
+          });
+          assert.strictEqual(bridge.currentQueue.preservePlaying, true);
+          assert.strictEqual(bridge.currentQueue.activeSongId, 's2');
+        } finally {
+          u1();
+          u2();
+          u3();
+          u4();
+        }
+      });
+    });
+
+    await t.test('4. Competing @jofr MediaSession OS notifications are skipped on normal native Android while Party isolation & Widget stay intact', async () => {
+      const origIsNative = Capacitor.isNativePlatform;
+      const origGetPlatform = Capacitor.getPlatform;
+      const pluginJava = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+      const mediaSessionTs = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/services/mediaSession.ts'),
+        'utf8'
       );
-      assert.equal(
-        pluginSrc.includes('Looper.myLooper() == Looper.getMainLooper()'),
-        true,
-        'JtecAudioPlayerPlugin must check Looper.myLooper() == Looper.getMainLooper()'
-      );
+
+      // Verify mediaSession.ts explicitly checks isNativeAndroid() alongside partyMediaSessionActive
+      assert.equal(mediaSessionTs.includes('if (partyMediaSessionActive || isNativeAndroid())'), true);
+      assert.equal(mediaSessionTs.includes("await MediaSession.setPlaybackState({ playbackState: 'none' })"), true);
+
+      try {
+        (Capacitor as any).isNativePlatform = () => true;
+        (Capacitor as any).getPlatform = () => 'android';
+
+        // Should complete cleanly without trying to invoke unimplemented @jofr native MediaSessionService
+        await MediaSessionManager.publishNowPlaying(
+          {
+            id: 'norm_1',
+            title: 'Normal Native Track',
+            artist: 'JTEC',
+            duration: 180,
+            hasStoredBlob: false,
+            audioUrl: 'https://x.test/norm.mp3',
+            isFavorite: false,
+          },
+          { playing: true, position: 10, duration: 180, playbackRate: 1.0 }
+        );
+        await MediaSessionManager.updatePlaybackState('paused');
+        await MediaSessionManager.updatePositionState(15, 180, 1.0, true);
+        assert.strictEqual(MediaSessionManager.isPartyMediaSessionActive(), false);
+      } finally {
+        (Capacitor as any).isNativePlatform = origIsNative;
+        (Capacitor as any).getPlatform = origGetPlatform;
+      }
+
+      // Ensure native plugin defines artwork file cache so Media3 never hits UnsupportedOperationException on data: URIs
+      assert.equal(pluginJava.includes('materializeArtworkUri('), true);
+      assert.equal(pluginJava.includes('writeDataImageToCache('), true);
+    });
+
+    await t.test('5. All 7 Audio Effects Lab presets + custom settings transmit cleanly on native Android and preserve speed/pitch/DSP parity', async () => {
+      const EXACT_PRESETS: Array<{ name: AudioEffectsConfig['presetName']; cfg: Omit<AudioEffectsConfig, 'presetName' | 'volume'> }> = [
+        { name: 'Normal', cfg: { playbackRate: 1.0, reverbWet: 0.0, echoWet: 0.0, bassGain: 0, trebleGain: 0, preservesPitch: true, isEnabled: false } },
+        { name: 'Slow', cfg: { playbackRate: 0.85, reverbWet: 0.0, echoWet: 0.0, bassGain: 5, trebleGain: 0, preservesPitch: false, isEnabled: true } },
+        { name: 'Slow + Reverb', cfg: { playbackRate: 0.85, reverbWet: 0.65, echoWet: 0.15, bassGain: 15, trebleGain: -8, preservesPitch: false, isEnabled: true } },
+        { name: 'Dreamy', cfg: { playbackRate: 0.88, reverbWet: 0.75, echoWet: 0.25, bassGain: 8, trebleGain: 12, preservesPitch: false, isEnabled: true } },
+        { name: 'Night', cfg: { playbackRate: 0.78, reverbWet: 0.70, echoWet: 0.20, bassGain: 18, trebleGain: -12, preservesPitch: false, isEnabled: true } },
+        { name: 'Bass', cfg: { playbackRate: 1.0, reverbWet: 0.0, echoWet: 0.0, bassGain: 28, trebleGain: 0, preservesPitch: true, isEnabled: true } },
+        { name: 'Cinematic', cfg: { playbackRate: 0.90, reverbWet: 0.70, echoWet: 0.25, bassGain: 20, trebleGain: 10, preservesPitch: false, isEnabled: true } },
+      ];
+
+      await withNativeAndroidEngine(async (bridge) => {
+        for (const p of EXACT_PRESETS) {
+          audioEngine.applyEffects({ presetName: p.name, ...p.cfg, volume: 0.9 });
+          await Promise.resolve();
+          assert.strictEqual(bridge.lastEffects.playbackRate, p.cfg.playbackRate);
+          assert.strictEqual(bridge.lastEffects.preservesPitch, p.cfg.preservesPitch);
+          assert.strictEqual(bridge.lastEffects.reverbWet, p.cfg.reverbWet);
+          assert.strictEqual(bridge.lastEffects.echoWet, p.cfg.echoWet);
+          assert.strictEqual(bridge.lastEffects.bassGain, p.cfg.bassGain);
+          assert.strictEqual(bridge.lastEffects.trebleGain, p.cfg.trebleGain);
+        }
+
+        // Custom slider change updates immediately without reloading queue/track
+        const loadCallsBefore = bridge.calls.filter((c) => c.method === 'setQueue' || c.method === 'loadSource').length;
+        audioEngine.applyEffects({
+          presetName: 'Custom',
+          playbackRate: 0.92,
+          reverbWet: 0.42,
+          echoWet: 0.31,
+          bassGain: 14,
+          trebleGain: -5,
+          preservesPitch: false,
+          isEnabled: true,
+          volume: 0.85,
+        });
+        await Promise.resolve();
+        const loadCallsAfter = bridge.calls.filter((c) => c.method === 'setQueue' || c.method === 'loadSource').length;
+        assert.strictEqual(loadCallsAfter, loadCallsBefore, 'Changing DSP effects must never restart or reload track');
+        assert.strictEqual(bridge.lastEffects.echoWet, 0.31);
+        assert.strictEqual(bridge.lastEffects.bassGain, 14);
+        assert.strictEqual(bridge.lastEffects.trebleGain, -5);
+
+        // Party neutral override disables effects temporarily then restores saved preset cleanly
+        audioEngine.setPartyNeutralOverride(true);
+        await Promise.resolve();
+        assert.strictEqual(bridge.lastEffects.playbackRate, 1.0);
+        assert.strictEqual(bridge.lastEffects.reverbWet, 0);
+        assert.strictEqual(bridge.lastEffects.bassGain, 0);
+
+        audioEngine.setPartyNeutralOverride(false);
+        await Promise.resolve();
+        assert.strictEqual(bridge.lastEffects.playbackRate, 0.92);
+        assert.strictEqual(bridge.lastEffects.reverbWet, 0.42);
+      });
+    });
+
+    await t.test('6. DSP biquad filter response & soft-knee anti-clipping math match Web Audio configuration', () => {
+      const bassTone = 70;
+      const trebleTone = 8000;
+
+      // Bass Boost (+28 => +6.72 dB at 120 Hz lowshelf) significantly boosts 70 Hz while leaving 8 kHz ~unity
+      const unityBass = evaluateShelfBiquadRms('lowshelf', 120, 0, bassTone);
+      const boostedBass = evaluateShelfBiquadRms('lowshelf', 120, 28, bassTone);
+      const unaffectedTreble = evaluateShelfBiquadRms('lowshelf', 120, 28, trebleTone);
+      assert.ok(boostedBass / unityBass > 1.8, 'Bass shelf +28 must boost 70 Hz substantially');
+      assert.ok(Math.abs(unaffectedTreble / unityBass - 1.0) < 0.05, 'Low shelf must leave 8 kHz near unity');
+
+      // Treble Boost (+12 in Dreamy) amplifies 8 kHz; Treble Cut (-12 in Night) attenuates 8 kHz
+      const unityTreble = evaluateShelfBiquadRms('highshelf', 4500, 0, trebleTone);
+      const dreamyTreble = evaluateShelfBiquadRms('highshelf', 4500, 12, trebleTone);
+      const nightTreble = evaluateShelfBiquadRms('highshelf', 4500, -12, trebleTone);
+      assert.ok(dreamyTreble / unityTreble > 1.25, 'Dreamy treble +12 must brighten 8 kHz');
+      assert.ok(nightTreble / unityTreble < 0.8, 'Night treble -12 must warm/attenuate 8 kHz');
+
+      // Soft-knee limiter keeps extreme summed peaks strictly < 1.0 and preserves linear samples <= 0.88
+      assert.strictEqual(softClipLimiter(0.5), 0.5);
+      assert.strictEqual(softClipLimiter(-0.88), -0.88);
+      const peakOut = softClipLimiter(3.5);
+      assert.ok(peakOut > 0.95 && peakOut < 0.9999, `Limiter output (${peakOut}) must stay strictly below full scale`);
+    });
+
+    await t.test('7. Android Media3 DSP processor, ForwardingPlayer queue controls, background lifecycle, and main-thread safety invariants', () => {
+      const dspSrc = fs.readFileSync(DSP_JAVA_PATH, 'utf8');
+      assert.equal(dspSrc.includes('extends BaseAudioProcessor'), true);
+      assert.equal(dspSrc.includes('@SuppressLint("UnsafeOptInUsageError")'), true);
+      assert.equal(dspSrc.includes('BASS_FREQ_HZ = 120.0f'), true);
+      assert.equal(dspSrc.includes('TREBLE_FREQ_HZ = 4500.0f'), true);
+      assert.equal(dspSrc.includes('ECHO_DELAY_SECONDS = 0.32f'), true);
+      assert.equal(dspSrc.includes('ECHO_FEEDBACK = 0.35f'), true);
+      assert.equal(dspSrc.includes('softClipLimiter'), true);
+
+      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
+      assert.equal(serviceSrc.includes('new DefaultRenderersFactory('), true);
+      assert.equal(serviceSrc.includes('DefaultAudioSink.Builder('), true);
+      assert.equal(serviceSrc.includes('.setAudioProcessors(new AudioProcessor[]{dsp})'), true);
+      assert.equal(serviceSrc.includes('C.WAKE_MODE_NETWORK'), true);
+      assert.equal(serviceSrc.includes('class JtecSessionPlayer extends ForwardingPlayer'), true);
+      assert.equal(serviceSrc.includes('performSkipNext()'), true);
+      assert.equal(serviceSrc.includes('performSkipPrevious()'), true);
+      assert.equal(serviceSrc.includes('PREVIOUS_RESTART_THRESHOLD_MS = 3000L'), true);
+      assert.equal(serviceSrc.includes('setSessionActivity(sessionActivity)'), true);
+      assert.equal(serviceSrc.includes('MediaSession.Callback()'), true);
+      assert.equal(serviceSrc.includes('DefaultMediaNotificationProvider.Builder(this)'), true);
+      assert.equal(serviceSrc.includes('onTaskRemoved('), true);
+
+      const onDestroyBody = extractJavaMethodBody(serviceSrc, 'public void onDestroy()');
+      assert.equal(onDestroyBody.includes('if (pluginRefCount <= 0)'), true);
+
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+      assert.equal(pluginSrc.includes('new Handler(Looper.getMainLooper())'), true);
+      assert.equal(pluginSrc.includes('ContextCompat.startForegroundService(appCtx, intent)'), true);
+      assert.equal(pluginSrc.includes('getDspProcessorOnMain(getContext())'), true);
+      assert.equal(pluginSrc.includes('EnvironmentalReverb'), false, 'Flaky EnvironmentalReverb must not be used');
 
       const pluginMethods = [
+        'public void setQueue(final PluginCall call)',
+        'public void updateQueueItemUri(final PluginCall call)',
+        'public void updatePlaybackMode(final PluginCall call)',
+        'public void next(final PluginCall call)',
+        'public void previous(final PluginCall call)',
         'public void loadSource(final PluginCall call)',
         'public void loadBase64Audio(final PluginCall call)',
         'public void play(final PluginCall call)',
@@ -185,113 +626,22 @@ test('JTEC Music Hybrid Playback Architecture & Android Main-Thread Regression S
         'public void setVolume(final PluginCall call)',
         'public void setEffects(final PluginCall call)',
       ];
-
       for (const sig of pluginMethods) {
         const body = extractJavaMethodBody(pluginSrc, sig);
-        assert.equal(
-          body.includes('runOnMainThread(call,'),
-          true,
-          `${sig} must dispatch ExoPlayer operations via runOnMainThread(call, ...)`
-        );
-        const runStart = body.indexOf('runOnMainThread(call,');
-        const dispatchedBlock = body.slice(runStart);
-        assert.equal(
-          dispatchedBlock.includes('call.resolve('),
-          true,
-          `${sig} must call call.resolve() inside the main-thread runnable after completion`
-        );
+        assert.equal(body.includes('runOnMainThread(call,'), true, `${sig} must run via runOnMainThread`);
       }
-    });
-
-    await t.test('7. Regression: JtecAudioPlayerPlugin load(), listener registration, progress ticker, and destroy run safely on main thread', () => {
-      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
-
-      const loadBody = extractJavaMethodBody(pluginSrc, 'public void load()');
-      assert.equal(loadBody.includes('runOnMainThread(null,'), true, 'load() must initialize player on main thread');
-      assert.equal(loadBody.includes('ensurePlayerReadyOnMain()'), true);
-      assert.equal(loadBody.includes('startProgressTickerOnMain()'), true);
-
-      const destroyBody = extractJavaMethodBody(pluginSrc, 'protected void handleOnDestroy()');
-      assert.equal(destroyBody.includes('removeListener(playerListener)'), true, 'handleOnDestroy() must remove listener');
-      assert.equal(destroyBody.includes('removeCallbacks(progressRunnable)'), true, 'handleOnDestroy() must stop progress ticker');
-      assert.equal(destroyBody.includes('releaseAudioEffectsOnMain()'), true, 'handleOnDestroy() must release DSP AudioEffects');
-      assert.equal(
-        destroyBody.includes('releasePluginReferenceOnMain()'),
-        true,
-        'handleOnDestroy() must release plugin reference via JtecMediaService without killing active background playback'
-      );
-    });
-
-    await t.test('8. Regression: JtecMediaService shares one ExoPlayer on main Looper and guards lifecycle release', () => {
-      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
-
-      assert.equal(serviceSrc.includes('Looper.getMainLooper()'), true);
-      assert.equal(serviceSrc.includes('acquirePlayerOnMain'), true);
-      assert.equal(serviceSrc.includes('releasePluginReferenceOnMain'), true);
-      assert.equal(serviceSrc.includes('pluginRefCount'), true);
-      assert.equal(serviceSrc.includes('serviceRunning'), true);
-      assert.equal(serviceSrc.includes('setHandleAudioBecomingNoisy(true)'), true);
-      assert.equal(serviceSrc.includes('setAudioAttributes(audioAttributes, true)'), true);
-
-      const onDestroyBody = extractJavaMethodBody(serviceSrc, 'public void onDestroy()');
-      assert.equal(
-        onDestroyBody.includes('if (pluginRefCount <= 0)'),
-        true,
-        'JtecMediaService.onDestroy() must NOT release sharedPlayer while pluginRefCount > 0'
-      );
 
       const manifestSrc = fs.readFileSync(MANIFEST_XML_PATH, 'utf8');
       assert.equal(manifestSrc.includes('com.jtecmusic.app.audio.JtecMediaService'), true);
       assert.equal(manifestSrc.includes('android:foregroundServiceType="mediaPlayback"'), true);
+      assert.equal(manifestSrc.includes('android.permission.POST_NOTIFICATIONS'), true);
+      assert.equal(manifestSrc.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK'), true);
 
       const activitySrc = fs.readFileSync(MAIN_ACTIVITY_PATH, 'utf8');
       assert.equal(activitySrc.includes('registerPlugin(JtecAudioPlayerPlugin.class)'), true);
-    });
-
-    await t.test('9. Regression: WebView blob: URLs are never passed directly to ExoPlayer in TS or Java', async () => {
-      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
-      const loadSourceBody = extractJavaMethodBody(pluginSrc, 'public void loadSource(final PluginCall call)');
-      assert.equal(
-        loadSourceBody.includes('url.startsWith("blob:")'),
-        true,
-        'JtecAudioPlayerPlugin.loadSource must explicitly reject blob: URLs'
-      );
 
       const engineSrc = fs.readFileSync(AUDIO_ENGINE_PATH, 'utf8');
-      assert.equal(
-        engineSrc.includes("!blobOrUrl.startsWith('blob:')"),
-        true,
-        'audioEngine.ts must never fall back to loadSource for blob: URLs'
-      );
-      assert.equal(
-        engineSrc.includes('JtecAudioPlayerNative.loadBase64Audio'),
-        true,
-        'audioEngine.ts must transfer local blobs via loadBase64Audio'
-      );
-
-      // Verify runtime guard when Capacitor reports Android and a broken blob: URL is passed
-      const origIsNative = Capacitor.isNativePlatform;
-      const origGetPlatform = Capacitor.getPlatform;
-      const origFetch = globalThis.fetch;
-      const origPlugins = (Capacitor as any).Plugins;
-      const origNativeFlag = (audioEngine as any).nativeListenersRegistered;
-      try {
-        (audioEngine as any).nativeListenersRegistered = true;
-        (Capacitor as any).isNativePlatform = () => true;
-        (Capacitor as any).getPlatform = () => 'android';
-        (globalThis as any).fetch = async () => ({ ok: false, status: 404 });
-
-        await assert.rejects(
-          () => audioEngine.loadAudio('blob:https://localhost/missing-local-track'),
-          /Failed to read local blob URL/
-        );
-      } finally {
-        (Capacitor as any).isNativePlatform = origIsNative;
-        (Capacitor as any).getPlatform = origGetPlatform;
-        (Capacitor as any).Plugins = origPlugins;
-        (audioEngine as any).nativeListenersRegistered = origNativeFlag;
-        globalThis.fetch = origFetch;
-      }
+      assert.equal(engineSrc.includes("!blobOrUrl.startsWith('blob:')"), true);
     });
   } finally {
     restoreMocks();

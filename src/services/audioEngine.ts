@@ -1,11 +1,65 @@
-import { AudioEffectsConfig, AudioBands } from '../types/music';
+import { AudioEffectsConfig, AudioBands, Song, RepeatMode } from '../types/music';
 import { PersistentSettingsService } from './persistentSettings';
 import { AppLogger } from './appLogger';
 import { Capacitor, registerPlugin, PluginListenerHandle } from '@capacitor/core';
+import { cleanDisplayTitle, cleanDisplayArtist, cleanDisplayAlbum } from './trackMetadata';
 
-interface JtecAudioPlayerPluginInterface {
-  loadSource(options: { url: string }): Promise<void>;
-  loadBase64Audio(options: { data: string }): Promise<void>;
+export interface NativeQueueItemPayload {
+  songId: string;
+  uri: string;
+  title: string;
+  artist: string;
+  album: string;
+  artworkUrl?: string;
+  artworkDataUrl?: string;
+  duration?: number;
+}
+
+export interface NativeQueueTrackEvent {
+  songId: string;
+  index: number;
+  reason: string;
+}
+
+export interface NativeQueueEndedEvent {
+  reason?: string;
+}
+
+export interface JtecAudioPlayerPluginInterface {
+  loadSource(options: {
+    url: string;
+    songId?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    artworkUrl?: string;
+  }): Promise<void>;
+  loadBase64Audio(options: {
+    data: string;
+    songId?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    artworkUrl?: string;
+  }): Promise<void>;
+  getCachedTrackUri(options: { songId: string }): Promise<{ uri: string | null }>;
+  cacheTrackAudio(options: { songId: string; data: string }): Promise<{ uri: string }>;
+  cacheTrackArtwork(options: { songId: string; dataUrl: string }): Promise<{ uri: string }>;
+  setQueue(options: {
+    items: NativeQueueItemPayload[];
+    activeSongId?: string;
+    activeIndex?: number;
+    startPosition?: number;
+    autoPlay?: boolean;
+    preservePlaying?: boolean;
+    repeatMode?: RepeatMode;
+    autoplayNext?: boolean;
+    fallbackArtworkDataUrl?: string;
+  }): Promise<void>;
+  updateQueueItemUri(options: { songId: string; uri: string; autoPlay?: boolean }): Promise<void>;
+  updatePlaybackMode(options: { repeatMode?: RepeatMode; autoplayNext?: boolean }): Promise<void>;
+  next(): Promise<void>;
+  previous(): Promise<void>;
   play(): Promise<void>;
   pause(): Promise<void>;
   seek(options: { time: number }): Promise<void>;
@@ -22,6 +76,25 @@ interface JtecAudioPlayerPluginInterface {
 }
 
 const JtecAudioPlayerNative = registerPlugin<JtecAudioPlayerPluginInterface>('JtecAudioPlayer');
+
+async function readAudioBlobAsDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(reader.error || new Error('Failed to read audio blob'));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const mime = blob.type || 'audio/mpeg';
+  return `data:${mime};base64,${btoa(binary)}`;
+}
 
 class AudioEngine {
   private audioCtx: AudioContext | null = null;
@@ -71,41 +144,94 @@ class AudioEngine {
   private playStateCallbacks: Set<(isPlaying: boolean) => void> = new Set();
   private endedCallbacks: Set<() => void> = new Set();
   private errorCallbacks: Set<(error: string) => void> = new Set();
+  private nativeTrackChangeCallbacks: Set<(event: NativeQueueTrackEvent) => void> = new Set();
+  private nativeQueueEndedCallbacks: Set<(event: NativeQueueEndedEvent) => void> = new Set();
+  private nativeSourceNeededCallbacks: Set<(songId: string) => void> = new Set();
+
   private nativeListenersRegistered = false;
+  private nativePlaylistActive = false;
+  private nativeTrackUriCache = new Map<string, string>();
+  private inFlightTrackCache = new Map<string, Promise<string | null>>();
+  private nativePluginOverride: JtecAudioPlayerPluginInterface | null = null;
 
   constructor() {
     this.initNativeListenersIfNeeded();
+  }
+
+  private getNativePlugin(): JtecAudioPlayerPluginInterface {
+    return this.nativePluginOverride || JtecAudioPlayerNative;
+  }
+
+  private reportNativeWarning(action: string, err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('not implemented on web')) {
+      return;
+    }
+    console.warn(`[AudioEngine] Native ${action} warning:`, msg);
+    AppLogger.warning('AudioEngine', `native_${action}_failed`, msg);
   }
 
   private initNativeListenersIfNeeded() {
     if (this.nativeListenersRegistered) return;
     if (typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
       try {
-        JtecAudioPlayerNative.addListener('timeUpdate', (data: { currentTime?: number; duration?: number }) => {
+        const plugin = this.getNativePlugin();
+
+        plugin.addListener('timeUpdate', (data: { currentTime?: number; duration?: number }) => {
           if (typeof data.currentTime === 'number') this.currentTime = data.currentTime;
           if (typeof data.duration === 'number') this.duration = data.duration;
           this.timeUpdateCallbacks.forEach((cb) => cb(this.currentTime, this.duration));
-        }).catch(() => {});
+        }).catch((e) => this.reportNativeWarning('listener_timeUpdate', e));
 
-        JtecAudioPlayerNative.addListener('playStateChange', (data: { isPlaying?: boolean }) => {
+        plugin.addListener('playStateChange', (data: { isPlaying?: boolean }) => {
           if (typeof data.isPlaying === 'boolean') {
             this.isPlaying = data.isPlaying;
             this.playStateCallbacks.forEach((cb) => cb(this.isPlaying));
           }
-        }).catch(() => {});
+        }).catch((e) => this.reportNativeWarning('listener_playStateChange', e));
 
-        JtecAudioPlayerNative.addListener('ended', () => {
+        plugin.addListener('trackChange', (data: { songId?: string; index?: number; reason?: string }) => {
+          if (typeof data?.songId === 'string' && data.songId.length > 0) {
+            this.currentSource = data.songId;
+            const event: NativeQueueTrackEvent = {
+              songId: data.songId,
+              index: typeof data.index === 'number' ? data.index : -1,
+              reason: typeof data.reason === 'string' ? data.reason : 'auto',
+            };
+            this.nativeTrackChangeCallbacks.forEach((cb) => cb(event));
+          }
+        }).catch((e) => this.reportNativeWarning('listener_trackChange', e));
+
+        plugin.addListener('queueEnded', (data: { reason?: string }) => {
+          this.isPlaying = false;
+          this.playStateCallbacks.forEach((cb) => cb(false));
+          const event: NativeQueueEndedEvent = {
+            reason: typeof data?.reason === 'string' ? data.reason : 'completed',
+          };
+          this.nativeQueueEndedCallbacks.forEach((cb) => cb(event));
+        }).catch((e) => this.reportNativeWarning('listener_queueEnded', e));
+
+        plugin.addListener('trackSourceNeeded', (data: { songId?: string }) => {
+          if (typeof data?.songId === 'string' && data.songId.length > 0) {
+            this.nativeSourceNeededCallbacks.forEach((cb) => cb(data.songId!));
+          }
+        }).catch((e) => this.reportNativeWarning('listener_trackSourceNeeded', e));
+
+        plugin.addListener('ended', () => {
+          if (this.nativePlaylistActive) {
+            return;
+          }
           this.isPlaying = false;
           this.playStateCallbacks.forEach((cb) => cb(false));
           this.endedCallbacks.forEach((cb) => cb());
-        }).catch(() => {});
+        }).catch((e) => this.reportNativeWarning('listener_ended', e));
 
-        JtecAudioPlayerNative.addListener('error', (data: { message?: string }) => {
+        plugin.addListener('error', (data: { message?: string }) => {
           this.isPlaying = false;
           this.playStateCallbacks.forEach((cb) => cb(false));
           const err = data.message || "JTEC MUSIC couldn't play this track on native Android.";
           this.errorCallbacks.forEach((cb) => cb(err));
-        }).catch(() => {});
+        }).catch((e) => this.reportNativeWarning('listener_error', e));
 
         this.nativeListenersRegistered = true;
       } catch (e) {
@@ -116,6 +242,14 @@ class AudioEngine {
 
   private isNativeAndroid(): boolean {
     return typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  }
+
+  public isAndroidNative(): boolean {
+    return this.isNativeAndroid();
+  }
+
+  public isUsingNativePlaylist(): boolean {
+    return this.isNativeAndroid() && this.nativePlaylistActive;
   }
 
   public hasSource(): boolean {
@@ -148,14 +282,14 @@ class AudioEngine {
         ? this.currentEffectsConfig.preservesPitch
         : !isSlowAesthetic;
 
-      JtecAudioPlayerNative.setEffects({
+      this.getNativePlugin().setEffects({
         playbackRate: speed,
         preservesPitch: this.isPartyModeActive ? true : preservesPitch,
         reverbWet: this.currentEffectsConfig.reverbWet || 0,
         echoWet: this.currentEffectsConfig.echoWet || 0,
         bassGain: this.currentEffectsConfig.bassGain || 0,
         trebleGain: this.currentEffectsConfig.trebleGain || 0,
-      }).catch(() => {});
+      }).catch((e) => this.reportNativeWarning('setEffects', e));
       return;
     }
 
@@ -415,47 +549,30 @@ class AudioEngine {
     this.currentSource = blobOrUrl;
 
     if (this.isNativeAndroid()) {
-      const readBlobAsDataUrl = async (blob: Blob): Promise<string> => {
-        if (typeof FileReader !== 'undefined') {
-          return new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result as string);
-            reader.onerror = () => reject(reader.error || new Error('Failed to read audio blob'));
-            reader.readAsDataURL(blob);
-          });
-        }
-        const buf = await blob.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let binary = '';
-        for (let i = 0; i < bytes.length; i++) {
-          binary += String.fromCharCode(bytes[i]);
-        }
-        const mime = blob.type || 'audio/mpeg';
-        return `data:${mime};base64,${btoa(binary)}`;
-      };
-
+      this.nativePlaylistActive = false;
       let base64Data = '';
       if (blobOrUrl instanceof Blob) {
-        base64Data = await readBlobAsDataUrl(blobOrUrl);
+        base64Data = await readAudioBlobAsDataUrl(blobOrUrl);
       } else if (typeof blobOrUrl === 'string' && blobOrUrl.startsWith('blob:')) {
         const res = await fetch(blobOrUrl);
         if (!res.ok) {
           throw new Error(`Failed to read local blob URL (${res.status})`);
         }
         const blob = await res.blob();
-        base64Data = await readBlobAsDataUrl(blob);
+        base64Data = await readAudioBlobAsDataUrl(blob);
       }
 
+      const plugin = this.getNativePlugin();
       if (base64Data) {
-        await JtecAudioPlayerNative.loadBase64Audio({ data: base64Data });
+        await plugin.loadBase64Audio({ data: base64Data });
       } else if (typeof blobOrUrl === 'string' && !blobOrUrl.startsWith('blob:')) {
-        await JtecAudioPlayerNative.loadSource({ url: blobOrUrl });
+        await plugin.loadSource({ url: blobOrUrl });
       } else {
         throw new Error('WebView blob URLs cannot be passed directly to ExoPlayer');
       }
 
       if (typeof initialPosition === 'number' && initialPosition > 0) {
-        await JtecAudioPlayerNative.seek({ time: initialPosition });
+        await plugin.seek({ time: initialPosition });
       }
       this.applyEffects(this.currentEffectsConfig);
       return;
@@ -508,10 +625,161 @@ class AudioEngine {
     }
   }
 
+  public async cacheLocalTrackForNative(songId: string, blob: Blob): Promise<string | null> {
+    if (!this.isNativeAndroid() || !songId || !blob || blob.size === 0) {
+      return null;
+    }
+    this.init();
+    const cachedMem = this.nativeTrackUriCache.get(songId);
+    if (cachedMem) {
+      return cachedMem;
+    }
+    const existingPromise = this.inFlightTrackCache.get(songId);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const work = (async (): Promise<string | null> => {
+      const plugin = this.getNativePlugin();
+      try {
+        const existing = await plugin.getCachedTrackUri({ songId });
+        if (existing?.uri) {
+          this.nativeTrackUriCache.set(songId, existing.uri);
+          return existing.uri;
+        }
+      } catch (e) {
+        this.reportNativeWarning('getCachedTrackUri', e);
+      }
+
+      const dataUrl = await readAudioBlobAsDataUrl(blob);
+      const res = await plugin.cacheTrackAudio({ songId, data: dataUrl });
+      if (res?.uri) {
+        this.nativeTrackUriCache.set(songId, res.uri);
+        return res.uri;
+      }
+      return null;
+    })();
+
+    this.inFlightTrackCache.set(songId, work);
+    try {
+      return await work;
+    } finally {
+      this.inFlightTrackCache.delete(songId);
+    }
+  }
+
+  public async getCachedNativeUri(songId: string): Promise<string | null> {
+    if (!this.isNativeAndroid() || !songId) return null;
+    const mem = this.nativeTrackUriCache.get(songId);
+    if (mem) return mem;
+    try {
+      const res = await this.getNativePlugin().getCachedTrackUri({ songId });
+      if (res?.uri) {
+        this.nativeTrackUriCache.set(songId, res.uri);
+        return res.uri;
+      }
+    } catch (e) {
+      this.reportNativeWarning('getCachedTrackUri', e);
+    }
+    return null;
+  }
+
+  public async syncNativeQueue(
+    songs: Song[],
+    options: {
+      activeSongId?: string;
+      activeIndex?: number;
+      startPosition?: number;
+      autoPlay?: boolean;
+      preservePlaying?: boolean;
+      repeatMode?: RepeatMode;
+      autoplayNext?: boolean;
+      fallbackArtworkDataUrl?: string;
+      resolvedUris?: Record<string, string>;
+    } = {}
+  ): Promise<void> {
+    if (!this.isNativeAndroid() || songs.length === 0) return;
+    this.init();
+
+    const items: NativeQueueItemPayload[] = songs.map((song) => {
+      const explicitUri = options.resolvedUris?.[song.id] || this.nativeTrackUriCache.get(song.id) || '';
+      let uri = explicitUri;
+      if (!uri && !song.hasStoredBlob && song.audioUrl && !song.audioUrl.startsWith('blob:')) {
+        uri = song.audioUrl;
+      }
+
+      const artCandidate =
+        (song.artworkUrl && !song.artworkUrl.startsWith('data:image/svg') ? song.artworkUrl : '') ||
+        song.coverUrl ||
+        '';
+
+      return {
+        songId: song.id,
+        uri,
+        title: cleanDisplayTitle(song.title),
+        artist: cleanDisplayArtist(song.artist),
+        album: cleanDisplayAlbum(song.album),
+        ...(artCandidate.startsWith('data:image/')
+          ? { artworkDataUrl: artCandidate }
+          : artCandidate
+            ? { artworkUrl: artCandidate }
+            : {}),
+        duration: typeof song.duration === 'number' && isFinite(song.duration) ? song.duration : 0,
+      };
+    });
+
+    if (!options.preservePlaying && options.activeSongId) {
+      this.currentSource = options.activeSongId;
+    } else if (!this.currentSource && options.activeSongId) {
+      this.currentSource = options.activeSongId;
+    }
+
+    this.nativePlaylistActive = true;
+    await this.getNativePlugin().setQueue({
+      items,
+      activeSongId: options.activeSongId,
+      activeIndex: options.activeIndex,
+      startPosition: options.startPosition,
+      autoPlay: options.autoPlay,
+      preservePlaying: options.preservePlaying,
+      repeatMode: options.repeatMode,
+      autoplayNext: options.autoplayNext,
+      fallbackArtworkDataUrl: options.fallbackArtworkDataUrl,
+    });
+  }
+
+  public async updateNativeQueueItemUri(songId: string, uri: string, autoPlay = false): Promise<void> {
+    if (!this.isNativeAndroid() || !songId || !uri) return;
+    if (uri.startsWith('blob:')) {
+      throw new Error('WebView blob URLs cannot be passed directly to ExoPlayer');
+    }
+    this.init();
+    this.nativeTrackUriCache.set(songId, uri);
+    await this.getNativePlugin().updateQueueItemUri({ songId, uri, autoPlay });
+  }
+
+  public async updateNativePlaybackMode(repeatMode: RepeatMode, autoplayNext: boolean): Promise<void> {
+    if (!this.isNativeAndroid()) return;
+    this.init();
+    await this.getNativePlugin().updatePlaybackMode({ repeatMode, autoplayNext });
+  }
+
+  public async nativeNext(): Promise<void> {
+    if (!this.isNativeAndroid()) return;
+    this.init();
+    await this.getNativePlugin().next();
+  }
+
+  public async nativePrevious(): Promise<void> {
+    if (!this.isNativeAndroid()) return;
+    this.init();
+    await this.getNativePlugin().previous();
+  }
+
   public async play(): Promise<void> {
     this.init();
     if (this.isNativeAndroid()) {
-      await JtecAudioPlayerNative.play();
+      await this.getNativePlugin().play();
       this.isPlaying = true;
       this.playStateCallbacks.forEach((cb) => cb(true));
       return;
@@ -545,7 +813,7 @@ class AudioEngine {
 
   public pause(): void {
     if (this.isNativeAndroid()) {
-      JtecAudioPlayerNative.pause().catch(() => {});
+      this.getNativePlugin().pause().catch((e) => this.reportNativeWarning('pause', e));
       this.isPlaying = false;
       this.playStateCallbacks.forEach((cb) => cb(false));
       return;
@@ -559,7 +827,7 @@ class AudioEngine {
 
   public seek(seconds: number): void {
     if (this.isNativeAndroid()) {
-      JtecAudioPlayerNative.seek({ time: seconds }).catch(() => {});
+      this.getNativePlugin().seek({ time: seconds }).catch((e) => this.reportNativeWarning('seek', e));
       return;
     }
 
@@ -578,7 +846,7 @@ class AudioEngine {
     this.fadeMultiplier = clamped;
     if (this.isNativeAndroid()) {
       const baseVol = typeof this.currentEffectsConfig.volume === 'number' ? this.currentEffectsConfig.volume : 1.0;
-      JtecAudioPlayerNative.setVolume({ volume: baseVol * clamped }).catch(() => {});
+      this.getNativePlugin().setVolume({ volume: baseVol * clamped }).catch((e) => this.reportNativeWarning('setFadeMultiplier', e));
       return;
     }
 
@@ -599,7 +867,7 @@ class AudioEngine {
     const clamped = Math.max(0, Math.min(1, val));
     this.currentEffectsConfig.volume = clamped;
     if (this.isNativeAndroid()) {
-      JtecAudioPlayerNative.setVolume({ volume: clamped * this.fadeMultiplier }).catch(() => {});
+      this.getNativePlugin().setVolume({ volume: clamped * this.fadeMultiplier }).catch((e) => this.reportNativeWarning('setVolume', e));
       return;
     }
 
@@ -638,17 +906,18 @@ class AudioEngine {
     PersistentSettingsService.saveAudioEffects(this.currentEffectsConfig);
 
     if (this.isNativeAndroid()) {
-      JtecAudioPlayerNative.setEffects({
+      const plugin = this.getNativePlugin();
+      plugin.setEffects({
         playbackRate: this.isPartyModeActive ? this.partyDriftSpeed : speed,
         preservesPitch: this.isPartyModeActive ? true : preservesPitch,
         reverbWet: this.isPartyModeActive ? 0 : (config.reverbWet || 0),
         echoWet: this.isPartyModeActive ? 0 : (config.echoWet || 0),
         bassGain: this.isPartyModeActive ? 0 : (config.bassGain || 0),
         trebleGain: this.isPartyModeActive ? 0 : (config.trebleGain || 0),
-      }).catch(() => {});
-      JtecAudioPlayerNative.setVolume({
+      }).catch((e) => this.reportNativeWarning('setEffects', e));
+      plugin.setVolume({
         volume: Math.max(0, Math.min(1, typeof config.volume === 'number' ? config.volume : 1.0)) * this.fadeMultiplier,
-      }).catch(() => {});
+      }).catch((e) => this.reportNativeWarning('setVolume', e));
       return;
     }
 
@@ -747,7 +1016,9 @@ class AudioEngine {
 
     if (this.isNativeAndroid()) {
       if (enabled) {
-        JtecAudioPlayerNative.setEffects({ playbackRate: 1.0, preservesPitch: true, reverbWet: 0, echoWet: 0, bassGain: 0, trebleGain: 0 }).catch(() => {});
+        this.getNativePlugin()
+          .setEffects({ playbackRate: 1.0, preservesPitch: true, reverbWet: 0, echoWet: 0, bassGain: 0, trebleGain: 0 })
+          .catch((e) => this.reportNativeWarning('setPartyNeutralOverride', e));
       } else {
         this.applyEffects(this.currentEffectsConfig);
       }
@@ -785,14 +1056,16 @@ class AudioEngine {
     if (!this.isPartyModeActive) return;
     this.partyDriftSpeed = Math.max(0.95, Math.min(1.05, rate));
     if (this.isNativeAndroid()) {
-      JtecAudioPlayerNative.setEffects({
-        playbackRate: this.partyDriftSpeed,
-        preservesPitch: true,
-        reverbWet: 0,
-        echoWet: 0,
-        bassGain: 0,
-        trebleGain: 0,
-      }).catch(() => {});
+      this.getNativePlugin()
+        .setEffects({
+          playbackRate: this.partyDriftSpeed,
+          preservesPitch: true,
+          reverbWet: 0,
+          echoWet: 0,
+          bassGain: 0,
+          trebleGain: 0,
+        })
+        .catch((e) => this.reportNativeWarning('setPartyDriftSpeed', e));
       return;
     }
     if (this.audioElement) {
@@ -884,6 +1157,21 @@ class AudioEngine {
   public onError(cb: (err: string) => void): () => void {
     this.errorCallbacks.add(cb);
     return () => this.errorCallbacks.delete(cb);
+  }
+
+  public onNativeTrackChange(cb: (event: NativeQueueTrackEvent) => void): () => void {
+    this.nativeTrackChangeCallbacks.add(cb);
+    return () => this.nativeTrackChangeCallbacks.delete(cb);
+  }
+
+  public onNativeQueueEnded(cb: (event: NativeQueueEndedEvent) => void): () => void {
+    this.nativeQueueEndedCallbacks.add(cb);
+    return () => this.nativeQueueEndedCallbacks.delete(cb);
+  }
+
+  public onNativeSourceNeeded(cb: (songId: string) => void): () => void {
+    this.nativeSourceNeededCallbacks.add(cb);
+    return () => this.nativeSourceNeededCallbacks.delete(cb);
   }
 }
 

@@ -1,0 +1,512 @@
+package com.jtecmusic.app.audio;
+
+import android.annotation.SuppressLint;
+
+import androidx.media3.common.C;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.common.audio.BaseAudioProcessor;
+
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+
+/**
+ * Real-time stereo 16-bit PCM DSP processor wired into ExoPlayer's DefaultAudioSink.
+ *
+ * Implements the JTEC Music Audio Effects Lab processing graph on native Android:
+ *   1. 120 Hz low-shelf biquad (Bass EQ: (bassGain / 50) * 12 dB, Q = 0.7071)
+ *   2. 4500 Hz high-shelf biquad (Treble EQ: (trebleGain / 50) * 12 dB, Q = 0.7071)
+ *   3. Parallel Dry / Warm Damped Stereo Room Reverb (Schroeder/Freeverb)
+ *   4. Parallel Independent 320 ms Stereo Feedback Echo (feedback = 0.35, wet = echoWet * 0.55)
+ *   5. Soft-knee anti-clipping limiter above 0.88 FS when DSP is active
+ *   6. Bit-transparent bypass for "Normal" neutral preset
+ */
+@SuppressLint("UnsafeOptInUsageError")
+public class JtecDspAudioProcessor extends BaseAudioProcessor {
+    private static final float BASS_FREQ_HZ = 120.0f;
+    private static final float TREBLE_FREQ_HZ = 4500.0f;
+    private static final float SHELF_Q = 0.70710678f;
+
+    private static final float ECHO_DELAY_SECONDS = 0.32f;
+    private static final float ECHO_FEEDBACK = 0.35f;
+    private static final float ECHO_DAMP = 0.30f;
+
+    private static final float REVERB_COMB_FEEDBACK = 0.84f;
+    private static final float REVERB_COMB_DAMP = 0.42f;
+    private static final float REVERB_ALLPASS_FEEDBACK = 0.5f;
+    private static final float REVERB_OUTPUT_SCALE = 0.145f;
+
+    private static final int[] COMB_TUNINGS_L = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
+    private static final int[] ALLPASS_TUNINGS_L = {556, 441, 341, 225};
+    private static final int STEREO_SPREAD = 23;
+
+    private final Object paramLock = new Object();
+    private float pendingReverbWet = 0.0f;
+    private float pendingEchoWet = 0.0f;
+    private float pendingBassGain = 0.0f;
+    private float pendingTrebleGain = 0.0f;
+    private int pendingVersion = 0;
+
+    // Audio-thread active parameters
+    private float activeReverbWet = 0.0f;
+    private float activeEchoWet = 0.0f;
+    private float activeBassGain = 0.0f;
+    private float activeTrebleGain = 0.0f;
+    private int appliedVersion = -1;
+
+    private int sampleRate = 44100;
+    private int channelCount = 2;
+
+    // Low-shelf & high-shelf biquad state (up to 2 channels)
+    private boolean bassEnabled = false;
+    private float bassB0 = 1.0f, bassB1 = 0.0f, bassB2 = 0.0f, bassA1 = 0.0f, bassA2 = 0.0f;
+    private final float[] bassX1 = new float[2];
+    private final float[] bassX2 = new float[2];
+    private final float[] bassY1 = new float[2];
+    private final float[] bassY2 = new float[2];
+
+    private boolean trebleEnabled = false;
+    private float trebleB0 = 1.0f, trebleB1 = 0.0f, trebleB2 = 0.0f, trebleA1 = 0.0f, trebleA2 = 0.0f;
+    private final float[] trebleX1 = new float[2];
+    private final float[] trebleX2 = new float[2];
+    private final float[] trebleY1 = new float[2];
+    private final float[] trebleY2 = new float[2];
+
+    // Freeverb stereo delay networks
+    private float[][] combBufL;
+    private float[][] combBufR;
+    private int[] combIdxL;
+    private int[] combIdxR;
+    private float[] combStoreL;
+    private float[] combStoreR;
+
+    private float[][] allpassBufL;
+    private float[][] allpassBufR;
+    private int[] allpassIdxL;
+    private int[] allpassIdxR;
+
+    // Independent 320 ms stereo echo
+    private float[] echoBufL;
+    private float[] echoBufR;
+    private int echoIdx = 0;
+    private int echoLength = 1;
+    private float echoLpL = 0.0f;
+    private float echoLpR = 0.0f;
+
+    public JtecDspAudioProcessor() {
+        allocateDelayBuffers(44100);
+    }
+
+    public void updateParameters(float reverbWet, float echoWet, float bassGain, float trebleGain) {
+        float safeReverb = Float.isNaN(reverbWet) || Float.isInfinite(reverbWet) ? 0.0f : Math.max(0.0f, Math.min(1.0f, reverbWet));
+        float safeEcho = Float.isNaN(echoWet) || Float.isInfinite(echoWet) ? 0.0f : Math.max(0.0f, Math.min(1.0f, echoWet));
+        float safeBass = Float.isNaN(bassGain) || Float.isInfinite(bassGain) ? 0.0f : Math.max(-50.0f, Math.min(50.0f, bassGain));
+        float safeTreble = Float.isNaN(trebleGain) || Float.isInfinite(trebleGain) ? 0.0f : Math.max(-50.0f, Math.min(50.0f, trebleGain));
+
+        synchronized (paramLock) {
+            pendingReverbWet = safeReverb;
+            pendingEchoWet = safeEcho;
+            pendingBassGain = safeBass;
+            pendingTrebleGain = safeTreble;
+            pendingVersion++;
+        }
+    }
+
+    public boolean isBypassActive() {
+        synchronized (paramLock) {
+            return pendingReverbWet <= 0.001f
+                    && pendingEchoWet <= 0.001f
+                    && Math.abs(pendingBassGain) < 0.1f
+                    && Math.abs(pendingTrebleGain) < 0.1f;
+        }
+    }
+
+    @Override
+    protected AudioFormat onConfigure(AudioFormat inputAudioFormat) throws UnhandledAudioFormatException {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT
+                || (inputAudioFormat.channelCount != 1 && inputAudioFormat.channelCount != 2)
+                || inputAudioFormat.sampleRate <= 0) {
+            return AudioFormat.NOT_SET;
+        }
+        sampleRate = inputAudioFormat.sampleRate;
+        channelCount = inputAudioFormat.channelCount;
+        allocateDelayBuffers(sampleRate);
+        appliedVersion = -1; // Force coefficient recompute for new sampleRate
+        syncParametersOnAudioThread();
+        return inputAudioFormat;
+    }
+
+    @Override
+    public void queueInput(ByteBuffer inputBuffer) {
+        int remaining = inputBuffer.remaining();
+        if (remaining == 0) {
+            return;
+        }
+
+        syncParametersOnAudioThread();
+
+        boolean currentlyBypassed = activeReverbWet <= 0.001f
+                && activeEchoWet <= 0.001f
+                && !bassEnabled
+                && !trebleEnabled;
+
+        if (currentlyBypassed) {
+            ByteBuffer out = replaceOutputBuffer(remaining);
+            out.put(inputBuffer);
+            out.flip();
+            return;
+        }
+
+        int bytesPerFrame = Math.max(2, channelCount * 2);
+        int frames = remaining / bytesPerFrame;
+        if (frames <= 0) {
+            return;
+        }
+
+        ByteBuffer out = replaceOutputBuffer(frames * bytesPerFrame);
+
+        float dryLevel = activeReverbWet <= 0.001f
+                ? 1.0f
+                : Math.max(0.4f, 1.0f - activeReverbWet * 0.35f);
+        float revWetLevel = activeReverbWet <= 0.001f ? 0.0f : activeReverbWet * 0.75f;
+        float echoWetLevel = activeEchoWet <= 0.001f ? 0.0f : activeEchoWet * 0.55f;
+
+        boolean processReverb = revWetLevel > 0.0005f;
+        boolean processEcho = echoWetLevel > 0.0005f;
+
+        for (int f = 0; f < frames; f++) {
+            float inL = inputBuffer.getShort() / 32768.0f;
+            float inR = (channelCount == 2) ? (inputBuffer.getShort() / 32768.0f) : inL;
+
+            float eqL = inL;
+            float eqR = inR;
+
+            if (bassEnabled) {
+                eqL = processBiquad(eqL, 0, bassX1, bassX2, bassY1, bassY2, bassB0, bassB1, bassB2, bassA1, bassA2);
+                if (channelCount == 2) {
+                    eqR = processBiquad(eqR, 1, bassX1, bassX2, bassY1, bassY2, bassB0, bassB1, bassB2, bassA1, bassA2);
+                } else {
+                    eqR = eqL;
+                }
+            }
+
+            if (trebleEnabled) {
+                eqL = processBiquad(eqL, 0, trebleX1, trebleX2, trebleY1, trebleY2, trebleB0, trebleB1, trebleB2, trebleA1, trebleA2);
+                if (channelCount == 2) {
+                    eqR = processBiquad(eqR, 1, trebleX1, trebleX2, trebleY1, trebleY2, trebleB0, trebleB1, trebleB2, trebleA1, trebleA2);
+                } else {
+                    eqR = eqL;
+                }
+            }
+
+            float outL = eqL * dryLevel;
+            float outR = eqR * dryLevel;
+
+            if (processReverb) {
+                float revInL = eqL;
+                float revInR = eqR;
+                float revL = 0.0f;
+                float revR = 0.0f;
+
+                for (int c = 0; c < COMB_TUNINGS_L.length; c++) {
+                    // Left comb
+                    float[] bufL = combBufL[c];
+                    int idxL = combIdxL[c];
+                    float delayedL = bufL[idxL];
+                    combStoreL[c] = delayedL * (1.0f - REVERB_COMB_DAMP) + combStoreL[c] * REVERB_COMB_DAMP;
+                    bufL[idxL] = revInL + combStoreL[c] * REVERB_COMB_FEEDBACK;
+                    combIdxL[c] = (idxL + 1) >= bufL.length ? 0 : idxL + 1;
+                    revL += delayedL;
+
+                    // Right comb
+                    float[] bufR = combBufR[c];
+                    int idxR = combIdxR[c];
+                    float delayedR = bufR[idxR];
+                    combStoreR[c] = delayedR * (1.0f - REVERB_COMB_DAMP) + combStoreR[c] * REVERB_COMB_DAMP;
+                    bufR[idxR] = revInR + combStoreR[c] * REVERB_COMB_FEEDBACK;
+                    combIdxR[c] = (idxR + 1) >= bufR.length ? 0 : idxR + 1;
+                    revR += delayedR;
+                }
+
+                revL *= REVERB_OUTPUT_SCALE;
+                revR *= REVERB_OUTPUT_SCALE;
+
+                for (int a = 0; a < ALLPASS_TUNINGS_L.length; a++) {
+                    float[] bufL = allpassBufL[a];
+                    int idxL = allpassIdxL[a];
+                    float delayedL = bufL[idxL];
+                    float vL = revL + delayedL * REVERB_ALLPASS_FEEDBACK;
+                    bufL[idxL] = vL;
+                    revL = delayedL - REVERB_ALLPASS_FEEDBACK * vL;
+                    allpassIdxL[a] = (idxL + 1) >= bufL.length ? 0 : idxL + 1;
+
+                    float[] bufR = allpassBufR[a];
+                    int idxR = allpassIdxR[a];
+                    float delayedR = bufR[idxR];
+                    float vR = revR + delayedR * REVERB_ALLPASS_FEEDBACK;
+                    bufR[idxR] = vR;
+                    revR = delayedR - REVERB_ALLPASS_FEEDBACK * vR;
+                    allpassIdxR[a] = (idxR + 1) >= bufR.length ? 0 : idxR + 1;
+                }
+
+                outL += revL * revWetLevel;
+                outR += revR * revWetLevel;
+            }
+
+            if (processEcho && echoLength > 0) {
+                float delayedEchoL = echoBufL[echoIdx];
+                float delayedEchoR = echoBufR[echoIdx];
+
+                echoLpL = delayedEchoL * (1.0f - ECHO_DAMP) + echoLpL * ECHO_DAMP;
+                echoLpR = delayedEchoR * (1.0f - ECHO_DAMP) + echoLpR * ECHO_DAMP;
+
+                echoBufL[echoIdx] = eqL + echoLpL * ECHO_FEEDBACK;
+                echoBufR[echoIdx] = eqR + echoLpR * ECHO_FEEDBACK;
+
+                echoIdx = (echoIdx + 1) >= echoLength ? 0 : echoIdx + 1;
+
+                outL += delayedEchoL * echoWetLevel;
+                outR += delayedEchoR * echoWetLevel;
+            }
+
+            outL = softClipLimiter(outL);
+            out.putShort(floatToPcm16(outL));
+
+            if (channelCount == 2) {
+                outR = softClipLimiter(outR);
+                out.putShort(floatToPcm16(outR));
+            }
+        }
+
+        out.flip();
+    }
+
+    @Override
+    protected void onFlush() {
+        clearDspState();
+    }
+
+    @Override
+    protected void onReset() {
+        clearDspState();
+    }
+
+    private void syncParametersOnAudioThread() {
+        int currentVersion;
+        float rev;
+        float echo;
+        float bass;
+        float treble;
+
+        synchronized (paramLock) {
+            currentVersion = pendingVersion;
+            if (currentVersion == appliedVersion) {
+                return;
+            }
+            rev = pendingReverbWet;
+            echo = pendingEchoWet;
+            bass = pendingBassGain;
+            treble = pendingTrebleGain;
+        }
+
+        boolean wasReverbOff = activeReverbWet <= 0.001f;
+        boolean wasEchoOff = activeEchoWet <= 0.001f;
+
+        activeReverbWet = rev;
+        activeEchoWet = echo;
+        activeBassGain = bass;
+        activeTrebleGain = treble;
+        appliedVersion = currentVersion;
+
+        if (!wasReverbOff && activeReverbWet <= 0.001f) {
+            clearReverbBuffers();
+        }
+        if (!wasEchoOff && activeEchoWet <= 0.001f) {
+            clearEchoBuffers();
+        }
+
+        if (Math.abs(activeBassGain) < 0.1f) {
+            bassEnabled = false;
+            Arrays.fill(bassX1, 0.0f);
+            Arrays.fill(bassX2, 0.0f);
+            Arrays.fill(bassY1, 0.0f);
+            Arrays.fill(bassY2, 0.0f);
+        } else {
+            bassEnabled = true;
+            float db = (activeBassGain / 50.0f) * 12.0f;
+            computeLowShelfCoefficients(BASS_FREQ_HZ, db, SHELF_Q, sampleRate);
+        }
+
+        if (Math.abs(activeTrebleGain) < 0.1f) {
+            trebleEnabled = false;
+            Arrays.fill(trebleX1, 0.0f);
+            Arrays.fill(trebleX2, 0.0f);
+            Arrays.fill(trebleY1, 0.0f);
+            Arrays.fill(trebleY2, 0.0f);
+        } else {
+            trebleEnabled = true;
+            float db = (activeTrebleGain / 50.0f) * 12.0f;
+            computeHighShelfCoefficients(TREBLE_FREQ_HZ, db, SHELF_Q, sampleRate);
+        }
+    }
+
+    private void computeLowShelfCoefficients(float freqHz, float dbGain, float q, int sr) {
+        double safeFreq = Math.min(freqHz, sr * 0.45);
+        double a = Math.pow(10.0, dbGain / 40.0);
+        double w0 = 2.0 * Math.PI * safeFreq / sr;
+        double cosW0 = Math.cos(w0);
+        double sinW0 = Math.sin(w0);
+        double alpha = sinW0 / (2.0 * q);
+        double twoSqrtAAlpha = 2.0 * Math.sqrt(a) * alpha;
+
+        double b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha);
+        double b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0);
+        double b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha);
+        double a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha;
+        double a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0);
+        double a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha;
+
+        bassB0 = (float) (b0 / a0);
+        bassB1 = (float) (b1 / a0);
+        bassB2 = (float) (b2 / a0);
+        bassA1 = (float) (a1 / a0);
+        bassA2 = (float) (a2 / a0);
+    }
+
+    private void computeHighShelfCoefficients(float freqHz, float dbGain, float q, int sr) {
+        double safeFreq = Math.min(freqHz, sr * 0.45);
+        double a = Math.pow(10.0, dbGain / 40.0);
+        double w0 = 2.0 * Math.PI * safeFreq / sr;
+        double cosW0 = Math.cos(w0);
+        double sinW0 = Math.sin(w0);
+        double alpha = sinW0 / (2.0 * q);
+        double twoSqrtAAlpha = 2.0 * Math.sqrt(a) * alpha;
+
+        double b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha);
+        double b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0);
+        double b2 = a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha);
+        double a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha;
+        double a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0);
+        double a2 = (a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha;
+
+        trebleB0 = (float) (b0 / a0);
+        trebleB1 = (float) (b1 / a0);
+        trebleB2 = (float) (b2 / a0);
+        trebleA1 = (float) (a1 / a0);
+        trebleA2 = (float) (a2 / a0);
+    }
+
+    private static float processBiquad(
+            float x,
+            int ch,
+            float[] x1,
+            float[] x2,
+            float[] y1,
+            float[] y2,
+            float b0,
+            float b1,
+            float b2,
+            float a1,
+            float a2
+    ) {
+        float y = b0 * x + b1 * x1[ch] + b2 * x2[ch] - a1 * y1[ch] - a2 * y2[ch];
+        x2[ch] = x1[ch];
+        x1[ch] = x;
+        y2[ch] = y1[ch];
+        y1[ch] = y;
+        return y;
+    }
+
+    private static float softClipLimiter(float sample) {
+        float abs = Math.abs(sample);
+        if (abs <= 0.88f) {
+            return sample;
+        }
+        float over = abs - 0.88f;
+        float limited = 0.88f + (0.119f * over) / (0.119f + over);
+        return sample < 0.0f ? -limited : limited;
+    }
+
+    private static short floatToPcm16(float sample) {
+        float clamped = Math.max(-0.9999f, Math.min(0.9999f, sample));
+        return (short) Math.round(clamped * 32767.0f);
+    }
+
+    private void allocateDelayBuffers(int sr) {
+        double scale = Math.max(0.25, sr / 44100.0);
+
+        combBufL = new float[COMB_TUNINGS_L.length][];
+        combBufR = new float[COMB_TUNINGS_L.length][];
+        combIdxL = new int[COMB_TUNINGS_L.length];
+        combIdxR = new int[COMB_TUNINGS_L.length];
+        combStoreL = new float[COMB_TUNINGS_L.length];
+        combStoreR = new float[COMB_TUNINGS_L.length];
+
+        for (int i = 0; i < COMB_TUNINGS_L.length; i++) {
+            int lenL = Math.max(16, (int) Math.round(COMB_TUNINGS_L[i] * scale));
+            int lenR = Math.max(16, (int) Math.round((COMB_TUNINGS_L[i] + STEREO_SPREAD) * scale));
+            combBufL[i] = new float[lenL];
+            combBufR[i] = new float[lenR];
+        }
+
+        allpassBufL = new float[ALLPASS_TUNINGS_L.length][];
+        allpassBufR = new float[ALLPASS_TUNINGS_L.length][];
+        allpassIdxL = new int[ALLPASS_TUNINGS_L.length];
+        allpassIdxR = new int[ALLPASS_TUNINGS_L.length];
+
+        for (int i = 0; i < ALLPASS_TUNINGS_L.length; i++) {
+            int lenL = Math.max(8, (int) Math.round(ALLPASS_TUNINGS_L[i] * scale));
+            int lenR = Math.max(8, (int) Math.round((ALLPASS_TUNINGS_L[i] + STEREO_SPREAD) * scale));
+            allpassBufL[i] = new float[lenL];
+            allpassBufR[i] = new float[lenR];
+        }
+
+        echoLength = Math.max(64, (int) Math.round(sr * ECHO_DELAY_SECONDS));
+        echoBufL = new float[echoLength];
+        echoBufR = new float[echoLength];
+        echoIdx = 0;
+        echoLpL = 0.0f;
+        echoLpR = 0.0f;
+    }
+
+    private void clearDspState() {
+        Arrays.fill(bassX1, 0.0f);
+        Arrays.fill(bassX2, 0.0f);
+        Arrays.fill(bassY1, 0.0f);
+        Arrays.fill(bassY2, 0.0f);
+        Arrays.fill(trebleX1, 0.0f);
+        Arrays.fill(trebleX2, 0.0f);
+        Arrays.fill(trebleY1, 0.0f);
+        Arrays.fill(trebleY2, 0.0f);
+        clearReverbBuffers();
+        clearEchoBuffers();
+    }
+
+    private void clearReverbBuffers() {
+        if (combBufL != null) {
+            for (int i = 0; i < combBufL.length; i++) {
+                if (combBufL[i] != null) Arrays.fill(combBufL[i], 0.0f);
+                if (combBufR[i] != null) Arrays.fill(combBufR[i], 0.0f);
+            }
+            Arrays.fill(combIdxL, 0);
+            Arrays.fill(combIdxR, 0);
+            Arrays.fill(combStoreL, 0.0f);
+            Arrays.fill(combStoreR, 0.0f);
+        }
+        if (allpassBufL != null) {
+            for (int i = 0; i < allpassBufL.length; i++) {
+                if (allpassBufL[i] != null) Arrays.fill(allpassBufL[i], 0.0f);
+                if (allpassBufR[i] != null) Arrays.fill(allpassBufR[i], 0.0f);
+            }
+            Arrays.fill(allpassIdxL, 0);
+            Arrays.fill(allpassIdxR, 0);
+        }
+    }
+
+    private void clearEchoBuffers() {
+        if (echoBufL != null) Arrays.fill(echoBufL, 0.0f);
+        if (echoBufR != null) Arrays.fill(echoBufR, 0.0f);
+        echoIdx = 0;
+        echoLpL = 0.0f;
+        echoLpR = 0.0f;
+    }
+}

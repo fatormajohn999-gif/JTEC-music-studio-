@@ -3,6 +3,17 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Song } from '../types/music';
 import { WidgetBridge, prepareWidgetArtworkBase64, WidgetActionType } from './widgetBridge';
 import { audioEngine } from './audioEngine';
+import {
+  cleanDisplayTitle,
+  cleanDisplayArtist,
+  cleanDisplayAlbum,
+} from './trackMetadata';
+
+export { cleanDisplayTitle, cleanDisplayArtist, cleanDisplayAlbum };
+
+function isNativeAndroid(): boolean {
+  return typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
 
 export interface MediaSessionCallbacks {
   onPlay: () => void;
@@ -71,55 +82,6 @@ const EMERGENCY_1X1_PNG =
 
 let cachedFallback512Jpeg: string | null = null;
 let fallbackBuildPromise: Promise<string> | null = null;
-
-/**
- * Cleans a song title for notification, lock screen, Bluetooth, and widget display only
- * (never mutates the stored library title).
- */
-export function cleanDisplayTitle(rawTitle?: string): string {
-  if (!rawTitle) return 'Untitled Track';
-  let title = rawTitle.replace(/_/g, ' ');
-
-  // Remove bracketed / parenthesized tags such as (Official Video), (Official Audio), (Lyrics), [HD], etc.
-  const tagPattern =
-    /\s*[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|visualizer|lyric\s*video|lyrics)?|lyric\s*video|lyrics?|audio(?:\s*only)?|music\s*video|visualizer|hd|hq|4k|explicit|clean\s*version)\s*[\)\]]/gi;
-  let prev = '';
-  while (prev !== title) {
-    prev = title;
-    title = title.replace(tagPattern, '');
-  }
-
-  // Remove trailing long numbers (8 or more digits), e.g. "- 12345678", "(123456789)", "12345678"
-  title = title.replace(/(?:[\s\-_|•]*[\(\[]?\d{8,}[\)\]]?)+$/g, '');
-
-  // Collapse multiple spaces and clean trailing separators
-  title = title
-    .replace(/\s{2,}/g, ' ')
-    .replace(/[\s\-_|•]+$/g, '')
-    .replace(/^[\s\-_|•]+/g, '')
-    .trim();
-
-  return title || 'Untitled Track';
-}
-
-/**
- * Cleans artist name for external display surfaces; replaces empty or "Unknown Artist" with "JTEC MUSIC".
- */
-export function cleanDisplayArtist(rawArtist?: string): string {
-  const cleaned = (rawArtist || '').replace(/\s{2,}/g, ' ').trim();
-  if (!cleaned || /^(unknown(\s*artist)?|artist|none|null|undefined)$/i.test(cleaned)) {
-    return 'JTEC MUSIC';
-  }
-  return cleaned;
-}
-
-/**
- * Cleans album name for external display surfaces so Android notification text ("artist - album") is always clean.
- */
-export function cleanDisplayAlbum(rawAlbum?: string): string {
-  const cleaned = (rawAlbum || '').replace(/\s{2,}/g, ' ').trim();
-  return cleaned || 'JTEC MUSIC';
-}
 
 function drawDarkNavyGradientBackdrop(ctx: CanvasRenderingContext2D, size: number) {
   const bgGrad = ctx.createLinearGradient(0, 0, size, size);
@@ -513,8 +475,9 @@ async function applyMediaSessionPosition(
     scheduleWidgetSync();
   }
 
-  // Do not overwrite active Party lockscreen banner while party media session owns OS controls
-  if (partyMediaSessionActive) {
+  // Do not overwrite active Party lockscreen banner while party media session owns OS controls,
+  // and on native Android let Media3 JtecMediaService own the single OS notification & position state.
+  if (partyMediaSessionActive || isNativeAndroid()) {
     return;
   }
 
@@ -569,7 +532,7 @@ export const MediaSessionManager = {
       lastSentArtworkCoverUrl = null;
       scheduleWidgetSync();
 
-      if (partyMediaSessionActive) {
+      if (partyMediaSessionActive || isNativeAndroid()) {
         return;
       }
 
@@ -645,7 +608,7 @@ export const MediaSessionManager = {
     }
     scheduleWidgetSync();
 
-    if (partyMediaSessionActive) {
+    if (partyMediaSessionActive || isNativeAndroid()) {
       return;
     }
 
@@ -747,7 +710,7 @@ export const MediaSessionManager = {
     }
     scheduleWidgetSync();
 
-    if (partyMediaSessionActive) {
+    if (partyMediaSessionActive || isNativeAndroid()) {
       return;
     }
 
@@ -951,6 +914,14 @@ export const MediaSessionManager = {
     partyMediaSessionActive = false;
     partySessionToken += 1;
     partyActionCallbacks = null;
+
+    if (isNativeAndroid()) {
+      try {
+        await MediaSession.setPlaybackState({ playbackState: 'none' });
+      } catch {
+        // ignore
+      }
+    }
 
     if (lastPublishedNormalSong) {
       const effects = audioEngine.getCurrentEffects();
