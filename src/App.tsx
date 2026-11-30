@@ -1517,7 +1517,6 @@ export default function App() {
   // Play a specific song with optional context queue and optional start position
   const playSong = async (song: Song, contextQueue?: Song[], startPosition?: number) => {
     try {
-      checkNotificationPermissionOnPlay();
       setCurrentSong(song);
       currentSongRef.current = song;
       MediaSessionManager.publishNowPlaying(song, {
@@ -1665,6 +1664,8 @@ export default function App() {
         await audioEngine.play();
       }
 
+      checkNotificationPermissionOnPlay();
+
       // Record in Recently Played
       await StorageService.addRecentlyPlayed(song.id);
       const updatedRecents = await StorageService.getRecentlyPlayed();
@@ -1697,13 +1698,13 @@ export default function App() {
       audioEngine.pause();
     } else {
       if (!currentSong) return;
-      checkNotificationPermissionOnPlay();
 
       try {
         if (!audioEngine.hasSource()) {
           await playSong(currentSong, undefined, currentTime);
         } else {
           await audioEngine.play();
+          checkNotificationPermissionOnPlay();
         }
       } catch (err) {
         console.warn('Direct resume notice, reloading song track:', err);

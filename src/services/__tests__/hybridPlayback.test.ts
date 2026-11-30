@@ -816,6 +816,51 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       const audioDepsLine = appSrc.slice(audioEffectEnd, appSrc.indexOf('\n', audioEffectEnd));
       assert.equal(audioDepsLine.includes('effects.playbackRate'), false, 'audioEngine listeners must not teardown on playbackRate slider changes');
     });
+
+    await t.test('10. Play-tap crash prevention: FGS bootstrap, service-before-play ordering, listener/DSP guards, and deferred permission prompt', () => {
+      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
+      assert.equal(serviceSrc.includes('EXTRA_STARTED_IN_FOREGROUND'), true);
+      assert.equal(serviceSrc.includes('ensureStartForegroundCalledIfNeeded(intent)'), true);
+      assert.equal(serviceSrc.includes('public void onUpdateNotification('), true);
+      assert.equal(serviceSrc.includes('ForegroundServiceStartNotAllowedException'), true);
+      assert.equal(serviceSrc.includes('buildSafeBootstrapNotification()'), true);
+      assert.equal(serviceSrc.includes('removeSession(sharedSession)'), true);
+      assert.equal(serviceSrc.includes('builder.remove(COMMAND_SEEK_TO_NEXT)'), true);
+
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+      assert.equal(pluginSrc.includes('JtecMediaService.EXTRA_STARTED_IN_FOREGROUND'), true);
+      for (const sig of [
+        'public void play(final PluginCall call)',
+        'public void next(final PluginCall call)',
+        'public void previous(final PluginCall call)',
+        'public void setQueue(final PluginCall call)',
+        'public void updateQueueItemUri(final PluginCall call)',
+      ]) {
+        const body = extractJavaMethodBody(pluginSrc, sig);
+        const startSvcPos = body.indexOf('ensureMediaServiceStartedOnMain(');
+        const playPos = body.indexOf('activePlayer.play()');
+        assert.ok(startSvcPos !== -1 && playPos !== -1 && startSvcPos < playPos, `${sig} must start JtecMediaService before activePlayer.play()`);
+      }
+
+      const applyEffectsBody = extractJavaMethodBody(pluginSrc, 'private void applyStoredEffectsOnMain(ExoPlayer activePlayer)');
+      assert.equal(applyEffectsBody.includes('throw new IllegalStateException("Native JtecDspAudioProcessor is not initialized")'), false);
+
+      const dspSrc = fs.readFileSync(DSP_JAVA_PATH, 'utf8');
+      const queueInputBody = extractJavaMethodBody(dspSrc, 'public void queueInput(ByteBuffer inputBuffer)');
+      const framesGuardIdx = queueInputBody.indexOf('if (frames <= 0)');
+      assert.notEqual(framesGuardIdx, -1);
+      const framesGuardBlock = queueInputBody.slice(framesGuardIdx, framesGuardIdx + 160);
+      assert.equal(framesGuardBlock.includes('replaceOutputBuffer(remaining)'), true, 'Partial trailing frames must drain via replaceOutputBuffer');
+
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+      const playSongStart = appSrc.indexOf('const playSong = async');
+      const handleToggleStart = appSrc.indexOf('const handleTogglePlay = async');
+      assert.ok(playSongStart !== -1 && handleToggleStart !== -1);
+      const playSongSlice = appSrc.slice(playSongStart, handleToggleStart);
+      const nativePlayPos = playSongSlice.indexOf('await audioEngine.play()');
+      const permPos = playSongSlice.indexOf('checkNotificationPermissionOnPlay()');
+      assert.ok(nativePlayPos !== -1 && permPos > nativePlayPos, 'playSong must trigger audioEngine.play() before checkNotificationPermissionOnPlay()');
+    });
   } finally {
     (Capacitor as any).isNativePlatform = origSuiteIsNative;
     (Capacitor as any).getPlatform = origSuiteGetPlatform;

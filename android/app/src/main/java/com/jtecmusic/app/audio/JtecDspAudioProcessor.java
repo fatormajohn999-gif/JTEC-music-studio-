@@ -1,6 +1,7 @@
 package com.jtecmusic.app.audio;
 
 import android.annotation.SuppressLint;
+import android.util.Log;
 
 import androidx.media3.common.C;
 import androidx.media3.common.audio.BaseAudioProcessor;
@@ -25,6 +26,7 @@ import java.util.Arrays;
  */
 @SuppressLint("UnsafeOptInUsageError")
 public class JtecDspAudioProcessor extends BaseAudioProcessor {
+    private static final String TAG = "JtecDspAudioProcessor";
     private static final float BASS_FREQ_HZ = 120.0f;
     private static final float TREBLE_FREQ_HZ = 4500.0f;
     private static final float SHELF_Q = 0.70710678f;
@@ -137,6 +139,9 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT
                 || (inputAudioFormat.channelCount != 1 && inputAudioFormat.channelCount != 2)
                 || inputAudioFormat.sampleRate <= 0) {
+            Log.i(TAG, "Bypassing unsupported format encoding=" + inputAudioFormat.encoding
+                    + " channels=" + inputAudioFormat.channelCount
+                    + " sampleRate=" + inputAudioFormat.sampleRate);
             return AudioFormat.NOT_SET;
         }
         sampleRate = inputAudioFormat.sampleRate;
@@ -144,6 +149,7 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         allocateDelayBuffers(sampleRate);
         appliedParams = null; // Force coefficient recompute for new sampleRate
         syncParametersOnAudioThread();
+        Log.i(TAG, "Configured PCM16 DSP sampleRate=" + sampleRate + " channels=" + channelCount);
         return inputAudioFormat;
     }
 
@@ -161,7 +167,10 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
                 && !bassEnabled
                 && !trebleEnabled;
 
-        if (currentlyBypassed) {
+        if (currentlyBypassed
+                || combBufL == null || combBufR == null
+                || allpassBufL == null || allpassBufR == null
+                || echoBufL == null || echoBufR == null) {
             ByteBuffer out = replaceOutputBuffer(remaining);
             out.put(inputBuffer);
             out.flip();
@@ -172,6 +181,9 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         int bytesPerFrame = Math.max(2, channels * 2);
         int frames = remaining / bytesPerFrame;
         if (frames <= 0) {
+            ByteBuffer out = replaceOutputBuffer(remaining);
+            out.put(inputBuffer);
+            out.flip();
             return;
         }
 
