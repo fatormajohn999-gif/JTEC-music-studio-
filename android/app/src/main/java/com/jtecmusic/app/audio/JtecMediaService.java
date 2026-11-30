@@ -1,18 +1,26 @@
 package com.jtecmusic.app.audio;
 
 import android.annotation.SuppressLint;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.ServiceCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.ForwardingPlayer;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -24,12 +32,18 @@ import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 
 import com.jtecmusic.app.MainActivity;
+import com.jtecmusic.app.R;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
 @SuppressLint("UnsafeOptInUsageError")
 public class JtecMediaService extends MediaSessionService {
+    private static final String TAG = "JtecMediaService";
+    public static final String MEDIA_CHANNEL_ID = "jtec_media_playback";
+    public static final int MEDIA_NOTIFICATION_ID = 1001;
+    private static final String PENDING_SCHEME = "jtec-pending";
+
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final long PREVIOUS_RESTART_THRESHOLD_MS = 3000L;
 
@@ -38,10 +52,15 @@ public class JtecMediaService extends MediaSessionService {
     private static JtecDspAudioProcessor sharedDspProcessor;
     private static MediaSession sharedSession;
     private static volatile boolean serviceRunning = false;
+    private static volatile boolean pendingSourceHydration = false;
     private static int pluginRefCount = 0;
 
     public static boolean isServiceRunning() {
         return serviceRunning;
+    }
+
+    public static void setPendingSourceHydration(boolean active) {
+        pendingSourceHydration = active;
     }
 
     public static boolean isMainThread() {
@@ -182,6 +201,13 @@ public class JtecMediaService extends MediaSessionService {
         sharedDspProcessor = null;
     }
 
+    private static boolean isPendingItem(@Nullable MediaItem item) {
+        return item != null
+                && item.localConfiguration != null
+                && item.localConfiguration.uri != null
+                && PENDING_SCHEME.equals(item.localConfiguration.uri.getScheme());
+    }
+
     /**
      * Wraps shared ExoPlayer for MediaSession so notification, lockscreen, Bluetooth, and headset
      * Next / Previous controls wrap seamlessly across the full synchronized queue regardless of
@@ -261,6 +287,13 @@ public class JtecMediaService extends MediaSessionService {
             }
             int curIdx = wrapped.getCurrentMediaItemIndex();
             int nextIdx = (curIdx >= 0 && curIdx + 1 < count) ? (curIdx + 1) : 0;
+            MediaItem targetItem = wrapped.getMediaItemAt(nextIdx);
+            if (isPendingItem(targetItem)) {
+                pendingSourceHydration = true;
+                wrapped.pause();
+                wrapped.seekTo(nextIdx, 0L);
+                return;
+            }
             wrapped.seekTo(nextIdx, 0L);
             if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
                 wrapped.prepare();
@@ -280,6 +313,13 @@ public class JtecMediaService extends MediaSessionService {
             }
             int curIdx = wrapped.getCurrentMediaItemIndex();
             int prevIdx = (curIdx > 0) ? (curIdx - 1) : (count - 1);
+            MediaItem targetItem = wrapped.getMediaItemAt(prevIdx);
+            if (isPendingItem(targetItem)) {
+                pendingSourceHydration = true;
+                wrapped.pause();
+                wrapped.seekTo(prevIdx, 0L);
+                return;
+            }
             wrapped.seekTo(prevIdx, 0L);
             if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
                 wrapped.prepare();
@@ -288,10 +328,77 @@ public class JtecMediaService extends MediaSessionService {
         }
     }
 
+    private PendingIntent buildSessionActivityPendingIntent() {
+        Intent launchIntent = new Intent(this, MainActivity.class);
+        launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+        return PendingIntent.getActivity(this, 0, launchIntent, flags);
+    }
+
+    private void ensureMediaNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null && nm.getNotificationChannel(MEDIA_CHANNEL_ID) == null) {
+                    NotificationChannel channel = new NotificationChannel(
+                            MEDIA_CHANNEL_ID,
+                            "Music Playback",
+                            NotificationManager.IMPORTANCE_LOW
+                    );
+                    channel.setDescription("Playback controls for JTEC MUSIC");
+                    channel.setShowBadge(false);
+                    channel.setSound(null, null);
+                    nm.createNotificationChannel(channel);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Unable to create media notification channel", t);
+            }
+        }
+    }
+
+    private void promoteToForegroundSafely() {
+        ensureMediaNotificationChannel();
+        String title = "JTEC MUSIC";
+        String artist = "Preparing playback";
+        ExoPlayer active = sharedPlayer;
+        if (active != null) {
+            MediaItem current = active.getCurrentMediaItem();
+            if (current != null) {
+                if (current.mediaMetadata.title != null && current.mediaMetadata.title.length() > 0) {
+                    title = current.mediaMetadata.title.toString();
+                }
+                if (current.mediaMetadata.artist != null && current.mediaMetadata.artist.length() > 0) {
+                    artist = current.mediaMetadata.artist.toString();
+                }
+            }
+        }
+
+        Notification notification = new NotificationCompat.Builder(this, MEDIA_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_widget_play)
+                .setContentTitle(title)
+                .setContentText(artist)
+                .setContentIntent(buildSessionActivityPendingIntent())
+                .setOngoing(true)
+                .setSilent(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .build();
+
+        try {
+            int fgType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    : 0;
+            ServiceCompat.startForeground(this, MEDIA_NOTIFICATION_ID, notification, fgType);
+        } catch (Throwable t) {
+            Log.w(TAG, "Foreground promotion notice", t);
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         serviceRunning = true;
+        ensureMediaNotificationChannel();
         ExoPlayer player = ensurePlayerOnMain(this);
 
         if (sharedSession != null) {
@@ -299,13 +406,15 @@ public class JtecMediaService extends MediaSessionService {
             sharedSession = null;
         }
 
-        setMediaNotificationProvider(new DefaultMediaNotificationProvider.Builder(this).build());
+        DefaultMediaNotificationProvider notificationProvider =
+                new DefaultMediaNotificationProvider.Builder(this)
+                        .setChannelId(MEDIA_CHANNEL_ID)
+                        .setNotificationId(MEDIA_NOTIFICATION_ID)
+                        .build();
+        notificationProvider.setSmallIcon(R.drawable.ic_widget_play);
+        setMediaNotificationProvider(notificationProvider);
 
-        Intent launchIntent = new Intent(this, MainActivity.class);
-        launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
-        PendingIntent sessionActivity = PendingIntent.getActivity(this, 0, launchIntent, flags);
-
+        PendingIntent sessionActivity = buildSessionActivityPendingIntent();
         JtecSessionPlayer sessionPlayer = new JtecSessionPlayer(player);
         sharedSession = new MediaSession.Builder(this, sessionPlayer)
                 .setSessionActivity(sessionActivity)
@@ -335,6 +444,16 @@ public class JtecMediaService extends MediaSessionService {
                 .build();
     }
 
+    @Override
+    public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        serviceRunning = true;
+        ensurePlayerOnMain(this);
+        // Satisfy Android's startForegroundService() 5-second deadline immediately while buffering/hydrating.
+        // Media3 MediaNotificationManager upgrades notification ID 1001 in place with artwork & controls.
+        promoteToForegroundSafely();
+        return super.onStartCommand(intent, flags, startId);
+    }
+
     @Nullable
     @Override
     public MediaSession onGetSession(@NonNull MediaSession.ControllerInfo controllerInfo) {
@@ -344,10 +463,11 @@ public class JtecMediaService extends MediaSessionService {
     @Override
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         ExoPlayer active = sharedPlayer;
-        if (active == null
-                || !active.getPlayWhenReady()
-                || active.getMediaItemCount() == 0
-                || active.getPlaybackState() == Player.STATE_ENDED) {
+        boolean shouldKeepAlive = active != null
+                && (active.getPlayWhenReady() || pendingSourceHydration)
+                && active.getMediaItemCount() > 0
+                && active.getPlaybackState() != Player.STATE_ENDED;
+        if (!shouldKeepAlive) {
             stopSelf();
         }
         super.onTaskRemoved(rootIntent);
@@ -356,8 +476,12 @@ public class JtecMediaService extends MediaSessionService {
     @Override
     public void onDestroy() {
         serviceRunning = false;
+        pendingSourceHydration = false;
         if (sharedSession != null) {
-            sharedSession.release();
+            try {
+                sharedSession.release();
+            } catch (Exception ignored) {
+            }
             sharedSession = null;
         }
         if (pluginRefCount <= 0) {

@@ -1,9 +1,11 @@
 package com.jtecmusic.app.audio;
 
 import android.annotation.SuppressLint;
+import android.app.ForegroundServiceStartNotAllowedException;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -29,15 +31,19 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @SuppressLint("UnsafeOptInUsageError")
@@ -47,7 +53,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
     private static final String PENDING_SCHEME = "jtec-pending";
     private static final String AUDIO_CACHE_DIR = "jtec_audio_cache";
     private static final String ART_CACHE_DIR = "jtec_art_cache";
-    private static final long PROGRESS_INTERVAL_MS = 250L;
+    private static final long PROGRESS_INTERVAL_MS = 500L;
     private static final long PREVIOUS_RESTART_THRESHOLD_MS = 3000L;
     private static final int MAX_AUDIO_CACHE_FILES = 32;
     private static final long MAX_AUDIO_CACHE_BYTES = 250L * 1024L * 1024L;
@@ -55,6 +61,10 @@ public class JtecAudioPlayerPlugin extends Plugin {
     private static final AtomicInteger TEMP_FILE_SEQ = new AtomicInteger(0);
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final Map<String, Uri> artworkUriBySongId = new ConcurrentHashMap<>();
+    private final Map<String, Uri> artworkUriByKey = new ConcurrentHashMap<>();
+    private volatile Uri cachedFallbackArtUri = null;
     private volatile boolean isDestroyed = false;
 
     // All state below is accessed strictly on Looper.getMainLooper().
@@ -84,6 +94,11 @@ public class JtecAudioPlayerPlugin extends Plugin {
     private final Player.Listener playerListener = new Player.Listener() {
         @Override
         public void onIsPlayingChanged(boolean playing) {
+            if (playing) {
+                startProgressTickerOnMain();
+            } else {
+                stopProgressTickerOnMain();
+            }
             JSObject ret = new JSObject();
             ret.put("isPlaying", playing);
             notifyListeners("playStateChange", ret);
@@ -95,6 +110,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
             if (isPlaylistManaged
                     && !playWhenReady
                     && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                JtecMediaService.setPendingSourceHydration(false);
                 JSObject pauseRet = new JSObject();
                 pauseRet.put("isPlaying", false);
                 notifyListeners("playStateChange", pauseRet);
@@ -141,10 +157,16 @@ public class JtecAudioPlayerPlugin extends Plugin {
             }
 
             if (isPendingMediaItem(mediaItem)) {
+                boolean shouldAutoPlay = waitingPendingAutoPlay
+                        || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                        || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                        || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                        || (activePlayer != null && activePlayer.getPlayWhenReady());
                 waitingForPendingSongId = songId;
                 waitingPendingPositionMs = 0L;
-                waitingPendingAutoPlay = activePlayer != null && activePlayer.getPlayWhenReady();
-                if (activePlayer != null) {
+                waitingPendingAutoPlay = shouldAutoPlay;
+                JtecMediaService.setPendingSourceHydration(shouldAutoPlay);
+                if (activePlayer != null && activePlayer.getPlayWhenReady()) {
                     activePlayer.pause();
                 }
                 emitTrackSourceNeededOnMain(songId);
@@ -164,6 +186,8 @@ public class JtecAudioPlayerPlugin extends Plugin {
                 }
                 emitTimeUpdateOnMain();
             } else if (playbackState == Player.STATE_ENDED) {
+                stopProgressTickerOnMain();
+                JtecMediaService.setPendingSourceHydration(false);
                 JSObject playRet = new JSObject();
                 playRet.put("isPlaying", false);
                 notifyListeners("playStateChange", playRet);
@@ -185,11 +209,15 @@ public class JtecAudioPlayerPlugin extends Plugin {
             MediaItem currentItem = activePlayer != null ? activePlayer.getCurrentMediaItem() : null;
             if (currentItem != null && isPendingMediaItem(currentItem)) {
                 String songId = currentItem.mediaId;
+                boolean shouldAutoPlay = waitingPendingAutoPlay || activePlayer.getPlayWhenReady();
                 waitingForPendingSongId = songId;
-                waitingPendingAutoPlay = activePlayer.getPlayWhenReady();
+                waitingPendingAutoPlay = shouldAutoPlay;
+                JtecMediaService.setPendingSourceHydration(shouldAutoPlay);
                 emitTrackSourceNeededOnMain(songId);
                 return;
             }
+            stopProgressTickerOnMain();
+            JtecMediaService.setPendingSourceHydration(false);
             JSObject ret = new JSObject();
             ret.put("message", error.getMessage() != null ? error.getMessage() : "Audio playback error");
             ret.put("code", error.errorCode);
@@ -206,8 +234,10 @@ public class JtecAudioPlayerPlugin extends Plugin {
             ExoPlayer activePlayer = player;
             if (activePlayer != null && activePlayer.isPlaying()) {
                 emitTimeUpdateOnMain();
+                mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS);
+            } else {
+                progressTickerRunning = false;
             }
-            mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS);
         }
     };
 
@@ -219,8 +249,10 @@ public class JtecAudioPlayerPlugin extends Plugin {
             @Override
             public void run() {
                 ExoPlayer activePlayer = ensurePlayerReadyOnMain();
-                startProgressTickerOnMain();
                 if (activePlayer != null && (activePlayer.isPlaying() || activePlayer.getPlaybackState() != Player.STATE_IDLE)) {
+                    if (activePlayer.isPlaying()) {
+                        startProgressTickerOnMain();
+                    }
                     MediaItem current = activePlayer.getCurrentMediaItem();
                     if (current != null && current.mediaId != null && !current.mediaId.isEmpty()) {
                         lastNotifiedMediaId = current.mediaId;
@@ -242,11 +274,14 @@ public class JtecAudioPlayerPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         isDestroyed = true;
+        try {
+            ioExecutor.shutdown();
+        } catch (Exception ignored) {
+        }
         Runnable cleanupTask = new Runnable() {
             @Override
             public void run() {
-                progressTickerRunning = false;
-                mainHandler.removeCallbacks(progressRunnable);
+                stopProgressTickerOnMain();
                 if (player != null && listenerAttached) {
                     try {
                         player.removeListener(playerListener);
@@ -342,6 +377,11 @@ public class JtecAudioPlayerPlugin extends Plugin {
         mainHandler.postDelayed(progressRunnable, PROGRESS_INTERVAL_MS);
     }
 
+    private void stopProgressTickerOnMain() {
+        progressTickerRunning = false;
+        mainHandler.removeCallbacks(progressRunnable);
+    }
+
     private void emitTimeUpdateOnMain() {
         ExoPlayer activePlayer = player;
         if (activePlayer == null || isDestroyed) {
@@ -382,6 +422,10 @@ public class JtecAudioPlayerPlugin extends Plugin {
     }
 
     private void ensureMediaServiceStartedOnMain(Context ctx) {
+        ensureMediaServiceStartedOnMain(ctx, false);
+    }
+
+    private void ensureMediaServiceStartedOnMain(Context ctx, boolean allowBackgroundFallback) {
         if (ctx == null) {
             throw new IllegalStateException("Cannot start JtecMediaService without Android Context");
         }
@@ -393,6 +437,12 @@ public class JtecAudioPlayerPlugin extends Plugin {
         try {
             ContextCompat.startForegroundService(appCtx, intent);
         } catch (Throwable t) {
+            if (allowBackgroundFallback
+                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && t instanceof ForegroundServiceStartNotAllowedException) {
+                Log.w(TAG, "Foreground service promotion blocked in background; continuing with shared session player", t);
+                return;
+            }
             Log.e(TAG, "Failed to start foreground JtecMediaService", t);
             throw new IllegalStateException("Failed to start background media service: " + t.getMessage(), t);
         }
@@ -454,13 +504,65 @@ public class JtecAudioPlayerPlugin extends Plugin {
         return ".jpg";
     }
 
-    private static byte[] decodeBase64Payload(String rawOrDataUri) {
-        String payload = rawOrDataUri;
+    /**
+     * Decodes a large Base64 string or data URI to disk in bounded 64KB chunks
+     * to avoid large single byte[] allocations and OutOfMemoryError crashes.
+     */
+    private static long writeBase64PayloadToFile(String rawOrDataUri, File outFile) throws IOException {
         int commaIdx = rawOrDataUri.indexOf(',');
-        if (commaIdx >= 0) {
-            payload = rawOrDataUri.substring(commaIdx + 1);
+        int start = commaIdx >= 0 ? commaIdx + 1 : 0;
+        int len = rawOrDataUri.length();
+        long totalBytes = 0L;
+        final int chunkChars = 65536; // multiple of 4
+        String carry = "";
+
+        try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(outFile), 32768)) {
+            for (int pos = start; pos < len; pos += chunkChars) {
+                int end = Math.min(len, pos + chunkChars);
+                String slice = rawOrDataUri.substring(pos, end);
+                boolean hasWs = false;
+                for (int j = 0; j < slice.length(); j++) {
+                    if (Character.isWhitespace(slice.charAt(j))) {
+                        hasWs = true;
+                        break;
+                    }
+                }
+                if (hasWs) {
+                    StringBuilder sb = new StringBuilder(slice.length());
+                    for (int j = 0; j < slice.length(); j++) {
+                        char ch = slice.charAt(j);
+                        if (!Character.isWhitespace(ch)) {
+                            sb.append(ch);
+                        }
+                    }
+                    slice = sb.toString();
+                }
+
+                String combined = carry.isEmpty() ? slice : (carry + slice);
+                int rem = (end < len) ? (combined.length() & 3) : 0;
+                int decodeLen = combined.length() - rem;
+                carry = rem > 0 ? combined.substring(decodeLen) : "";
+
+                if (decodeLen > 0) {
+                    String toDecode = rem > 0 ? combined.substring(0, decodeLen) : combined;
+                    byte[] decoded = Base64.decode(toDecode, Base64.DEFAULT);
+                    if (decoded != null && decoded.length > 0) {
+                        bos.write(decoded);
+                        totalBytes += decoded.length;
+                    }
+                }
+            }
+
+            if (!carry.isEmpty()) {
+                byte[] decoded = Base64.decode(carry, Base64.DEFAULT);
+                if (decoded != null && decoded.length > 0) {
+                    bos.write(decoded);
+                    totalBytes += decoded.length;
+                }
+            }
+            bos.flush();
         }
-        return Base64.decode(payload, Base64.DEFAULT);
+        return totalBytes;
     }
 
     private File getSubCacheDir(Context ctx, String subDir) {
@@ -471,7 +573,23 @@ public class JtecAudioPlayerPlugin extends Plugin {
         return dir;
     }
 
-    private void trimCacheDirectory(File dir, int maxFiles, long maxBytes, String protectedName) {
+    @Nullable
+    private File findCachedAudioFile(Context ctx, String songId) {
+        String safePrefix = sanitizeFileKey(songId) + ".";
+        File dir = getSubCacheDir(ctx, AUDIO_CACHE_DIR);
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return null;
+        }
+        for (File f : files) {
+            if (f.getName().startsWith(safePrefix) && f.length() > 0) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private void trimCacheDirectory(File dir, int maxFiles, long maxBytes, @Nullable String protectedName) {
         File[] files = dir.listFiles();
         if (files == null || files.length == 0) {
             return;
@@ -502,46 +620,92 @@ public class JtecAudioPlayerPlugin extends Plugin {
         }
     }
 
-    private Uri materializeArtworkUri(Context ctx, String songId, String artworkUrl, String artworkDataUrl, Uri fallbackArtUri) {
+    private Uri materializeArtworkUri(
+            Context ctx,
+            String songId,
+            String artworkUrl,
+            String artworkDataUrl,
+            Uri fallbackArtUri,
+            @Nullable boolean[] wroteNewFileFlag
+    ) {
         if (artworkUrl != null && !artworkUrl.trim().isEmpty()) {
             String trimmed = artworkUrl.trim();
             if (trimmed.startsWith("http://") || trimmed.startsWith("https://")
                     || trimmed.startsWith("file://") || trimmed.startsWith("content://")) {
-                return Uri.parse(trimmed);
+                Uri parsed = Uri.parse(trimmed);
+                artworkUriBySongId.put(songId, parsed);
+                return parsed;
             }
             if (trimmed.startsWith("data:image/")) {
-                Uri cached = writeDataImageToCache(ctx, songId, trimmed);
-                if (cached != null) return cached;
+                Uri cached = writeDataImageToCache(ctx, songId, trimmed, wroteNewFileFlag);
+                if (cached != null) {
+                    artworkUriBySongId.put(songId, cached);
+                    return cached;
+                }
             }
         }
         if (artworkDataUrl != null && artworkDataUrl.startsWith("data:image/")) {
-            Uri cached = writeDataImageToCache(ctx, songId, artworkDataUrl);
-            if (cached != null) return cached;
+            Uri cached = writeDataImageToCache(ctx, songId, artworkDataUrl, wroteNewFileFlag);
+            if (cached != null) {
+                artworkUriBySongId.put(songId, cached);
+                return cached;
+            }
+        }
+        Uri remembered = artworkUriBySongId.get(songId);
+        if (remembered != null) {
+            if ("file".equals(remembered.getScheme())) {
+                String p = remembered.getPath();
+                if (p != null && new File(p).exists()) {
+                    return remembered;
+                }
+                artworkUriBySongId.remove(songId);
+            } else {
+                return remembered;
+            }
         }
         return fallbackArtUri;
     }
 
     @Nullable
     private Uri writeDataImageToCache(Context ctx, String key, String dataUri) {
+        return writeDataImageToCache(ctx, key, dataUri, null);
+    }
+
+    @Nullable
+    private Uri writeDataImageToCache(Context ctx, String key, String dataUri, @Nullable boolean[] wroteNewFileFlag) {
         try {
             String ext = resolveImageExtensionFromDataUri(dataUri);
             String safeKey = sanitizeFileKey(key) + "_" + Integer.toHexString(dataUri.hashCode());
+            Uri memHit = artworkUriByKey.get(safeKey);
+            if (memHit != null && memHit.getPath() != null && new File(memHit.getPath()).exists()) {
+                return memHit;
+            }
+
             File dir = getSubCacheDir(ctx, ART_CACHE_DIR);
             File outFile = new File(dir, safeKey + ext);
             if (outFile.exists() && outFile.length() > 0) {
                 outFile.setLastModified(System.currentTimeMillis());
-                return Uri.fromFile(outFile);
+                Uri uri = Uri.fromFile(outFile);
+                artworkUriByKey.put(safeKey, uri);
+                return uri;
             }
-            byte[] decoded = decodeBase64Payload(dataUri);
-            if (decoded == null || decoded.length == 0) {
+            long written = writeBase64PayloadToFile(dataUri, outFile);
+            if (written <= 0L) {
+                try {
+                    outFile.delete();
+                } catch (Exception ignored) {
+                }
                 return null;
             }
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                fos.write(decoded);
+            Uri uri = Uri.fromFile(outFile);
+            artworkUriByKey.put(safeKey, uri);
+            if (wroteNewFileFlag != null && wroteNewFileFlag.length > 0) {
+                wroteNewFileFlag[0] = true;
+            } else {
+                trimCacheDirectory(dir, MAX_ART_CACHE_FILES, 0L, outFile.getName());
             }
-            trimCacheDirectory(dir, MAX_ART_CACHE_FILES, 0L, outFile.getName());
-            return Uri.fromFile(outFile);
-        } catch (Exception e) {
+            return uri;
+        } catch (Throwable e) {
             Log.w(TAG, "Failed to materialize artwork data URI: " + e.getMessage());
             return null;
         }
@@ -597,18 +761,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        String safePrefix = sanitizeFileKey(songId) + ".";
-        File dir = getSubCacheDir(ctx, AUDIO_CACHE_DIR);
-        File[] files = dir.listFiles();
-        File matched = null;
-        if (files != null) {
-            for (File f : files) {
-                if (f.getName().startsWith(safePrefix) && f.length() > 0) {
-                    matched = f;
-                    break;
-                }
-            }
-        }
+        File matched = findCachedAudioFile(ctx, songId);
         JSObject ret = new JSObject();
         if (matched != null) {
             matched.setLastModified(System.currentTimeMillis());
@@ -628,27 +781,49 @@ public class JtecAudioPlayerPlugin extends Plugin {
             call.reject("songId and base64 audio data are required");
             return;
         }
-        try {
-            String ext = resolveExtensionFromDataUri(data);
-            byte[] decoded = decodeBase64Payload(data);
-            if (decoded == null || decoded.length == 0) {
-                call.reject("Decoded audio data is empty");
-                return;
-            }
-            File dir = getSubCacheDir(ctx, AUDIO_CACHE_DIR);
-            File target = new File(dir, sanitizeFileKey(songId) + ext);
-            try (FileOutputStream fos = new FileOutputStream(target)) {
-                fos.write(decoded);
-            }
-            target.setLastModified(System.currentTimeMillis());
-            trimCacheDirectory(dir, MAX_AUDIO_CACHE_FILES, MAX_AUDIO_CACHE_BYTES, target.getName());
+        ioExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                File target = null;
+                try {
+                    File existing = findCachedAudioFile(ctx, songId);
+                    if (existing != null) {
+                        existing.setLastModified(System.currentTimeMillis());
+                        JSObject ret = new JSObject();
+                        ret.put("uri", Uri.fromFile(existing).toString());
+                        call.resolve(ret);
+                        return;
+                    }
 
-            JSObject ret = new JSObject();
-            ret.put("uri", Uri.fromFile(target).toString());
-            call.resolve(ret);
-        } catch (Exception e) {
-            call.reject("Failed to cache track audio: " + e.getMessage(), e);
-        }
+                    String ext = resolveExtensionFromDataUri(data);
+                    File dir = getSubCacheDir(ctx, AUDIO_CACHE_DIR);
+                    target = new File(dir, sanitizeFileKey(songId) + ext);
+                    long written = writeBase64PayloadToFile(data, target);
+                    if (written <= 0L) {
+                        try {
+                            target.delete();
+                        } catch (Exception ignored) {
+                        }
+                        call.reject("Decoded audio data is empty");
+                        return;
+                    }
+                    target.setLastModified(System.currentTimeMillis());
+                    trimCacheDirectory(dir, MAX_AUDIO_CACHE_FILES, MAX_AUDIO_CACHE_BYTES, target.getName());
+
+                    JSObject ret = new JSObject();
+                    ret.put("uri", Uri.fromFile(target).toString());
+                    call.resolve(ret);
+                } catch (Throwable t) {
+                    if (target != null) {
+                        try {
+                            target.delete();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    call.reject("Failed to cache track audio: " + t.getMessage());
+                }
+            }
+        });
     }
 
     @PluginMethod
@@ -660,14 +835,20 @@ public class JtecAudioPlayerPlugin extends Plugin {
             call.reject("songId and dataUrl are required");
             return;
         }
-        Uri cached = writeDataImageToCache(ctx, songId, dataUrl);
-        if (cached == null) {
-            call.reject("Failed to decode artwork image data");
-            return;
-        }
-        JSObject ret = new JSObject();
-        ret.put("uri", cached.toString());
-        call.resolve(ret);
+        ioExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                Uri cached = writeDataImageToCache(ctx, songId, dataUrl);
+                if (cached == null) {
+                    call.reject("Failed to decode artwork image data");
+                    return;
+                }
+                artworkUriBySongId.put(songId, cached);
+                JSObject ret = new JSObject();
+                ret.put("uri", cached.toString());
+                call.resolve(ret);
+            }
+        });
     }
 
     @PluginMethod
@@ -692,131 +873,161 @@ public class JtecAudioPlayerPlugin extends Plugin {
         final Boolean autoplayNext = call.getBoolean("autoplayNext");
         final String fallbackArtDataUrl = call.getString("fallbackArtworkDataUrl");
 
-        final Uri fallbackArtUri = (fallbackArtDataUrl != null && fallbackArtDataUrl.startsWith("data:image/"))
-                ? writeDataImageToCache(ctx, "jtec_default_fallback", fallbackArtDataUrl)
-                : null;
-
-        final List<MediaItem> mediaItems = new ArrayList<>(rawItems.length());
-        int resolvedTargetIdx = Math.min(requestedIndex, rawItems.length() - 1);
-
-        try {
-            for (int i = 0; i < rawItems.length(); i++) {
-                JSONObject obj = rawItems.getJSONObject(i);
-                String songId = obj.optString("songId", "");
-                if (songId.isEmpty()) continue;
-
-                String rawUri = obj.optString("uri", "");
-                if (rawUri.startsWith("blob:")) {
-                    call.reject("WebView blob URLs cannot be passed directly to ExoPlayer");
-                    return;
-                }
-                Uri itemUri = rawUri.isEmpty()
-                        ? Uri.parse(PENDING_SCHEME + "://" + Uri.encode(songId))
-                        : Uri.parse(rawUri);
-
-                String title = obj.optString("title", "Untitled Track");
-                String artist = obj.optString("artist", "JTEC MUSIC");
-                String album = obj.optString("album", "JTEC MUSIC");
-                String artUrl = obj.optString("artworkUrl", "");
-                String artDataUrl = obj.optString("artworkDataUrl", "");
-                Uri artUri = materializeArtworkUri(ctx, songId, artUrl, artDataUrl, fallbackArtUri);
-
-                MediaItem item = buildMediaItem(songId, itemUri, title, artist, album, artUri);
-                if (activeSongId != null && activeSongId.equals(songId)) {
-                    resolvedTargetIdx = mediaItems.size();
-                }
-                mediaItems.add(item);
-            }
-        } catch (Exception e) {
-            call.reject("Failed to parse queue items: " + e.getMessage(), e);
-            return;
-        }
-
-        if (mediaItems.isEmpty()) {
-            call.reject("No valid tracks in queue");
-            return;
-        }
-
-        final int targetIdx = Math.max(0, Math.min(resolvedTargetIdx, mediaItems.size() - 1));
-
-        runOnMainThread(call, new Runnable() {
+        ioExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                ExoPlayer activePlayer = ensurePlayerReadyOnMain();
-                if (activePlayer == null) {
-                    call.reject("Player not initialized");
+                if (isDestroyed) {
+                    call.reject("Audio plugin is destroyed");
                     return;
                 }
 
-                isPlaylistManaged = true;
-                applyPlaybackModeOnMain(activePlayer, repeatModeStr, autoplayNext);
-
-                MediaItem currentItem = activePlayer.getCurrentMediaItem();
-                MediaItem targetItem = mediaItems.get(targetIdx);
-                boolean canPreserve = preservePlaying
-                        && currentItem != null
-                        && currentItem.mediaId != null
-                        && currentItem.mediaId.equals(targetItem.mediaId)
-                        && activePlayer.getMediaItemCount() > 0
-                        && activePlayer.getPlaybackState() != Player.STATE_IDLE
-                        && !isPendingMediaItem(currentItem)
-                        && !isPendingMediaItem(targetItem);
-
-                if (canPreserve) {
-                    int oldIdx = activePlayer.getCurrentMediaItemIndex();
-                    int oldCount = activePlayer.getMediaItemCount();
-                    if (oldIdx >= 0 && oldIdx < oldCount) {
-                        if (oldIdx + 1 < oldCount) {
-                            activePlayer.removeMediaItems(oldIdx + 1, oldCount);
-                        }
-                        if (oldIdx > 0) {
-                            activePlayer.removeMediaItems(0, oldIdx);
-                        }
-                        if (targetIdx > 0) {
-                            activePlayer.addMediaItems(0, mediaItems.subList(0, targetIdx));
-                        }
-                        if (targetIdx + 1 < mediaItems.size()) {
-                            activePlayer.addMediaItems(targetIdx + 1, mediaItems.subList(targetIdx + 1, mediaItems.size()));
-                        }
-                        if (!targetItem.equals(currentItem)) {
-                            activePlayer.replaceMediaItem(targetIdx, targetItem);
-                        }
-                        lastNotifiedMediaId = targetItem.mediaId;
-                        requestUpcomingPendingSourceOnMain(activePlayer, targetIdx);
-                        call.resolve();
-                        return;
+                final boolean[] wroteArtFile = new boolean[]{false};
+                Uri fallbackArtUri = cachedFallbackArtUri;
+                if (fallbackArtDataUrl != null && fallbackArtDataUrl.startsWith("data:image/")) {
+                    Uri resolvedFallback = writeDataImageToCache(ctx, "jtec_default_fallback", fallbackArtDataUrl, wroteArtFile);
+                    if (resolvedFallback != null) {
+                        cachedFallbackArtUri = resolvedFallback;
+                        fallbackArtUri = resolvedFallback;
+                    }
+                } else if (fallbackArtUri != null && "file".equals(fallbackArtUri.getScheme())) {
+                    String path = fallbackArtUri.getPath();
+                    if (path == null || !new File(path).exists()) {
+                        fallbackArtUri = null;
+                        cachedFallbackArtUri = null;
                     }
                 }
 
-                waitingForPendingSongId = null;
-                waitingPendingPositionMs = 0L;
-                waitingPendingAutoPlay = false;
+                final List<MediaItem> mediaItems = new ArrayList<>(rawItems.length());
+                int resolvedTargetIdx = Math.min(requestedIndex, rawItems.length() - 1);
 
-                long startPosMs = Math.round(startPosSec * 1000.0);
-                lastNotifiedMediaId = targetItem.mediaId;
-                activePlayer.stop();
-                activePlayer.setMediaItems(mediaItems, targetIdx, startPosMs);
-                cleanupActiveTempFileOnMain();
+                try {
+                    for (int i = 0; i < rawItems.length(); i++) {
+                        JSONObject obj = rawItems.getJSONObject(i);
+                        String songId = obj.optString("songId", "");
+                        if (songId.isEmpty()) continue;
 
-                if (isPendingMediaItem(targetItem)) {
-                    waitingForPendingSongId = targetItem.mediaId;
-                    waitingPendingPositionMs = startPosMs;
-                    waitingPendingAutoPlay = autoPlay;
-                    emitTrackSourceNeededOnMain(targetItem.mediaId);
-                    call.resolve();
+                        String rawUri = obj.optString("uri", "");
+                        if (rawUri.startsWith("blob:")) {
+                            call.reject("WebView blob URLs cannot be passed directly to ExoPlayer");
+                            return;
+                        }
+                        Uri itemUri = rawUri.isEmpty()
+                                ? Uri.parse(PENDING_SCHEME + "://" + Uri.encode(songId))
+                                : Uri.parse(rawUri);
+
+                        String title = obj.optString("title", "Untitled Track");
+                        String artist = obj.optString("artist", "JTEC MUSIC");
+                        String album = obj.optString("album", "JTEC MUSIC");
+                        String artUrl = obj.optString("artworkUrl", "");
+                        String artDataUrl = obj.optString("artworkDataUrl", "");
+                        Uri artUri = materializeArtworkUri(ctx, songId, artUrl, artDataUrl, fallbackArtUri, wroteArtFile);
+
+                        MediaItem item = buildMediaItem(songId, itemUri, title, artist, album, artUri);
+                        if (activeSongId != null && activeSongId.equals(songId)) {
+                            resolvedTargetIdx = mediaItems.size();
+                        }
+                        mediaItems.add(item);
+                    }
+                } catch (Throwable e) {
+                    call.reject("Failed to parse queue items: " + e.getMessage());
                     return;
                 }
 
-                activePlayer.prepare();
-                if (hasAppliedEffects) {
-                    applyStoredEffectsOnMain(activePlayer);
+                if (wroteArtFile[0]) {
+                    trimCacheDirectory(getSubCacheDir(ctx, ART_CACHE_DIR), MAX_ART_CACHE_FILES, 0L, null);
                 }
-                if (autoPlay) {
-                    ensureMediaServiceStartedOnMain(ctx);
-                    activePlayer.play();
+
+                if (mediaItems.isEmpty()) {
+                    call.reject("No valid tracks in queue");
+                    return;
                 }
-                requestUpcomingPendingSourceOnMain(activePlayer, targetIdx);
-                call.resolve();
+
+                final int targetIdx = Math.max(0, Math.min(resolvedTargetIdx, mediaItems.size() - 1));
+
+                runOnMainThread(call, new Runnable() {
+                    @Override
+                    public void run() {
+                        ExoPlayer activePlayer = ensurePlayerReadyOnMain();
+                        if (activePlayer == null) {
+                            call.reject("Player not initialized");
+                            return;
+                        }
+
+                        isPlaylistManaged = true;
+                        applyPlaybackModeOnMain(activePlayer, repeatModeStr, autoplayNext);
+
+                        MediaItem currentItem = activePlayer.getCurrentMediaItem();
+                        MediaItem targetItem = mediaItems.get(targetIdx);
+                        boolean canPreserve = preservePlaying
+                                && currentItem != null
+                                && currentItem.mediaId != null
+                                && currentItem.mediaId.equals(targetItem.mediaId)
+                                && activePlayer.getMediaItemCount() > 0
+                                && activePlayer.getPlaybackState() != Player.STATE_IDLE
+                                && !isPendingMediaItem(currentItem)
+                                && !isPendingMediaItem(targetItem);
+
+                        if (canPreserve) {
+                            int oldIdx = activePlayer.getCurrentMediaItemIndex();
+                            int oldCount = activePlayer.getMediaItemCount();
+                            if (oldIdx >= 0 && oldIdx < oldCount) {
+                                if (oldIdx + 1 < oldCount) {
+                                    activePlayer.removeMediaItems(oldIdx + 1, oldCount);
+                                }
+                                if (oldIdx > 0) {
+                                    activePlayer.removeMediaItems(0, oldIdx);
+                                }
+                                if (targetIdx > 0) {
+                                    activePlayer.addMediaItems(0, mediaItems.subList(0, targetIdx));
+                                }
+                                if (targetIdx + 1 < mediaItems.size()) {
+                                    activePlayer.addMediaItems(targetIdx + 1, mediaItems.subList(targetIdx + 1, mediaItems.size()));
+                                }
+                                if (!targetItem.equals(currentItem)) {
+                                    activePlayer.replaceMediaItem(targetIdx, targetItem);
+                                }
+                                lastNotifiedMediaId = targetItem.mediaId;
+                                requestUpcomingPendingSourceOnMain(activePlayer, targetIdx);
+                                call.resolve();
+                                return;
+                            }
+                        }
+
+                        waitingForPendingSongId = null;
+                        waitingPendingPositionMs = 0L;
+                        waitingPendingAutoPlay = false;
+
+                        long startPosMs = Math.round(startPosSec * 1000.0);
+                        lastNotifiedMediaId = targetItem.mediaId;
+
+                        if (isPendingMediaItem(targetItem)) {
+                            activePlayer.pause();
+                            activePlayer.setMediaItems(mediaItems, targetIdx, startPosMs);
+                            cleanupActiveTempFileOnMain();
+                            waitingForPendingSongId = targetItem.mediaId;
+                            waitingPendingPositionMs = startPosMs;
+                            waitingPendingAutoPlay = autoPlay;
+                            JtecMediaService.setPendingSourceHydration(autoPlay);
+                            emitTrackSourceNeededOnMain(targetItem.mediaId);
+                            call.resolve();
+                            return;
+                        }
+
+                        JtecMediaService.setPendingSourceHydration(false);
+                        activePlayer.setMediaItems(mediaItems, targetIdx, startPosMs);
+                        cleanupActiveTempFileOnMain();
+                        activePlayer.prepare();
+                        if (hasAppliedEffects) {
+                            applyStoredEffectsOnMain(activePlayer);
+                        }
+                        if (autoPlay) {
+                            ensureMediaServiceStartedOnMain(ctx);
+                            activePlayer.play();
+                        }
+                        requestUpcomingPendingSourceOnMain(activePlayer, targetIdx);
+                        call.resolve();
+                    }
+                });
             }
         });
     }
@@ -881,6 +1092,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     waitingForPendingSongId = null;
                     waitingPendingPositionMs = 0L;
                     waitingPendingAutoPlay = false;
+                    JtecMediaService.setPendingSourceHydration(false);
 
                     activePlayer.seekTo(matchedIdx, seekMs);
                     activePlayer.prepare();
@@ -888,7 +1100,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         applyStoredEffectsOnMain(activePlayer);
                     }
                     if (shouldPlay && ctx != null) {
-                        ensureMediaServiceStartedOnMain(ctx);
+                        ensureMediaServiceStartedOnMain(ctx, true);
                         activePlayer.play();
                     }
                 }
@@ -931,6 +1143,19 @@ public class JtecAudioPlayerPlugin extends Plugin {
                 if (count > 0) {
                     int curIdx = activePlayer.getCurrentMediaItemIndex();
                     int nextIdx = (curIdx >= 0 && curIdx + 1 < count) ? (curIdx + 1) : 0;
+                    MediaItem targetItem = activePlayer.getMediaItemAt(nextIdx);
+                    if (isPendingMediaItem(targetItem)) {
+                        waitingForPendingSongId = targetItem.mediaId;
+                        waitingPendingPositionMs = 0L;
+                        waitingPendingAutoPlay = true;
+                        JtecMediaService.setPendingSourceHydration(true);
+                        activePlayer.pause();
+                        activePlayer.seekTo(nextIdx, 0L);
+                        emitTrackSourceNeededOnMain(targetItem.mediaId);
+                        call.resolve();
+                        return;
+                    }
+                    JtecMediaService.setPendingSourceHydration(false);
                     activePlayer.seekTo(nextIdx, 0L);
                     if (activePlayer.getPlaybackState() == Player.STATE_IDLE) {
                         activePlayer.prepare();
@@ -963,6 +1188,19 @@ public class JtecAudioPlayerPlugin extends Plugin {
                 if (count > 0) {
                     int curIdx = activePlayer.getCurrentMediaItemIndex();
                     int prevIdx = (curIdx > 0) ? (curIdx - 1) : (count - 1);
+                    MediaItem targetItem = activePlayer.getMediaItemAt(prevIdx);
+                    if (isPendingMediaItem(targetItem)) {
+                        waitingForPendingSongId = targetItem.mediaId;
+                        waitingPendingPositionMs = 0L;
+                        waitingPendingAutoPlay = true;
+                        JtecMediaService.setPendingSourceHydration(true);
+                        activePlayer.pause();
+                        activePlayer.seekTo(prevIdx, 0L);
+                        emitTrackSourceNeededOnMain(targetItem.mediaId);
+                        call.resolve();
+                        return;
+                    }
+                    JtecMediaService.setPendingSourceHydration(false);
                     activePlayer.seekTo(prevIdx, 0L);
                     if (activePlayer.getPlaybackState() == Player.STATE_IDLE) {
                         activePlayer.prepare();
@@ -1004,8 +1242,8 @@ public class JtecAudioPlayerPlugin extends Plugin {
                 }
                 isPlaylistManaged = false;
                 waitingForPendingSongId = null;
-                activePlayer.stop();
-                Uri artUri = ctx != null ? materializeArtworkUri(ctx, songId, artUrl, null, null) : null;
+                JtecMediaService.setPendingSourceHydration(false);
+                Uri artUri = ctx != null ? materializeArtworkUri(ctx, songId, artUrl, null, null, null) : null;
                 MediaItem mediaItem = buildMediaItem(songId, Uri.parse(url), title, artist, album, artUri);
                 activePlayer.setMediaItem(mediaItem);
                 cleanupActiveTempFileOnMain();
@@ -1020,7 +1258,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
 
     @PluginMethod
     public void loadBase64Audio(final PluginCall call) {
-        String base64Data = call.getString("data");
+        final String base64Data = call.getString("data");
         if (base64Data == null || base64Data.isEmpty()) {
             call.reject("Base64 data is required");
             return;
@@ -1037,57 +1275,64 @@ public class JtecAudioPlayerPlugin extends Plugin {
         final String album = call.getString("album", "JTEC MUSIC");
         final String artUrl = call.getString("artworkUrl", "");
 
-        final File tempFile;
-        try {
-            String ext = resolveExtensionFromDataUri(base64Data);
-            byte[] decodedBytes = decodeBase64Payload(base64Data);
-            if (decodedBytes == null || decodedBytes.length == 0) {
-                call.reject("Decoded audio data is empty");
-                return;
-            }
-            String fileName = "jtec_native_playback_" + System.currentTimeMillis() + "_" + TEMP_FILE_SEQ.incrementAndGet() + ext;
-            tempFile = new File(ctx.getCacheDir(), fileName);
-            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                fos.write(decodedBytes);
-            }
-        } catch (Exception e) {
-            call.reject("Failed to decode base64 audio: " + e.getMessage(), e);
-            return;
-        }
-
-        runOnMainThread(call, new Runnable() {
+        ioExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                ExoPlayer activePlayer = ensurePlayerReadyOnMain();
-                if (activePlayer == null) {
-                    try {
-                        tempFile.delete();
-                    } catch (Exception ignored) {
+                final File tempFile;
+                try {
+                    String ext = resolveExtensionFromDataUri(base64Data);
+                    String fileName = "jtec_native_playback_" + System.currentTimeMillis() + "_" + TEMP_FILE_SEQ.incrementAndGet() + ext;
+                    tempFile = new File(ctx.getCacheDir(), fileName);
+                    long written = writeBase64PayloadToFile(base64Data, tempFile);
+                    if (written <= 0L) {
+                        try {
+                            tempFile.delete();
+                        } catch (Exception ignored) {
+                        }
+                        call.reject("Decoded audio data is empty");
+                        return;
                     }
-                    call.reject("Player not initialized");
+                } catch (Throwable e) {
+                    call.reject("Failed to decode base64 audio: " + e.getMessage());
                     return;
                 }
-                try {
-                    isPlaylistManaged = false;
-                    waitingForPendingSongId = null;
-                    activePlayer.stop();
-                    Uri artUri = materializeArtworkUri(ctx, songId, artUrl, null, null);
-                    MediaItem mediaItem = buildMediaItem(songId, Uri.fromFile(tempFile), title, artist, album, artUri);
-                    activePlayer.setMediaItem(mediaItem);
-                    cleanupActiveTempFileOnMain();
-                    activeTempFile = tempFile;
-                    activePlayer.prepare();
-                    if (hasAppliedEffects) {
-                        applyStoredEffectsOnMain(activePlayer);
+
+                final Uri artUri = materializeArtworkUri(ctx, songId, artUrl, null, null, null);
+
+                runOnMainThread(call, new Runnable() {
+                    @Override
+                    public void run() {
+                        ExoPlayer activePlayer = ensurePlayerReadyOnMain();
+                        if (activePlayer == null) {
+                            try {
+                                tempFile.delete();
+                            } catch (Exception ignored) {
+                            }
+                            call.reject("Player not initialized");
+                            return;
+                        }
+                        try {
+                            isPlaylistManaged = false;
+                            waitingForPendingSongId = null;
+                            JtecMediaService.setPendingSourceHydration(false);
+                            MediaItem mediaItem = buildMediaItem(songId, Uri.fromFile(tempFile), title, artist, album, artUri);
+                            activePlayer.setMediaItem(mediaItem);
+                            cleanupActiveTempFileOnMain();
+                            activeTempFile = tempFile;
+                            activePlayer.prepare();
+                            if (hasAppliedEffects) {
+                                applyStoredEffectsOnMain(activePlayer);
+                            }
+                            call.resolve();
+                        } catch (Exception e) {
+                            try {
+                                tempFile.delete();
+                            } catch (Exception ignored) {
+                            }
+                            throw e;
+                        }
                     }
-                    call.resolve();
-                } catch (Exception e) {
-                    try {
-                        tempFile.delete();
-                    } catch (Exception ignored) {
-                    }
-                    throw e;
-                }
+                });
             }
         });
     }
@@ -1102,19 +1347,32 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     call.reject("Player not initialized");
                     return;
                 }
-                ensureMediaServiceStartedOnMain(getContext());
-                if (hasAppliedEffects) {
-                    applyStoredEffectsOnMain(activePlayer);
-                }
                 if (activePlayer.getPlaybackState() == Player.STATE_IDLE && activePlayer.getMediaItemCount() > 0) {
                     MediaItem cur = activePlayer.getCurrentMediaItem();
                     if (isPendingMediaItem(cur)) {
+                        waitingForPendingSongId = cur.mediaId;
                         waitingPendingAutoPlay = true;
+                        JtecMediaService.setPendingSourceHydration(true);
                         emitTrackSourceNeededOnMain(cur.mediaId);
                         call.resolve();
                         return;
                     }
                     activePlayer.prepare();
+                } else {
+                    MediaItem cur = activePlayer.getCurrentMediaItem();
+                    if (isPendingMediaItem(cur)) {
+                        waitingForPendingSongId = cur.mediaId;
+                        waitingPendingAutoPlay = true;
+                        JtecMediaService.setPendingSourceHydration(true);
+                        emitTrackSourceNeededOnMain(cur.mediaId);
+                        call.resolve();
+                        return;
+                    }
+                }
+                JtecMediaService.setPendingSourceHydration(false);
+                ensureMediaServiceStartedOnMain(getContext());
+                if (hasAppliedEffects) {
+                    applyStoredEffectsOnMain(activePlayer);
                 }
                 activePlayer.play();
                 call.resolve();
@@ -1133,6 +1391,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     return;
                 }
                 waitingPendingAutoPlay = false;
+                JtecMediaService.setPendingSourceHydration(false);
                 activePlayer.pause();
                 call.resolve();
             }

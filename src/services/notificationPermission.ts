@@ -6,44 +6,76 @@ let isRequesting = false;
 
 export type NotificationStatus = 'granted' | 'denied' | 'prompt';
 
+export interface NotificationPluginLike {
+  checkPermissions(): Promise<{ display: string }>;
+  requestPermissions(): Promise<{ display: string }>;
+}
+
+let pluginOverride: NotificationPluginLike | null = null;
+
+function getPlugin(): NotificationPluginLike {
+  return pluginOverride || LocalNotifications;
+}
+
 export const NotificationPermissionManager = {
+  setPluginOverrideForTesting(plugin: NotificationPluginLike | null): void {
+    pluginOverride = plugin;
+  },
+
   /**
-   * When running natively on Android, the first time the user starts playing a song,
-   * checks permission and requests it once if not already granted.
+   * When running natively on Android, checks notification permission on playback start,
+   * requests it once if not yet asked, and returns the resulting status.
    */
-  async checkAndRequestOnFirstPlay(): Promise<void> {
-    if (!Capacitor.isNativePlatform()) return;
-    if (isRequesting) return;
+  async checkAndRequestOnFirstPlay(): Promise<NotificationStatus> {
+    if (!Capacitor.isNativePlatform()) return 'granted';
+    if (isRequesting) return 'prompt';
 
     try {
       const alreadyAsked = localStorage.getItem(NOTIFICATION_ASKED_STORAGE_KEY) === 'true';
-      if (alreadyAsked) return;
-
       isRequesting = true;
+      const plugin = getPlugin();
+
       let status;
       try {
-        status = await LocalNotifications.checkPermissions();
+        status = await plugin.checkPermissions();
       } catch (checkErr) {
         console.warn('Could not check notification permissions:', checkErr);
         localStorage.setItem(NOTIFICATION_ASKED_STORAGE_KEY, 'true');
-        return;
+        return 'prompt';
       }
 
-      if (status && status.display !== 'granted') {
+      if (status?.display === 'granted') {
         localStorage.setItem(NOTIFICATION_ASKED_STORAGE_KEY, 'true');
-        try {
-          await LocalNotifications.requestPermissions();
-        } catch (reqErr) {
-          console.warn('Could not request notification permissions:', reqErr);
-        }
-      } else {
-        localStorage.setItem(NOTIFICATION_ASKED_STORAGE_KEY, 'true');
+        return 'granted';
+      }
+
+      if (alreadyAsked) {
+        return status?.display === 'denied' ? 'denied' : 'prompt';
+      }
+
+      localStorage.setItem(NOTIFICATION_ASKED_STORAGE_KEY, 'true');
+      try {
+        const res = await plugin.requestPermissions();
+        if (res?.display === 'granted') return 'granted';
+        if (res?.display === 'denied') return 'denied';
+        return 'prompt';
+      } catch (reqErr) {
+        console.warn('Could not request notification permissions:', reqErr);
+        return 'denied';
       }
     } catch (err) {
       console.warn('Error checking/requesting notification permissions:', err);
+      return 'prompt';
     } finally {
       isRequesting = false;
     }
+  },
+
+  /**
+   * Returns a concise explanation when Android 13+ notification permission is denied.
+   */
+  getDeniedExplanationMessage(): string {
+    return 'Notifications are disabled. Enable JTEC MUSIC in Android Settings > Apps > Notifications for lock-screen & background playback controls.';
   },
 
   /**
@@ -52,7 +84,7 @@ export const NotificationPermissionManager = {
   async getPermissionStatus(): Promise<NotificationStatus> {
     if (Capacitor.isNativePlatform()) {
       try {
-        const status = await LocalNotifications.checkPermissions();
+        const status = await getPlugin().checkPermissions();
         if (status.display === 'granted') return 'granted';
         if (status.display === 'denied') return 'denied';
         return 'prompt';
@@ -76,7 +108,7 @@ export const NotificationPermissionManager = {
   async requestPermission(): Promise<NotificationStatus> {
     if (Capacitor.isNativePlatform()) {
       try {
-        const res = await LocalNotifications.requestPermissions();
+        const res = await getPlugin().requestPermissions();
         return res.display === 'granted' ? 'granted' : res.display === 'denied' ? 'denied' : 'prompt';
       } catch {
         return 'denied';

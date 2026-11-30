@@ -769,7 +769,17 @@ export default function App() {
   effectsRef.current = effects;
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
+  const lastUiTimeUpdateRef = useRef(-1);
+  const lastUiDurationUpdateRef = useRef(-1);
+  const precacheTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const precacheTokenRef = useRef(0);
+  const notifDeniedNoticeShownRef = useRef(false);
   const handleNextTrackRef = useRef<(isAutoAdvance?: boolean) => void>(() => {});
+  const handleTogglePlayRef = useRef<() => Promise<void> | void>(() => {});
+  const handleSeekRef = useRef<(seconds: number) => void>(() => {});
+  const handleToggleFavoriteRef = useRef<(song: Song) => Promise<void> | void>(() => {});
 
   // Synchronize cloud songs with local state & IndexedDB cache
   const syncCloudWithLocalSongs = async (cloudList: CloudSong[]) => {
@@ -1220,28 +1230,72 @@ export default function App() {
     [resolveLocalBlobForSong]
   );
 
-  const precacheAdjacentNativeTracks = useCallback(
-    async (activeQueue: Song[], activeIndex: number) => {
-      if (!audioEngine.isAndroidNative() || activeQueue.length <= 1 || activeIndex < 0) return;
-      const len = activeQueue.length;
-      const candidateIndices = Array.from(
-        new Set([(activeIndex + 1) % len, (activeIndex + 2) % len, (activeIndex - 1 + len) % len])
-      ).filter((idx) => idx !== activeIndex);
+  const checkNotificationPermissionOnPlay = useCallback(() => {
+    NotificationPermissionManager.checkAndRequestOnFirstPlay()
+      .then((status) => {
+        if (status === 'denied' && !notifDeniedNoticeShownRef.current) {
+          notifDeniedNoticeShownRef.current = true;
+          const msg = NotificationPermissionManager.getDeniedExplanationMessage();
+          AppLogger.warning('Player', 'notification_permission_denied', msg);
+          setGlobalError(msg);
+          setTimeout(() => {
+            setGlobalError((prev) => (prev === msg ? null : prev));
+          }, 5000);
+        }
+      })
+      .catch(() => {
+        // ignore permission prompt cancellation
+      });
+  }, []);
 
-      for (const idx of candidateIndices) {
-        const candidate = activeQueue[idx];
-        if (!candidate) continue;
+  const precacheAdjacentNativeTracks = useCallback(
+    (activeQueue: Song[], activeIndex: number) => {
+      if (!audioEngine.isAndroidNative() || activeQueue.length <= 1 || activeIndex < 0) return;
+      if (precacheTimerRef.current) {
+        clearTimeout(precacheTimerRef.current);
+        precacheTimerRef.current = null;
+      }
+      const token = ++precacheTokenRef.current;
+      const len = activeQueue.length;
+      const nextIdx = (activeIndex + 1) % len;
+      if (nextIdx === activeIndex) return;
+      const candidate = activeQueue[nextIdx];
+      if (!candidate) return;
+
+      precacheTimerRef.current = setTimeout(async () => {
+        precacheTimerRef.current = null;
+        if (token !== precacheTokenRef.current) return;
         try {
-          const uri = await hydrateSongUriForNative(candidate);
-          if (uri) {
+          const existingUri = await audioEngine.getCachedNativeUri(candidate.id);
+          if (token !== precacheTokenRef.current) return;
+          if (existingUri) {
+            await audioEngine.updateNativeQueueItemUri(candidate.id, existingUri, false);
+            return;
+          }
+
+          const blob = await resolveLocalBlobForSong(candidate);
+          if (token !== precacheTokenRef.current) return;
+
+          const MAX_PRECACHE_BLOB_BYTES = 40 * 1024 * 1024;
+          let uri: string | null = null;
+          if (blob) {
+            if (blob.size > MAX_PRECACHE_BLOB_BYTES) {
+              return;
+            }
+            uri = await audioEngine.cacheLocalTrackForNative(candidate.id, blob);
+          } else if (candidate.audioUrl && !candidate.audioUrl.startsWith('blob:')) {
+            uri = candidate.audioUrl;
+          }
+
+          if (uri && token === precacheTokenRef.current) {
             await audioEngine.updateNativeQueueItemUri(candidate.id, uri, false);
           }
         } catch (err) {
           console.warn('Adjacent native track pre-cache warning:', candidate.id, err);
         }
-      }
+      }, 1200);
     },
-    [hydrateSongUriForNative]
+    [resolveLocalBlobForSong]
   );
 
   const syncQueueStructureToNative = useCallback(async (nextQueue: Song[]) => {
@@ -1278,9 +1332,19 @@ export default function App() {
   // Hook Audio Engine events
   useEffect(() => {
     const unsubTime = audioEngine.onTimeUpdate((curr, dur) => {
-      setCurrentTime(curr);
-      setDuration(dur);
-      MediaSessionManager.updatePositionState(curr, dur, effects.playbackRate);
+      currentTimeRef.current = curr;
+      durationRef.current = dur;
+
+      if (Math.abs(curr - lastUiTimeUpdateRef.current) >= 0.25 || (curr === 0 && lastUiTimeUpdateRef.current !== 0)) {
+        lastUiTimeUpdateRef.current = curr;
+        setCurrentTime(curr);
+      }
+      if (Math.abs(dur - lastUiDurationUpdateRef.current) >= 0.25 || (dur > 0 && lastUiDurationUpdateRef.current <= 0)) {
+        lastUiDurationUpdateRef.current = dur;
+        setDuration(dur);
+      }
+
+      MediaSessionManager.updatePositionState(curr, dur, effectsRef.current.playbackRate);
     });
 
     const unsubPlayState = audioEngine.onPlayStateChange((playing) => {
@@ -1306,14 +1370,18 @@ export default function App() {
 
       setCurrentSong(matched);
       currentSongRef.current = matched;
+      lastUiTimeUpdateRef.current = 0;
       setCurrentTime(0);
       currentTimeRef.current = 0;
-      setDuration(matched.duration || 0);
+      const nextDur = matched.duration || 0;
+      lastUiDurationUpdateRef.current = nextDur;
+      durationRef.current = nextDur;
+      setDuration(nextDur);
 
       MediaSessionManager.publishNowPlaying(matched, {
         playing: audioEngine.isPlaying,
         position: 0,
-        duration: matched.duration || 0,
+        duration: nextDur,
         playbackRate: effectsRef.current.playbackRate || 1.0,
       });
 
@@ -1383,6 +1451,10 @@ export default function App() {
     });
 
     return () => {
+      if (precacheTimerRef.current) {
+        clearTimeout(precacheTimerRef.current);
+        precacheTimerRef.current = null;
+      }
       unsubTime();
       unsubPlayState();
       unsubEnded();
@@ -1391,7 +1463,7 @@ export default function App() {
       unsubNativeSourceNeeded();
       unsubError();
     };
-  }, [effects.playbackRate, hydrateSongUriForNative, precacheAdjacentNativeTracks]);
+  }, [hydrateSongUriForNative, precacheAdjacentNativeTracks]);
 
   // Save current playback session (song, position in seconds, queue order, shuffle, repeat, theme)
   const persistSessionNow = useCallback(() => {
@@ -1445,7 +1517,7 @@ export default function App() {
   // Play a specific song with optional context queue and optional start position
   const playSong = async (song: Song, contextQueue?: Song[], startPosition?: number) => {
     try {
-      NotificationPermissionManager.checkAndRequestOnFirstPlay();
+      checkNotificationPermissionOnPlay();
       setCurrentSong(song);
       currentSongRef.current = song;
       MediaSessionManager.publishNowPlaying(song, {
@@ -1508,9 +1580,6 @@ export default function App() {
 
       // Fetch blob from IndexedDB (or stream from cloud audioUrl)
       const blob = await resolveLocalBlobForSong(song);
-
-      // Re-apply full saved Slow + Reverb state immediately before loading audio
-      audioEngine.applyEffects(effectsRef.current);
 
       if (audioEngine.isAndroidNative()) {
         let activeNativeUri: string | null = null;
@@ -1628,7 +1697,7 @@ export default function App() {
       audioEngine.pause();
     } else {
       if (!currentSong) return;
-      NotificationPermissionManager.checkAndRequestOnFirstPlay();
+      checkNotificationPermissionOnPlay();
 
       try {
         if (!audioEngine.hasSource()) {
@@ -1712,7 +1781,7 @@ export default function App() {
       currentTimeRef.current = 0;
       MediaSessionManager.updatePositionState(
         0,
-        duration || currentSongRef.current?.duration || 0,
+        durationRef.current || currentSongRef.current?.duration || 0,
         effectsRef.current.playbackRate,
         true
       );
@@ -1784,20 +1853,25 @@ export default function App() {
 
   // Seek
   const handleSeek = (seconds: number) => {
-    const targetSeconds = Math.max(0, duration > 0 ? Math.min(duration, seconds) : seconds);
+    const curDur = durationRef.current;
+    const targetSeconds = Math.max(0, curDur > 0 ? Math.min(curDur, seconds) : seconds);
     audioEngine.seek(targetSeconds);
+    lastUiTimeUpdateRef.current = targetSeconds;
     setCurrentTime(targetSeconds);
     currentTimeRef.current = targetSeconds;
-    MediaSessionManager.updatePositionState(targetSeconds, duration, effects.playbackRate, true);
+    MediaSessionManager.updatePositionState(targetSeconds, curDur, effectsRef.current.playbackRate, true);
     persistSessionNow();
   };
 
-  // Register Media Session callbacks
+  handleTogglePlayRef.current = handleTogglePlay;
+  handleSeekRef.current = handleSeek;
+
+  // Register Media Session callbacks once on mount (callbacks read latest state via refs)
   useEffect(() => {
     MediaSessionManager.registerActionHandlers({
       onPlay: () => {
         if (!audioEngine.isPlaying) {
-          handleTogglePlay();
+          handleTogglePlayRef.current();
         }
       },
       onPause: () => {
@@ -1806,30 +1880,31 @@ export default function App() {
       onPrevious: () => handlePreviousTrack(),
       onNext: () => handleNextTrack(),
       onSeek: (seconds) => {
-        handleSeek(seconds);
+        handleSeekRef.current(seconds);
       },
       onSeekBackward: (offset = 10) => {
-        handleSeek(Math.max(0, currentTimeRef.current - offset));
+        handleSeekRef.current(Math.max(0, currentTimeRef.current - offset));
       },
       onSeekForward: (offset = 10) => {
-        const maxDur = duration || audioEngine.duration || 0;
+        const maxDur = durationRef.current || audioEngine.duration || 0;
         const target = maxDur > 0 ? Math.min(maxDur, currentTimeRef.current + offset) : currentTimeRef.current + offset;
-        handleSeek(target);
+        handleSeekRef.current(target);
       },
       onStop: () => {
         audioEngine.pause();
         audioEngine.seek(0);
+        lastUiTimeUpdateRef.current = 0;
         setCurrentTime(0);
         currentTimeRef.current = 0;
         MediaSessionManager.updatePlaybackState('none');
       },
       onToggleFavorite: () => {
         if (currentSongRef.current) {
-          handleToggleFavorite(currentSongRef.current);
+          handleToggleFavoriteRef.current(currentSongRef.current);
         }
       },
     });
-  }, [currentSong, queue, songs, playlists, isShuffle, repeatMode, currentTime, duration, effects.playbackRate]);
+  }, []);
 
   // Sync extra widget metadata (accent color, favorite state, queue bounds)
   useEffect(() => {
@@ -1880,6 +1955,7 @@ export default function App() {
       setPlaylists((prev) => prev.map((p) => (p.id === updatedPl.id ? updatedPl : p)));
     }
   };
+  handleToggleFavoriteRef.current = handleToggleFavorite;
 
   // Cover management
   const handleUpdateSongCover = async (song: Song, artworkUrl: string) => {

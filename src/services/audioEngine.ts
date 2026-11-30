@@ -88,12 +88,14 @@ async function readAudioBlobAsDataUrl(blob: Blob): Promise<string> {
   }
   const buf = await blob.arrayBuffer();
   const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunks: string[] = [];
+  const CHUNK_SIZE = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    chunks.push(String.fromCharCode.apply(null, slice as unknown as number[]));
   }
   const mime = blob.type || 'audio/mpeg';
-  return `data:${mime};base64,${btoa(binary)}`;
+  return `data:${mime};base64,${btoa(chunks.join(''))}`;
 }
 
 class AudioEngine {
@@ -152,6 +154,10 @@ class AudioEngine {
   private nativePlaylistActive = false;
   private nativeTrackUriCache = new Map<string, string>();
   private inFlightTrackCache = new Map<string, Promise<string | null>>();
+  private nativeSentArtCache = new WeakMap<
+    JtecAudioPlayerPluginInterface,
+    { fallbackSig: string; artSigs: Map<string, string> }
+  >();
   private nativePluginOverride: JtecAudioPlayerPluginInterface | null = null;
 
   constructor() {
@@ -701,6 +707,15 @@ class AudioEngine {
     if (!this.isNativeAndroid() || songs.length === 0) return;
     this.init();
 
+    const plugin = this.getNativePlugin();
+    let artCache = this.nativeSentArtCache.get(plugin);
+    if (!artCache) {
+      artCache = { fallbackSig: '', artSigs: new Map() };
+      this.nativeSentArtCache.set(plugin, artCache);
+    }
+
+    const pendingArtUpdates: Array<{ songId: string; sig: string }> = [];
+
     const items: NativeQueueItemPayload[] = songs.map((song) => {
       const explicitUri = options.resolvedUris?.[song.id] || this.nativeTrackUriCache.get(song.id) || '';
       let uri = explicitUri;
@@ -713,20 +728,36 @@ class AudioEngine {
         song.coverUrl ||
         '';
 
+      let artFields: { artworkDataUrl?: string; artworkUrl?: string } = {};
+      if (artCandidate.startsWith('data:image/')) {
+        const sig = `${artCandidate.length}:${artCandidate.slice(0, 48)}:${artCandidate.slice(-24)}`;
+        if (artCache.artSigs.get(song.id) !== sig) {
+          artFields = { artworkDataUrl: artCandidate };
+          pendingArtUpdates.push({ songId: song.id, sig });
+        }
+      } else if (artCandidate) {
+        artFields = { artworkUrl: artCandidate };
+      }
+
       return {
         songId: song.id,
         uri,
         title: cleanDisplayTitle(song.title),
         artist: cleanDisplayArtist(song.artist),
         album: cleanDisplayAlbum(song.album),
-        ...(artCandidate.startsWith('data:image/')
-          ? { artworkDataUrl: artCandidate }
-          : artCandidate
-            ? { artworkUrl: artCandidate }
-            : {}),
+        ...artFields,
         duration: typeof song.duration === 'number' && isFinite(song.duration) ? song.duration : 0,
       };
     });
+
+    let fallbackArtworkToSend = options.fallbackArtworkDataUrl;
+    let nextFallbackSig = '';
+    if (fallbackArtworkToSend && fallbackArtworkToSend.startsWith('data:image/')) {
+      nextFallbackSig = `${fallbackArtworkToSend.length}:${fallbackArtworkToSend.slice(0, 32)}`;
+      if (artCache.fallbackSig === nextFallbackSig) {
+        fallbackArtworkToSend = undefined;
+      }
+    }
 
     if (!options.preservePlaying && options.activeSongId) {
       this.currentSource = options.activeSongId;
@@ -735,7 +766,7 @@ class AudioEngine {
     }
 
     this.nativePlaylistActive = true;
-    await this.getNativePlugin().setQueue({
+    await plugin.setQueue({
       items,
       activeSongId: options.activeSongId,
       activeIndex: options.activeIndex,
@@ -744,8 +775,24 @@ class AudioEngine {
       preservePlaying: options.preservePlaying,
       repeatMode: options.repeatMode,
       autoplayNext: options.autoplayNext,
-      fallbackArtworkDataUrl: options.fallbackArtworkDataUrl,
+      fallbackArtworkDataUrl: fallbackArtworkToSend,
     });
+
+    if (fallbackArtworkToSend && nextFallbackSig) {
+      artCache.fallbackSig = nextFallbackSig;
+    }
+    for (const entry of pendingArtUpdates) {
+      if (artCache.artSigs.has(entry.songId)) {
+        artCache.artSigs.delete(entry.songId);
+      }
+      artCache.artSigs.set(entry.songId, entry.sig);
+      if (artCache.artSigs.size > 32) {
+        const oldestKey = artCache.artSigs.keys().next().value;
+        if (oldestKey !== undefined) {
+          artCache.artSigs.delete(oldestKey);
+        }
+      }
+    }
   }
 
   public async updateNativeQueueItemUri(songId: string, uri: string, autoPlay = false): Promise<void> {

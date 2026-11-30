@@ -5,6 +5,7 @@ import path from 'node:path';
 import { Capacitor } from '@capacitor/core';
 import { audioEngine, JtecAudioPlayerPluginInterface } from '../audioEngine';
 import { MediaSessionManager } from '../mediaSession';
+import { NotificationPermissionManager } from '../notificationPermission';
 import { PartyService } from '../../party/PartyService';
 import { AudioEffectsConfig, Song } from '../../types/music';
 
@@ -668,6 +669,130 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
 
       const engineSrc = fs.readFileSync(AUDIO_ENGINE_PATH, 'utf8');
       assert.equal(engineSrc.includes("!blobOrUrl.startsWith('blob:')"), true);
+    });
+
+    await t.test('8. Native stability invariants: chunked Base64 I/O, non-destructive switching, foreground promotion & DSP batch scratch', () => {
+      const dspSrc = fs.readFileSync(DSP_JAVA_PATH, 'utf8');
+      assert.equal(dspSrc.includes('pcmScratch'), true);
+      assert.equal(dspSrc.includes('ShortBuffer'), true);
+      assert.equal(dspSrc.includes('if (allocatedSampleRate == sr'), true);
+
+      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
+      assert.equal(serviceSrc.includes('MEDIA_CHANNEL_ID = "jtec_media_playback"'), true);
+      assert.equal(serviceSrc.includes('MEDIA_NOTIFICATION_ID = 1001'), true);
+      assert.equal(serviceSrc.includes('promoteToForegroundSafely()'), true);
+      assert.equal(serviceSrc.includes('setSmallIcon(R.drawable.ic_widget_play)'), true);
+      assert.equal(serviceSrc.includes('pendingSourceHydration'), true);
+
+      const onStartBody = extractJavaMethodBody(serviceSrc, 'public int onStartCommand(');
+      assert.equal(onStartBody.includes('promoteToForegroundSafely()'), true);
+
+      const onTaskBody = extractJavaMethodBody(serviceSrc, 'public void onTaskRemoved(');
+      assert.equal(onTaskBody.includes('pendingSourceHydration'), true);
+
+      const skipNextBody = extractJavaMethodBody(serviceSrc, 'private void performSkipNext()');
+      assert.equal(skipNextBody.includes('isPendingItem(targetItem)'), true);
+
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+      assert.equal(pluginSrc.includes('Executors.newSingleThreadExecutor()'), true);
+      assert.equal(pluginSrc.includes('writeBase64PayloadToFile('), true);
+      assert.equal(pluginSrc.includes('stopProgressTickerOnMain()'), true);
+
+      // Track switching must not call activePlayer.stop() and tear down active Media3 notification
+      for (const sig of [
+        'public void setQueue(final PluginCall call)',
+        'public void loadSource(final PluginCall call)',
+        'public void loadBase64Audio(final PluginCall call)',
+      ]) {
+        const body = extractJavaMethodBody(pluginSrc, sig);
+        assert.equal(body.includes('activePlayer.stop()'), false, `${sig} must not call activePlayer.stop()`);
+      }
+
+      // Pending track checks must precede foreground service startup in play/next/previous
+      for (const sig of [
+        'public void play(final PluginCall call)',
+        'public void next(final PluginCall call)',
+        'public void previous(final PluginCall call)',
+      ]) {
+        const body = extractJavaMethodBody(pluginSrc, sig);
+        const pendingPos = body.indexOf('isPendingMediaItem(');
+        const startSvcPos = body.indexOf('ensureMediaServiceStartedOnMain(');
+        assert.ok(pendingPos !== -1 && startSvcPos !== -1 && pendingPos < startSvcPos, `${sig} must check pending before startForegroundService`);
+      }
+    });
+
+    await t.test('9. TypeScript optimizations: artwork payload deduplication, notification denial status & zero-per-tick handler re-registration', async () => {
+      await withNativeAndroidEngine(async (bridge) => {
+        const artA = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/';
+        const artB = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+        const fallbackArt = 'data:image/jpeg;base64,/9j/4AAQSkZJRgFALLBACK==';
+        const songs: Song[] = [
+          { id: 'dedup_1', title: 'Track 1', artist: 'A', duration: 100, hasStoredBlob: false, audioUrl: 'https://x.test/1.mp3', artworkUrl: artA, isFavorite: false },
+        ];
+
+        await audioEngine.syncNativeQueue(songs, {
+          activeSongId: 'dedup_1',
+          fallbackArtworkDataUrl: fallbackArt,
+        });
+        assert.strictEqual(bridge.currentQueue.items[0].artworkDataUrl, artA);
+        assert.strictEqual(bridge.currentQueue.fallbackArtworkDataUrl, fallbackArt);
+
+        // Second sync with same song artwork & fallback omits redundant inline Base64 payloads
+        await audioEngine.syncNativeQueue(songs, {
+          activeSongId: 'dedup_1',
+          fallbackArtworkDataUrl: fallbackArt,
+        });
+        assert.strictEqual(bridge.currentQueue.items[0].artworkDataUrl, undefined);
+        assert.strictEqual(bridge.currentQueue.fallbackArtworkDataUrl, undefined);
+
+        // Changing a song's cover art re-transmits the updated payload
+        await audioEngine.syncNativeQueue([{ ...songs[0], artworkUrl: artB }], {
+          activeSongId: 'dedup_1',
+          fallbackArtworkDataUrl: fallbackArt,
+        });
+        assert.strictEqual(bridge.currentQueue.items[0].artworkDataUrl, artB);
+        assert.strictEqual(bridge.currentQueue.fallbackArtworkDataUrl, undefined);
+      });
+
+      // Verify Android 13+ notification denial returns 'denied' cleanly and provides explanation
+      const origIsNative = Capacitor.isNativePlatform;
+      let currentDisplay = 'prompt';
+      try {
+        localStorage.removeItem('jtec_notification_permission_asked');
+        (Capacitor as any).isNativePlatform = () => true;
+        NotificationPermissionManager.setPluginOverrideForTesting({
+          checkPermissions: async () => ({ display: currentDisplay }),
+          requestPermissions: async () => ({ display: 'denied' }),
+        });
+
+        const firstResult = await NotificationPermissionManager.checkAndRequestOnFirstPlay();
+        assert.strictEqual(firstResult, 'denied');
+
+        currentDisplay = 'denied';
+        const subsequentResult = await NotificationPermissionManager.checkAndRequestOnFirstPlay();
+        assert.strictEqual(subsequentResult, 'denied');
+        assert.ok(NotificationPermissionManager.getDeniedExplanationMessage().includes('Notifications'));
+      } finally {
+        localStorage.removeItem('jtec_notification_permission_asked');
+        NotificationPermissionManager.setPluginOverrideForTesting(null);
+        (Capacitor as any).isNativePlatform = origIsNative;
+      }
+
+      // Verify App.tsx handler effects no longer re-run on every currentTime / effects.playbackRate change
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+      const registerBlockStart = appSrc.indexOf('MediaSessionManager.registerActionHandlers({');
+      assert.notEqual(registerBlockStart, -1);
+      const registerBlockEnd = appSrc.indexOf('}, [', registerBlockStart);
+      assert.notEqual(registerBlockEnd, -1);
+      const registerDepsLine = appSrc.slice(registerBlockEnd, appSrc.indexOf('\n', registerBlockEnd));
+      assert.equal(registerDepsLine.includes('[]'), true, 'registerActionHandlers useEffect must use [] deps');
+      assert.equal(registerDepsLine.includes('currentTime'), false, 'registerActionHandlers must never re-run on currentTime ticks');
+
+      const audioEffectStart = appSrc.indexOf('const unsubTime = audioEngine.onTimeUpdate(');
+      assert.notEqual(audioEffectStart, -1);
+      const audioEffectEnd = appSrc.indexOf('}, [', audioEffectStart);
+      const audioDepsLine = appSrc.slice(audioEffectEnd, appSrc.indexOf('\n', audioEffectEnd));
+      assert.equal(audioDepsLine.includes('effects.playbackRate'), false, 'audioEngine listeners must not teardown on playbackRate slider changes');
     });
   } finally {
     (Capacitor as any).isNativePlatform = origSuiteIsNative;
