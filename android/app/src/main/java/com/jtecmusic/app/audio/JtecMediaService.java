@@ -143,11 +143,11 @@ public class JtecMediaService extends MediaSessionService {
                 protected AudioSink buildAudioSink(
                         @NonNull Context ctx,
                         boolean enableFloatOutput,
-                        boolean enableAudioOutputPlaybackParameters
+                        boolean enableAudioTrackPlaybackParams
                 ) {
                     return new DefaultAudioSink.Builder(ctx)
                             .setEnableFloatOutput(false)
-                            .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParameters)
+                            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                             .setAudioProcessors(new AudioProcessor[]{dsp})
                             .build();
                 }

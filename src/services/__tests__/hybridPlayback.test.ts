@@ -616,6 +616,8 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
       assert.equal(serviceSrc.includes('new DefaultRenderersFactory('), true);
       assert.equal(serviceSrc.includes('DefaultAudioSink.Builder('), true);
+      assert.equal(serviceSrc.includes('.setEnableAudioTrackPlaybackParams('), true);
+      assert.equal(serviceSrc.includes('setEnableAudioOutputPlaybackParameters'), false);
       assert.equal(serviceSrc.includes('.setAudioProcessors(new AudioProcessor[]{dsp})'), true);
       assert.equal(serviceSrc.includes('C.WAKE_MODE_NETWORK'), true);
       assert.equal(serviceSrc.includes('class JtecSessionPlayer extends ForwardingPlayer'), true);
