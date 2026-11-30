@@ -735,7 +735,14 @@ class AudioEngine {
           artFields = { artworkDataUrl: artCandidate };
           pendingArtUpdates.push({ songId: song.id, sig });
         }
-      } else if (artCandidate) {
+      } else if (
+        artCandidate &&
+        !artCandidate.startsWith('blob:') &&
+        (artCandidate.startsWith('http://') ||
+          artCandidate.startsWith('https://') ||
+          artCandidate.startsWith('file://') ||
+          artCandidate.startsWith('content://'))
+      ) {
         artFields = { artworkUrl: artCandidate };
       }
 

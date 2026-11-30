@@ -6,7 +6,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.audio.BaseAudioProcessor;
 
 import java.nio.ByteBuffer;
-import java.nio.ShortBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 
 /**
@@ -20,8 +20,8 @@ import java.util.Arrays;
  *   5. Soft-knee anti-clipping limiter above 0.88 FS when DSP is active
  *   6. Bit-transparent bypass for "Normal" neutral preset
  *
- * Performance: uses batch ShortBuffer reads/writes into a reusable scratch array and
- * register-hoisted state with zero per-buffer heap allocations during steady playback.
+ * Performance: lock-free volatile parameter snapshot + reusable byte[]/short[] scratch buffers
+ * with zero per-buffer heap allocations and zero locks on the real-time audio thread.
  */
 @SuppressLint("UnsafeOptInUsageError")
 public class JtecDspAudioProcessor extends BaseAudioProcessor {
@@ -44,26 +44,36 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
     private static final int STEREO_SPREAD = 23;
     private static final float INV_32768 = 1.0f / 32768.0f;
 
-    private final Object paramLock = new Object();
-    private float pendingReverbWet = 0.0f;
-    private float pendingEchoWet = 0.0f;
-    private float pendingBassGain = 0.0f;
-    private float pendingTrebleGain = 0.0f;
-    private int pendingVersion = 0;
+    private static final class DspParams {
+        final float reverbWet;
+        final float echoWet;
+        final float bassGain;
+        final float trebleGain;
+
+        DspParams(float reverbWet, float echoWet, float bassGain, float trebleGain) {
+            this.reverbWet = reverbWet;
+            this.echoWet = echoWet;
+            this.bassGain = bassGain;
+            this.trebleGain = trebleGain;
+        }
+    }
+
+    private volatile DspParams pendingParams = new DspParams(0.0f, 0.0f, 0.0f, 0.0f);
+    private DspParams appliedParams = null;
 
     // Audio-thread active parameters
     private float activeReverbWet = 0.0f;
     private float activeEchoWet = 0.0f;
     private float activeBassGain = 0.0f;
     private float activeTrebleGain = 0.0f;
-    private int appliedVersion = -1;
 
     private int sampleRate = 44100;
     private int allocatedSampleRate = -1;
     private int channelCount = 2;
 
-    // Reusable batch PCM buffer (audio thread only, avoids ByteBuffer.getShort/putShort per sample)
+    // Reusable batch PCM buffers (audio thread only, zero allocations in steady playback)
     private short[] pcmScratch = new short[4096];
+    private byte[] pcmByteScratch = new byte[8192];
 
     // Low-shelf & high-shelf biquad state (up to 2 channels)
     private boolean bassEnabled = false;
@@ -111,22 +121,15 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         float safeBass = Float.isNaN(bassGain) || Float.isInfinite(bassGain) ? 0.0f : Math.max(-50.0f, Math.min(50.0f, bassGain));
         float safeTreble = Float.isNaN(trebleGain) || Float.isInfinite(trebleGain) ? 0.0f : Math.max(-50.0f, Math.min(50.0f, trebleGain));
 
-        synchronized (paramLock) {
-            pendingReverbWet = safeReverb;
-            pendingEchoWet = safeEcho;
-            pendingBassGain = safeBass;
-            pendingTrebleGain = safeTreble;
-            pendingVersion++;
-        }
+        pendingParams = new DspParams(safeReverb, safeEcho, safeBass, safeTreble);
     }
 
     public boolean isBypassActive() {
-        synchronized (paramLock) {
-            return pendingReverbWet <= 0.001f
-                    && pendingEchoWet <= 0.001f
-                    && Math.abs(pendingBassGain) < 0.1f
-                    && Math.abs(pendingTrebleGain) < 0.1f;
-        }
+        DspParams p = pendingParams;
+        return p.reverbWet <= 0.001f
+                && p.echoWet <= 0.001f
+                && Math.abs(p.bassGain) < 0.1f
+                && Math.abs(p.trebleGain) < 0.1f;
     }
 
     @Override
@@ -139,7 +142,7 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         sampleRate = inputAudioFormat.sampleRate;
         channelCount = inputAudioFormat.channelCount;
         allocateDelayBuffers(sampleRate);
-        appliedVersion = -1; // Force coefficient recompute for new sampleRate
+        appliedParams = null; // Force coefficient recompute for new sampleRate
         syncParametersOnAudioThread();
         return inputAudioFormat;
     }
@@ -177,10 +180,23 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         if (pcmScratch.length < totalSamples) {
             pcmScratch = new short[Math.max(totalSamples, pcmScratch.length * 2)];
         }
+        if (pcmByteScratch.length < bytesToProcess) {
+            pcmByteScratch = new byte[Math.max(bytesToProcess, pcmByteScratch.length * 2)];
+        }
 
-        ShortBuffer inSb = inputBuffer.asShortBuffer();
-        inSb.get(pcmScratch, 0, totalSamples);
-        inputBuffer.position(inputBuffer.position() + bytesToProcess);
+        final byte[] bytes = pcmByteScratch;
+        final short[] samples = pcmScratch;
+        final boolean littleEndian = inputBuffer.order() == ByteOrder.LITTLE_ENDIAN;
+        inputBuffer.get(bytes, 0, bytesToProcess);
+        if (littleEndian) {
+            for (int i = 0, b = 0; i < totalSamples; i++, b += 2) {
+                samples[i] = (short) ((bytes[b] & 0xFF) | (bytes[b + 1] << 8));
+            }
+        } else {
+            for (int i = 0, b = 0; i < totalSamples; i++, b += 2) {
+                samples[i] = (short) ((bytes[b] << 8) | (bytes[b + 1] & 0xFF));
+            }
+        }
 
         float dryLevel = activeReverbWet <= 0.001f
                 ? 1.0f
@@ -221,8 +237,6 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
         int eLen = echoLength;
         float eLpL = echoLpL;
         float eLpR = echoLpR;
-
-        final short[] samples = pcmScratch;
 
         if (channels == 2) {
             for (int s = 0; s < totalSamples; s += 2) {
@@ -398,9 +412,22 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
             echoLpR = eLpR;
         }
 
+        if (littleEndian) {
+            for (int i = 0, b = 0; i < totalSamples; i++, b += 2) {
+                short v = samples[i];
+                bytes[b] = (byte) (v & 0xFF);
+                bytes[b + 1] = (byte) ((v >>> 8) & 0xFF);
+            }
+        } else {
+            for (int i = 0, b = 0; i < totalSamples; i++, b += 2) {
+                short v = samples[i];
+                bytes[b] = (byte) ((v >>> 8) & 0xFF);
+                bytes[b + 1] = (byte) (v & 0xFF);
+            }
+        }
+
         ByteBuffer out = replaceOutputBuffer(bytesToProcess);
-        out.asShortBuffer().put(samples, 0, totalSamples);
-        out.position(bytesToProcess);
+        out.put(bytes, 0, bytesToProcess);
         out.flip();
     }
 
@@ -415,31 +442,19 @@ public class JtecDspAudioProcessor extends BaseAudioProcessor {
     }
 
     private void syncParametersOnAudioThread() {
-        int currentVersion;
-        float rev;
-        float echo;
-        float bass;
-        float treble;
-
-        synchronized (paramLock) {
-            currentVersion = pendingVersion;
-            if (currentVersion == appliedVersion) {
-                return;
-            }
-            rev = pendingReverbWet;
-            echo = pendingEchoWet;
-            bass = pendingBassGain;
-            treble = pendingTrebleGain;
+        DspParams next = pendingParams;
+        if (next == appliedParams) {
+            return;
         }
 
         boolean wasReverbOff = activeReverbWet <= 0.001f;
         boolean wasEchoOff = activeEchoWet <= 0.001f;
 
-        activeReverbWet = rev;
-        activeEchoWet = echo;
-        activeBassGain = bass;
-        activeTrebleGain = treble;
-        appliedVersion = currentVersion;
+        activeReverbWet = next.reverbWet;
+        activeEchoWet = next.echoWet;
+        activeBassGain = next.bassGain;
+        activeTrebleGain = next.trebleGain;
+        appliedParams = next;
 
         if (!wasReverbOff && activeReverbWet <= 0.001f) {
             clearReverbBuffers();

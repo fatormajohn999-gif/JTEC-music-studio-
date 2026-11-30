@@ -621,6 +621,8 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(serviceSrc.includes('setEnableAudioOutputPlaybackParameters'), false);
       assert.equal(serviceSrc.includes('.setAudioProcessors(new AudioProcessor[]{dsp})'), true);
       assert.equal(serviceSrc.includes('C.WAKE_MODE_NETWORK'), true);
+      assert.equal(serviceSrc.includes('setHandleAudioBecomingNoisy(true)'), true);
+      assert.equal(serviceSrc.includes('setAudioAttributes(audioAttributes, true)'), true);
       assert.equal(serviceSrc.includes('class JtecSessionPlayer extends ForwardingPlayer'), true);
       assert.equal(serviceSrc.includes('performSkipNext()'), true);
       assert.equal(serviceSrc.includes('performSkipPrevious()'), true);
@@ -628,14 +630,17 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(serviceSrc.includes('setSessionActivity(sessionActivity)'), true);
       assert.equal(serviceSrc.includes('MediaSession.Callback()'), true);
       assert.equal(serviceSrc.includes('DefaultMediaNotificationProvider.Builder(this)'), true);
+      assert.equal(serviceSrc.includes('addSession(sharedSession)'), true);
       assert.equal(serviceSrc.includes('onTaskRemoved('), true);
 
       const onDestroyBody = extractJavaMethodBody(serviceSrc, 'public void onDestroy()');
       assert.equal(onDestroyBody.includes('if (pluginRefCount <= 0)'), true);
+      assert.equal(onDestroyBody.includes('removeSession(sharedSession)'), true);
 
       const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
       assert.equal(pluginSrc.includes('new Handler(Looper.getMainLooper())'), true);
       assert.equal(pluginSrc.includes('ContextCompat.startForegroundService(appCtx, intent)'), true);
+      assert.equal(pluginSrc.includes('appCtx.startService(intent)'), true);
       assert.equal(pluginSrc.includes('getDspProcessorOnMain(getContext())'), true);
       assert.equal(pluginSrc.includes('EnvironmentalReverb'), false, 'Flaky EnvironmentalReverb must not be used');
 
@@ -654,12 +659,16 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
         'public void setEffects(final PluginCall call)',
       ];
       for (const sig of pluginMethods) {
-        const body = extractJavaMethodBody(pluginSrc, sig);
-        assert.equal(body.includes('runOnMainThread(call,'), true, `${sig} must run via runOnMainThread`);
+        const sourceToCheck = sig === 'public void loadSource(final PluginCall call)'
+          ? extractJavaMethodBody(pluginSrc, 'private void applyLoadedSourceOnMain(')
+          : extractJavaMethodBody(pluginSrc, sig);
+        assert.equal(sourceToCheck.includes('runOnMainThread(call,'), true, `${sig} must run via runOnMainThread`);
       }
 
       const manifestSrc = fs.readFileSync(MANIFEST_XML_PATH, 'utf8');
       assert.equal(manifestSrc.includes('com.jtecmusic.app.audio.JtecMediaService'), true);
+      assert.equal(manifestSrc.includes('androidx.media3.session.MediaButtonReceiver'), true);
+      assert.equal(manifestSrc.includes('android.intent.action.MEDIA_BUTTON'), true);
       assert.equal(manifestSrc.includes('android:foregroundServiceType="mediaPlayback"'), true);
       assert.equal(manifestSrc.includes('android.permission.POST_NOTIFICATIONS'), true);
       assert.equal(manifestSrc.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK'), true);
@@ -669,23 +678,33 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
 
       const engineSrc = fs.readFileSync(AUDIO_ENGINE_PATH, 'utf8');
       assert.equal(engineSrc.includes("!blobOrUrl.startsWith('blob:')"), true);
+      assert.equal(engineSrc.includes("!artCandidate.startsWith('blob:')"), true);
     });
 
-    await t.test('8. Native stability invariants: chunked Base64 I/O, non-destructive switching, foreground promotion & DSP batch scratch', () => {
+    await t.test('8. Native stability & Media3 notification invariants: lock-free DSP, bounded artwork, zero manual NotificationCompat overwrite', () => {
       const dspSrc = fs.readFileSync(DSP_JAVA_PATH, 'utf8');
       assert.equal(dspSrc.includes('pcmScratch'), true);
-      assert.equal(dspSrc.includes('ShortBuffer'), true);
+      assert.equal(dspSrc.includes('pcmByteScratch'), true);
+      assert.equal(dspSrc.includes('volatile DspParams pendingParams'), true);
+      assert.equal(dspSrc.includes('synchronized'), false, 'Real-time DSP processor must remain lock-free');
+      assert.equal(dspSrc.includes('asShortBuffer'), false, 'Audio thread must avoid per-buffer ShortBuffer wrapper allocations');
       assert.equal(dspSrc.includes('if (allocatedSampleRate == sr'), true);
 
       const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
       assert.equal(serviceSrc.includes('MEDIA_CHANNEL_ID = "jtec_media_playback"'), true);
       assert.equal(serviceSrc.includes('MEDIA_NOTIFICATION_ID = 1001'), true);
-      assert.equal(serviceSrc.includes('promoteToForegroundSafely()'), true);
+      assert.equal(serviceSrc.includes('NotificationCompat'), false, 'Media3 MediaNotificationProvider must not be overwritten with NotificationCompat');
+      assert.equal(serviceSrc.includes('promoteToForegroundSafely'), false, 'Manual placeholder notification must not overwrite Media3 notification');
+      assert.equal(serviceSrc.includes('Notification.VISIBILITY_PUBLIC'), true);
       assert.equal(serviceSrc.includes('setSmallIcon(R.drawable.ic_widget_play)'), true);
       assert.equal(serviceSrc.includes('pendingSourceHydration'), true);
 
       const onStartBody = extractJavaMethodBody(serviceSrc, 'public int onStartCommand(');
-      assert.equal(onStartBody.includes('promoteToForegroundSafely()'), true);
+      assert.equal(onStartBody.includes('onUpdateNotification(sharedSession'), true);
+
+      const sessionPlayBody = extractJavaMethodBody(serviceSrc, 'public void play()');
+      assert.equal(sessionPlayBody.includes('Player.STATE_ENDED'), true);
+      assert.equal(sessionPlayBody.includes('notifyTrackSourceNeededFromService'), true);
 
       const onTaskBody = extractJavaMethodBody(serviceSrc, 'public void onTaskRemoved(');
       assert.equal(onTaskBody.includes('pendingSourceHydration'), true);
@@ -694,14 +713,17 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(skipNextBody.includes('isPendingItem(targetItem)'), true);
 
       const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
-      assert.equal(pluginSrc.includes('Executors.newSingleThreadExecutor()'), true);
+      assert.equal(pluginSrc.includes('Executors.newFixedThreadPool(2)'), true);
+      assert.equal(pluginSrc.includes('writeBoundedArtworkJpeg('), true);
       assert.equal(pluginSrc.includes('writeBase64PayloadToFile('), true);
       assert.equal(pluginSrc.includes('stopProgressTickerOnMain()'), true);
+      assert.equal(pluginSrc.includes('setIsPlayable(true)'), true);
+      assert.equal(pluginSrc.includes('MediaMetadata.MEDIA_TYPE_MUSIC'), true);
 
       // Track switching must not call activePlayer.stop() and tear down active Media3 notification
       for (const sig of [
         'public void setQueue(final PluginCall call)',
-        'public void loadSource(final PluginCall call)',
+        'private void applyLoadedSourceOnMain(',
         'public void loadBase64Audio(final PluginCall call)',
       ]) {
         const body = extractJavaMethodBody(pluginSrc, sig);
@@ -717,7 +739,7 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
         const body = extractJavaMethodBody(pluginSrc, sig);
         const pendingPos = body.indexOf('isPendingMediaItem(');
         const startSvcPos = body.indexOf('ensureMediaServiceStartedOnMain(');
-        assert.ok(pendingPos !== -1 && startSvcPos !== -1 && pendingPos < startSvcPos, `${sig} must check pending before startForegroundService`);
+        assert.ok(pendingPos !== -1 && startSvcPos !== -1 && pendingPos < startSvcPos, `${sig} must check pending before starting service`);
       }
     });
 

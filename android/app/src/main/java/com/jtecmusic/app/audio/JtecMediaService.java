@@ -7,7 +7,6 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -15,8 +14,6 @@ import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.core.app.NotificationCompat;
-import androidx.core.app.ServiceCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.ForwardingPlayer;
@@ -227,6 +224,13 @@ public class JtecMediaService extends MediaSessionService {
             if (command == COMMAND_SEEK_TO_PREVIOUS || command == COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
                 return count > 0;
             }
+            if (command == COMMAND_PLAY_PAUSE || command == COMMAND_PREPARE || command == COMMAND_STOP
+                    || command == COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM
+                    || command == COMMAND_SEEK_TO_DEFAULT_POSITION
+                    || command == COMMAND_SEEK_BACK
+                    || command == COMMAND_SEEK_FORWARD) {
+                return count > 0 || super.isCommandAvailable(command);
+            }
             return super.isCommandAvailable(command);
         }
 
@@ -237,7 +241,12 @@ public class JtecMediaService extends MediaSessionService {
             int count = getMediaItemCount();
             if (count > 0) {
                 builder.add(COMMAND_PLAY_PAUSE);
+                builder.add(COMMAND_PREPARE);
+                builder.add(COMMAND_STOP);
                 builder.add(COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM);
+                builder.add(COMMAND_SEEK_TO_DEFAULT_POSITION);
+                builder.add(COMMAND_SEEK_BACK);
+                builder.add(COMMAND_SEEK_FORWARD);
                 builder.add(COMMAND_SEEK_TO_PREVIOUS);
                 builder.add(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM);
             }
@@ -247,6 +256,27 @@ public class JtecMediaService extends MediaSessionService {
                 builder.add(COMMAND_SEEK_TO_MEDIA_ITEM);
             }
             return builder.build();
+        }
+
+        @Override
+        public void play() {
+            Player wrapped = getWrappedPlayer();
+            int count = wrapped.getMediaItemCount();
+            if (count > 0) {
+                if (wrapped.getPlaybackState() == Player.STATE_ENDED) {
+                    wrapped.seekTo(0, 0L);
+                } else if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
+                    wrapped.prepare();
+                }
+            }
+            MediaItem currentItem = wrapped.getCurrentMediaItem();
+            if (isPendingItem(currentItem) && currentItem.mediaId != null && !currentItem.mediaId.isEmpty()) {
+                pendingSourceHydration = true;
+                JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(currentItem.mediaId);
+                return;
+            }
+            pendingSourceHydration = false;
+            super.play();
         }
 
         @Override
@@ -349,48 +379,12 @@ public class JtecMediaService extends MediaSessionService {
                     channel.setDescription("Playback controls for JTEC MUSIC");
                     channel.setShowBadge(false);
                     channel.setSound(null, null);
+                    channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                     nm.createNotificationChannel(channel);
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Unable to create media notification channel", t);
             }
-        }
-    }
-
-    private void promoteToForegroundSafely() {
-        ensureMediaNotificationChannel();
-        String title = "JTEC MUSIC";
-        String artist = "Preparing playback";
-        ExoPlayer active = sharedPlayer;
-        if (active != null) {
-            MediaItem current = active.getCurrentMediaItem();
-            if (current != null) {
-                if (current.mediaMetadata.title != null && current.mediaMetadata.title.length() > 0) {
-                    title = current.mediaMetadata.title.toString();
-                }
-                if (current.mediaMetadata.artist != null && current.mediaMetadata.artist.length() > 0) {
-                    artist = current.mediaMetadata.artist.toString();
-                }
-            }
-        }
-
-        Notification notification = new NotificationCompat.Builder(this, MEDIA_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_widget_play)
-                .setContentTitle(title)
-                .setContentText(artist)
-                .setContentIntent(buildSessionActivityPendingIntent())
-                .setOngoing(true)
-                .setSilent(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .build();
-
-        try {
-            int fgType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                    ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    : 0;
-            ServiceCompat.startForeground(this, MEDIA_NOTIFICATION_ID, notification, fgType);
-        } catch (Throwable t) {
-            Log.w(TAG, "Foreground promotion notice", t);
         }
     }
 
@@ -401,11 +395,6 @@ public class JtecMediaService extends MediaSessionService {
         ensureMediaNotificationChannel();
         ExoPlayer player = ensurePlayerOnMain(this);
 
-        if (sharedSession != null) {
-            sharedSession.release();
-            sharedSession = null;
-        }
-
         DefaultMediaNotificationProvider notificationProvider =
                 new DefaultMediaNotificationProvider.Builder(this)
                         .setChannelId(MEDIA_CHANNEL_ID)
@@ -414,44 +403,58 @@ public class JtecMediaService extends MediaSessionService {
         notificationProvider.setSmallIcon(R.drawable.ic_widget_play);
         setMediaNotificationProvider(notificationProvider);
 
-        PendingIntent sessionActivity = buildSessionActivityPendingIntent();
-        JtecSessionPlayer sessionPlayer = new JtecSessionPlayer(player);
-        sharedSession = new MediaSession.Builder(this, sessionPlayer)
-                .setSessionActivity(sessionActivity)
-                .setCallback(new MediaSession.Callback() {
-                    @NonNull
-                    @Override
-                    public MediaSession.ConnectionResult onConnect(
-                            @NonNull MediaSession session,
-                            @NonNull MediaSession.ControllerInfo controller
-                    ) {
-                        Player.Commands playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
-                                .buildUpon()
-                                .add(Player.COMMAND_PLAY_PAUSE)
-                                .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                                .add(Player.COMMAND_SEEK_TO_NEXT)
-                                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                                .add(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
-                                .build();
-                        return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                                .setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS)
-                                .setAvailablePlayerCommands(playerCommands)
-                                .build();
-                    }
-                })
-                .build();
+        if (sharedSession == null) {
+            PendingIntent sessionActivity = buildSessionActivityPendingIntent();
+            JtecSessionPlayer sessionPlayer = new JtecSessionPlayer(player);
+            sharedSession = new MediaSession.Builder(this, sessionPlayer)
+                    .setId("jtec_music_session")
+                    .setSessionActivity(sessionActivity)
+                    .setCallback(new MediaSession.Callback() {
+                        @NonNull
+                        @Override
+                        public MediaSession.ConnectionResult onConnect(
+                                @NonNull MediaSession session,
+                                @NonNull MediaSession.ControllerInfo controller
+                        ) {
+                            Player.Commands playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+                                    .buildUpon()
+                                    .add(Player.COMMAND_PLAY_PAUSE)
+                                    .add(Player.COMMAND_PREPARE)
+                                    .add(Player.COMMAND_STOP)
+                                    .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                                    .add(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)
+                                    .add(Player.COMMAND_SEEK_BACK)
+                                    .add(Player.COMMAND_SEEK_FORWARD)
+                                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                                    .add(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
+                                    .build();
+                            return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                                    .setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS)
+                                    .setAvailablePlayerCommands(playerCommands)
+                                    .build();
+                        }
+                    })
+                    .build();
+        }
+        addSession(sharedSession);
     }
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         serviceRunning = true;
         ensurePlayerOnMain(this);
-        // Satisfy Android's startForegroundService() 5-second deadline immediately while buffering/hydrating.
-        // Media3 MediaNotificationManager upgrades notification ID 1001 in place with artwork & controls.
-        promoteToForegroundSafely();
-        return super.onStartCommand(intent, flags, startId);
+        int result = super.onStartCommand(intent, flags, startId);
+        String action = intent != null ? intent.getAction() : null;
+        if (sharedSession != null && !Intent.ACTION_MEDIA_BUTTON.equals(action)) {
+            ExoPlayer active = sharedPlayer;
+            if (active != null && (active.getPlayWhenReady() || active.isPlaying() || active.getMediaItemCount() > 0)) {
+                onUpdateNotification(sharedSession, active.getPlayWhenReady() || active.isPlaying());
+            }
+        }
+        return result;
     }
 
     @Nullable
@@ -478,6 +481,10 @@ public class JtecMediaService extends MediaSessionService {
         serviceRunning = false;
         pendingSourceHydration = false;
         if (sharedSession != null) {
+            try {
+                removeSession(sharedSession);
+            } catch (Exception ignored) {
+            }
             try {
                 sharedSession.release();
             } catch (Exception ignored) {
