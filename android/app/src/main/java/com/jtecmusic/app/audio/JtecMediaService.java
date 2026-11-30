@@ -250,7 +250,7 @@ public class JtecMediaService extends MediaSessionService {
         public boolean isCommandAvailable(int command) {
             int count = getMediaItemCount();
             if (command == COMMAND_SEEK_TO_NEXT || command == COMMAND_SEEK_TO_NEXT_MEDIA_ITEM || command == COMMAND_SEEK_TO_MEDIA_ITEM) {
-                return count > 1;
+                return count > 0;
             }
             if (command == COMMAND_SEEK_TO_PREVIOUS || command == COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
                 return count > 0;
@@ -280,6 +280,9 @@ public class JtecMediaService extends MediaSessionService {
                 builder.add(COMMAND_SEEK_FORWARD);
                 builder.add(COMMAND_SEEK_TO_PREVIOUS);
                 builder.add(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM);
+                builder.add(COMMAND_SEEK_TO_NEXT);
+                builder.add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM);
+                builder.add(COMMAND_SEEK_TO_MEDIA_ITEM);
             } else {
                 builder.remove(COMMAND_PLAY_PAUSE);
                 builder.remove(COMMAND_PREPARE);
@@ -290,12 +293,6 @@ public class JtecMediaService extends MediaSessionService {
                 builder.remove(COMMAND_SEEK_FORWARD);
                 builder.remove(COMMAND_SEEK_TO_PREVIOUS);
                 builder.remove(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM);
-            }
-            if (count > 1) {
-                builder.add(COMMAND_SEEK_TO_NEXT);
-                builder.add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM);
-                builder.add(COMMAND_SEEK_TO_MEDIA_ITEM);
-            } else {
                 builder.remove(COMMAND_SEEK_TO_NEXT);
                 builder.remove(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM);
                 builder.remove(COMMAND_SEEK_TO_MEDIA_ITEM);
@@ -329,8 +326,17 @@ public class JtecMediaService extends MediaSessionService {
         }
 
         @Override
+        public void pause() {
+            try {
+                super.pause();
+            } catch (Throwable t) {
+                Log.e(TAG, "JtecSessionPlayer.pause() failed", t);
+            }
+        }
+
+        @Override
         public boolean hasNextMediaItem() {
-            return getMediaItemCount() > 1;
+            return getMediaItemCount() > 0;
         }
 
         @Override
@@ -358,6 +364,35 @@ public class JtecMediaService extends MediaSessionService {
             performSkipPrevious();
         }
 
+        @Override
+        public void seekTo(int mediaItemIndex, long positionMs) {
+            try {
+                Player wrapped = getWrappedPlayer();
+                int count = wrapped.getMediaItemCount();
+                if (count <= 0) {
+                    return;
+                }
+                int targetIdx = Math.max(0, Math.min(mediaItemIndex, count - 1));
+                MediaItem targetItem = wrapped.getMediaItemAt(targetIdx);
+                if (isPendingItem(targetItem)) {
+                    pendingSourceHydration = true;
+                    wrapped.pause();
+                    wrapped.seekTo(targetIdx, positionMs);
+                    if (targetItem.mediaId != null && !targetItem.mediaId.isEmpty()) {
+                        JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(targetItem.mediaId);
+                    }
+                    return;
+                }
+                pendingSourceHydration = false;
+                wrapped.seekTo(targetIdx, positionMs);
+                if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
+                    wrapped.prepare();
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "JtecSessionPlayer.seekTo() failed", t);
+            }
+        }
+
         private void performSkipNext() {
             try {
                 Player wrapped = getWrappedPlayer();
@@ -372,13 +407,18 @@ public class JtecMediaService extends MediaSessionService {
                     pendingSourceHydration = true;
                     wrapped.pause();
                     wrapped.seekTo(nextIdx, 0L);
+                    if (targetItem.mediaId != null && !targetItem.mediaId.isEmpty()) {
+                        JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(targetItem.mediaId);
+                    }
                     return;
                 }
+                pendingSourceHydration = false;
                 wrapped.seekTo(nextIdx, 0L);
                 if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
                     wrapped.prepare();
                 }
                 wrapped.play();
+                JtecAudioPlayerPlugin.notifySkipFromServiceOnMain(nextIdx);
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.performSkipNext() failed", t);
             }
@@ -402,13 +442,18 @@ public class JtecMediaService extends MediaSessionService {
                     pendingSourceHydration = true;
                     wrapped.pause();
                     wrapped.seekTo(prevIdx, 0L);
+                    if (targetItem.mediaId != null && !targetItem.mediaId.isEmpty()) {
+                        JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(targetItem.mediaId);
+                    }
                     return;
                 }
+                pendingSourceHydration = false;
                 wrapped.seekTo(prevIdx, 0L);
                 if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
                     wrapped.prepare();
                 }
                 wrapped.play();
+                JtecAudioPlayerPlugin.notifySkipFromServiceOnMain(prevIdx);
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.performSkipPrevious() failed", t);
             }
@@ -474,6 +519,10 @@ public class JtecMediaService extends MediaSessionService {
                 .setContentIntent(buildSessionActivityPendingIntent())
                 .setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PUBLIC);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            builder.setStyle(new Notification.MediaStyle());
+        }
         return builder.build();
     }
 
@@ -483,6 +532,14 @@ public class JtecMediaService extends MediaSessionService {
             return;
         }
         try {
+            if (sharedSession != null) {
+                ExoPlayer active = sharedPlayer;
+                boolean isPlayingOrReady = active != null && (active.getPlayWhenReady() || active.isPlaying());
+                onUpdateNotification(sharedSession, isPlayingOrReady);
+                if (promotedForegroundInSession) {
+                    return;
+                }
+            }
             Notification bootstrap = buildSafeBootstrapNotification();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(MEDIA_NOTIFICATION_ID, bootstrap, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
@@ -666,8 +723,8 @@ public class JtecMediaService extends MediaSessionService {
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         ExoPlayer active = sharedPlayer;
         boolean shouldKeepAlive = active != null
-                && (active.getPlayWhenReady() || pendingSourceHydration)
                 && active.getMediaItemCount() > 0
+                && active.getPlaybackState() != Player.STATE_IDLE
                 && active.getPlaybackState() != Player.STATE_ENDED;
         if (!shouldKeepAlive) {
             stopSelf();

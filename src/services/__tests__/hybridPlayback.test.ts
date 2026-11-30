@@ -707,7 +707,7 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(sessionPlayBody.includes('notifyTrackSourceNeededFromService'), true);
 
       const onTaskBody = extractJavaMethodBody(serviceSrc, 'public void onTaskRemoved(');
-      assert.equal(onTaskBody.includes('pendingSourceHydration'), true);
+      assert.equal(onTaskBody.includes('getMediaItemCount() > 0'), true);
 
       const skipNextBody = extractJavaMethodBody(serviceSrc, 'private void performSkipNext()');
       assert.equal(skipNextBody.includes('isPendingItem(targetItem)'), true);
