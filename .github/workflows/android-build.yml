@@ -30,6 +30,12 @@ jobs:
           distribution: 'zulu'
           java-version: '21'
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
@@ -143,7 +149,26 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          MAX_ATTEMPTS=3
+          BACKOFF_SECS=15
+          LOG_FILE="/tmp/gradle-release-build.log"
+          for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+            echo "[android-build] Gradle assembleRelease attempt $ATTEMPT/$MAX_ATTEMPTS"
+            set +e
+            ./gradlew assembleRelease --no-daemon 2>&1 | tee "$LOG_FILE"
+            EXIT_CODE=${PIPESTATUS[0]}
+            set -e
+            if [ "$EXIT_CODE" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -qiE "status code 429|Too Many Requests|Could not GET|Could not HEAD|Read timed out|Connection reset|ConnectException|SocketTimeoutException|UnknownHostException" "$LOG_FILE"; then
+              SLEEP_FOR=$((BACKOFF_SECS * ATTEMPT))
+              echo "[android-build] Transient dependency download failure detected; retrying in ${SLEEP_FOR}s..."
+              sleep "$SLEEP_FOR"
+              continue
+            fi
+            exit "$EXIT_CODE"
+          done
 
       - name: Sign and align release APK
         env:

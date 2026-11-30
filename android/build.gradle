@@ -1,9 +1,12 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 
 buildscript {
-    
     repositories {
         google()
+        maven {
+            name = 'GoogleMavenCentralMirror'
+            url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+        }
         mavenCentral()
     }
     dependencies {
@@ -17,10 +20,40 @@ buildscript {
 
 apply from: "variables.gradle"
 
-allprojects {
-    repositories {
-        google()
-        mavenCentral()
+def configureSharedRepositories = { handler ->
+    handler.google()
+    handler.maven {
+        name = 'GoogleMavenCentralMirror'
+        url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+    }
+    handler.mavenCentral()
+}
+
+def deduplicateMavenRepositories = { handler ->
+    def seenUrls = [] as Set
+    def duplicates = []
+    handler.each { repo ->
+        if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+            def repoUrl = repo.url?.toString()?.replaceAll('/+$', '')
+            if (repoUrl && !seenUrls.add(repoUrl)) {
+                duplicates.add(repo)
+            }
+        }
+    }
+    duplicates.each { handler.remove(it) }
+}
+
+allprojects { proj ->
+    configureSharedRepositories(proj.repositories)
+    proj.afterEvaluate {
+        deduplicateMavenRepositories(proj.repositories)
+    }
+}
+
+subprojects { sub ->
+    configureSharedRepositories(sub.buildscript.repositories)
+    sub.afterEvaluate {
+        deduplicateMavenRepositories(sub.buildscript.repositories)
     }
 }
 
