@@ -194,6 +194,10 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     requestUpcomingPendingSourceOnMain(activePlayer, idx);
                 }
 
+                if (activePlayer != null && hasAppliedEffects) {
+                    applyStoredEffectsOnMain(activePlayer);
+                }
+
                 emitTimeUpdateOnMain();
             } catch (Throwable t) {
                 Log.e(TAG, "Error in playerListener.onMediaItemTransition", t);
@@ -1368,6 +1372,9 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     if (activePlayer.getPlaybackState() == Player.STATE_IDLE) {
                         activePlayer.prepare();
                     }
+                    if (hasAppliedEffects) {
+                        applyStoredEffectsOnMain(activePlayer);
+                    }
                     ensureMediaServiceStartedOnMain(resolveContext(), true);
                     activePlayer.play();
                 }
@@ -1412,6 +1419,9 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     activePlayer.seekTo(prevIdx, 0L);
                     if (activePlayer.getPlaybackState() == Player.STATE_IDLE) {
                         activePlayer.prepare();
+                    }
+                    if (hasAppliedEffects) {
+                        applyStoredEffectsOnMain(activePlayer);
                     }
                     ensureMediaServiceStartedOnMain(resolveContext(), true);
                     activePlayer.play();
