@@ -297,6 +297,31 @@ public class JtecAudioPlayerPlugin extends Plugin {
         });
     }
 
+    public static void notifySkipFromServiceOnMain(final int index) {
+        final JtecAudioPlayerPlugin instance = activeInstance;
+        if (instance == null || instance.isDestroyed) {
+            return;
+        }
+        instance.runOnMainThread(null, new Runnable() {
+            @Override
+            public void run() {
+                ExoPlayer activePlayer = instance.player;
+                if (activePlayer != null && index >= 0 && index < activePlayer.getMediaItemCount()) {
+                    MediaItem item = activePlayer.getMediaItemAt(index);
+                    if (item != null && item.mediaId != null && !item.mediaId.isEmpty()) {
+                        instance.lastNotifiedMediaId = item.mediaId;
+                        com.getcapacitor.JSObject changeRet = new com.getcapacitor.JSObject();
+                        changeRet.put("songId", item.mediaId);
+                        changeRet.put("index", index);
+                        changeRet.put("reason", "auto");
+                        instance.notifyListeners("trackChange", changeRet);
+                    }
+                    instance.emitTimeUpdateOnMain();
+                }
+            }
+        });
+    }
+
     @Override
     public void load() {
         super.load();
