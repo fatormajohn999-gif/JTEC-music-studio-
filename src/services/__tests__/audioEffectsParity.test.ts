@@ -111,14 +111,17 @@ describe('JTEC Music — Audio Effect Parity (Browser Web Audio vs Android Nativ
   it('4. Android JtecAudioPlayerPlugin persists pitch preservation and effects across track changes', () => {
     const pluginPath = path.resolve(process.cwd(), 'android/app/src/main/java/com/jtecmusic/app/audio/JtecAudioPlayerPlugin.java');
     const pluginContent = fs.readFileSync(pluginPath, 'utf-8');
+    const servicePath = path.resolve(process.cwd(), 'android/app/src/main/java/com/jtecmusic/app/audio/JtecMediaService.java');
+    const serviceContent = fs.readFileSync(servicePath, 'utf-8');
 
     // Pitch preservation formula: if preservesPitch is true, pitch = 1.0; if false, pitch = speed (vinyl drop)
     assert.ok(pluginContent.includes('float pitch = lastPreservesPitch ? 1.0f : speed;'));
     assert.ok(pluginContent.includes('activePlayer.setPlaybackParameters(new PlaybackParameters(speed, pitch));'));
 
-    // applyStoredEffectsOnMain called in transitions
-    assert.ok(pluginContent.includes('onMediaItemTransition'));
-    assert.ok(/onMediaItemTransition[\s\S]*?applyStoredEffectsOnMain/.test(pluginContent));
+    // applyStoredEffectsOnMain called in service transitions and plugin next/previous
+    assert.ok(serviceContent.includes('onMediaItemTransition'));
+    assert.ok(/onMediaItemTransition[\s\S]*?onApplyEffectsRequested/.test(serviceContent));
+    assert.ok(/onApplyEffectsRequested[\s\S]*?applyStoredEffectsOnMain/.test(pluginContent));
     assert.ok(/next\([\s\S]*?applyStoredEffectsOnMain/.test(pluginContent));
     assert.ok(/previous\([\s\S]*?applyStoredEffectsOnMain/.test(pluginContent));
   });

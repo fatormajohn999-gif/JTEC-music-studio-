@@ -776,6 +776,7 @@ export default function App() {
   const precacheTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const precacheTokenRef = useRef(0);
   const notifDeniedNoticeShownRef = useRef(false);
+  const consecutiveErrorCountRef = useRef(0);
   const handleNextTrackRef = useRef<(isAutoAdvance?: boolean) => void>(() => {});
   const handleTogglePlayRef = useRef<() => Promise<void> | void>(() => {});
   const handleSeekRef = useRef<(seconds: number) => void>(() => {});
@@ -948,6 +949,7 @@ export default function App() {
         setSongs(storedSongs);
         setPlaylists(storedPlaylists);
         setRecentlyPlayedIds(storedRecents);
+        originalQueueRef.current = storedSongs;
         setQueue(storedSongs);
 
         // Check saved playback session to restore exact song, position, queue, shuffle, repeat & theme
@@ -1233,6 +1235,12 @@ export default function App() {
   const checkNotificationPermissionOnPlay = useCallback(() => {
     NotificationPermissionManager.checkAndRequestOnFirstPlay()
       .then((status) => {
+        if (status === 'granted') {
+          if (audioEngine.isAndroidNative() && (audioEngine.isPlaying || audioEngine.hasSource())) {
+            audioEngine.refreshNativeNotification();
+          }
+          return;
+        }
         if (status === 'denied' && !notifDeniedNoticeShownRef.current) {
           notifDeniedNoticeShownRef.current = true;
           const msg = NotificationPermissionManager.getDeniedExplanationMessage();
@@ -1293,7 +1301,7 @@ export default function App() {
         } catch (err) {
           console.warn('Adjacent native track pre-cache warning:', candidate.id, err);
         }
-      }, 1200);
+      }, 350);
     },
     [resolveLocalBlobForSong]
   );
@@ -1334,6 +1342,9 @@ export default function App() {
     const unsubTime = audioEngine.onTimeUpdate((curr, dur) => {
       currentTimeRef.current = curr;
       durationRef.current = dur;
+      if (curr > 0.5) {
+        consecutiveErrorCountRef.current = 0;
+      }
 
       if (Math.abs(curr - lastUiTimeUpdateRef.current) >= 0.25 || (curr === 0 && lastUiTimeUpdateRef.current !== 0)) {
         lastUiTimeUpdateRef.current = curr;
@@ -1427,24 +1438,49 @@ export default function App() {
       setIsPlaying(false);
     });
 
-    const unsubNativeSourceNeeded = audioEngine.onNativeSourceNeeded(async (songId) => {
+    const unsubNativeSourceNeeded = audioEngine.onNativeSourceNeeded(async (songId, autoPlay) => {
       const q = queueRef.current.length > 0 ? queueRef.current : songsRef.current;
       const target = q.find((s) => s.id === songId) || songsRef.current.find((s) => s.id === songId);
       if (!target) return;
+      const shouldAutoPlay = Boolean(autoPlay);
       try {
         const uri = await hydrateSongUriForNative(target);
         if (uri) {
-          await audioEngine.updateNativeQueueItemUri(songId, uri, true);
+          await audioEngine.updateNativeQueueItemUri(songId, uri, shouldAutoPlay);
+          return;
+        }
+        if (shouldAutoPlay && currentSongRef.current?.id === songId) {
+          setGlobalError(target.isCloud ? "Can't reach JTEC Cloud right now. Check your internet and try again." : "Audio file unavailable. Skipping to next song...");
+          setTimeout(() => setGlobalError(null), 3000);
+          if (q.length > 1 && repeatModeRef.current !== 'one') {
+            setTimeout(() => {
+              handleNextTrackRef.current(true);
+            }, 600);
+          } else {
+            setIsPlaying(false);
+          }
         }
       } catch (err) {
         console.warn('Native pending track source hydration failed:', songId, err);
+        if (shouldAutoPlay && currentSongRef.current?.id === songId && q.length > 1 && repeatModeRef.current !== 'one') {
+          setTimeout(() => {
+            handleNextTrackRef.current(true);
+          }, 600);
+        }
       }
     });
 
     const unsubError = audioEngine.onError((errMsg) => {
       console.warn('audioEngine error listener:', errMsg);
+      const q = queueRef.current.length > 0 ? queueRef.current : songsRef.current;
+      consecutiveErrorCountRef.current += 1;
       setGlobalError(currentSongRef.current?.isCloud ? "Can't reach JTEC Cloud right now. Check your internet and try again." : "Audio error. Skipping to next song...");
       setTimeout(() => setGlobalError(null), 3000);
+
+      if (q.length <= 1 || repeatModeRef.current === 'one' || consecutiveErrorCountRef.current >= q.length) {
+        setIsPlaying(false);
+        return;
+      }
       setTimeout(() => {
         handleNextTrackRef.current(true);
       }, 600);
@@ -1567,8 +1603,17 @@ export default function App() {
         queueRef.current = resolvedQueue;
       } else {
         if (resolvedQueue.length <= 1 && songsRef.current.length > 1) {
-          resolvedQueue = songsRef.current;
           originalQueueRef.current = songsRef.current;
+          if (isShuffleRef.current) {
+            const others = songsRef.current.filter((s) => s.id !== song.id);
+            for (let i = others.length - 1; i > 0; i--) {
+              const j = Math.floor(Math.random() * (i + 1));
+              [others[i], others[j]] = [others[j], others[i]];
+            }
+            resolvedQueue = [song, ...others];
+          } else {
+            resolvedQueue = songsRef.current;
+          }
         } else if (!resolvedQueue.some((s) => s.id === song.id)) {
           resolvedQueue = [song, ...resolvedQueue];
           originalQueueRef.current = resolvedQueue;
@@ -1752,6 +1797,14 @@ export default function App() {
     }
 
     const curIdx = q.findIndex((item) => item.id === cur.id);
+    if (!isAutoAdvance && audioEngine.isUsingNativePlaylist()) {
+      const nextTarget = curIdx !== -1 && curIdx + 1 < q.length ? q[curIdx + 1] : q[0];
+      audioEngine.nativeNext().catch(() => {
+        playSong(nextTarget);
+      });
+      return;
+    }
+
     if (curIdx !== -1 && curIdx + 1 < q.length) {
       // Next goes to the song below in order
       playSong(q[curIdx + 1]);
@@ -1799,6 +1852,14 @@ export default function App() {
     }
 
     const curIdx = q.findIndex((item) => item.id === cur.id);
+    if (audioEngine.isUsingNativePlaylist()) {
+      const prevTarget = curIdx > 0 ? q[curIdx - 1] : q[q.length - 1];
+      audioEngine.nativePrevious().catch(() => {
+        playSong(prevTarget);
+      });
+      return;
+    }
+
     if (curIdx > 0) {
       // Previous goes to the song above
       playSong(q[curIdx - 1]);

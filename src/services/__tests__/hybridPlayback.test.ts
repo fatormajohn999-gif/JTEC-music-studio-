@@ -150,6 +150,9 @@ function createFakeNativeBridge() {
       calls.push({ method: 'setEffects', args: opts });
       lastEffects = opts;
     },
+    async refreshNotification() {
+      calls.push({ method: 'refreshNotification' });
+    },
     async addListener(eventName, listenerFunc) {
       const list = listeners.get(eventName) || [];
       list.push(listenerFunc);
@@ -860,6 +863,73 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       const nativePlayPos = playSongSlice.indexOf('await audioEngine.play()');
       const permPos = playSongSlice.indexOf('checkNotificationPermissionOnPlay()');
       assert.ok(nativePlayPos !== -1 && permPos > nativePlayPos, 'playSong must trigger audioEngine.play() before checkNotificationPermissionOnPlay()');
+    });
+
+    await t.test('11. ServiceCallback decoupling (no missing notifySkipFromServiceOnMain), windowed auto-next, and repeat/autoplay end-of-track handling', () => {
+      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+
+      // Ensure removed broken static callback is gone and ServiceCallback interface is implemented cleanly
+      assert.equal(serviceSrc.includes('notifySkipFromServiceOnMain'), false, 'JtecMediaService must not call missing static notifySkipFromServiceOnMain');
+      assert.equal(pluginSrc.includes('notifySkipFromServiceOnMain'), false);
+      assert.equal(serviceSrc.includes('public interface ServiceCallback'), true);
+      assert.equal(serviceSrc.includes('void onTrackChangedFromService('), true);
+      assert.equal(serviceSrc.includes('void onTrackSourceNeededFromService('), true);
+      assert.equal(serviceSrc.includes('void onQueueEndedFromService('), true);
+      assert.equal(serviceSrc.includes('public static void setServiceCallback('), true);
+      assert.equal(pluginSrc.includes('JtecMediaService.setServiceCallback(serviceCallback)'), true);
+
+      // Authoritative managedQueue + windowed loading avoids pre-buffering jtec-pending:// into ExoPlayer while another track plays
+      assert.equal(serviceSrc.includes('computeContiguousResolvedEnd('), true);
+      assert.equal(serviceSrc.includes('allItemsResolved()'), true);
+      assert.equal(serviceSrc.includes('loadQueueWindowAtIndexOnMain('), true);
+      assert.equal(serviceSrc.includes('skipToQueueIndexOnMain('), true);
+      assert.equal(serviceSrc.includes('handlingEndOfTrack'), true, 'Re-entrant STATE_ENDED guard must prevent double skips');
+
+      const endedHandlerBody = extractJavaMethodBody(serviceSrc, 'private static void handlePlaybackEndedOnMain(');
+      assert.equal(endedHandlerBody.includes('configuredAutoplayNext'), true);
+      assert.equal(endedHandlerBody.includes('Player.REPEAT_MODE_ALL'), true);
+      assert.equal(endedHandlerBody.includes('skipToQueueIndexOnMain(activePlayer, nextQueueIdx, 0L, true, "auto")'), true);
+      assert.equal(endedHandlerBody.includes('activePlayer.setPlayWhenReady(false)'), true);
+      assert.equal(endedHandlerBody.includes('configuredAutoplayNext ? "completed" : "autoplay_off"'), true);
+
+      // Disk cache fallback & native launcher artwork fallback
+      assert.equal(pluginSrc.includes('findCachedAudioFile(ctx, songId)'), true);
+      assert.equal(pluginSrc.includes('ensureNativeFallbackArtUri('), true);
+    });
+
+    await t.test('12. Android 13+ notification refresh on grant & trackSourceNeeded autoPlay flag propagation', async () => {
+      await withNativeAndroidEngine(async (bridge) => {
+        const neededEvents: Array<{ songId: string; autoPlay?: boolean }> = [];
+        const unsub = audioEngine.onNativeSourceNeeded((songId, autoPlay) => {
+          neededEvents.push({ songId, autoPlay });
+        });
+
+        try {
+          bridge.emit('trackSourceNeeded', { songId: 'song_precache', autoPlay: false });
+          bridge.emit('trackSourceNeeded', { songId: 'song_autonext', autoPlay: true });
+
+          assert.deepStrictEqual(neededEvents, [
+            { songId: 'song_precache', autoPlay: false },
+            { songId: 'song_autonext', autoPlay: true },
+          ]);
+
+          await audioEngine.refreshNativeNotification();
+          assert.strictEqual(bridge.calls.filter((c) => c.method === 'refreshNotification').length, 1);
+        } finally {
+          unsub();
+        }
+      });
+
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+      const sourceNeededStart = appSrc.indexOf('audioEngine.onNativeSourceNeeded(');
+      assert.notEqual(sourceNeededStart, -1);
+      const sourceNeededSlice = appSrc.slice(sourceNeededStart, sourceNeededStart + 900);
+      assert.equal(sourceNeededSlice.includes('updateNativeQueueItemUri(songId, uri, shouldAutoPlay)'), true);
+      assert.equal(appSrc.includes('audioEngine.refreshNativeNotification()'), true);
+
+      const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/screens/SettingsScreen.tsx'), 'utf8');
+      assert.equal(settingsSrc.includes('audioEngine.refreshNativeNotification()'), true);
     });
   } finally {
     (Capacitor as any).isNativePlatform = origSuiteIsNative;

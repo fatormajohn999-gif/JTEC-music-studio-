@@ -9,6 +9,9 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -22,6 +25,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.ForwardingPlayer;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -38,6 +42,9 @@ import com.google.common.collect.ImmutableList;
 import com.jtecmusic.app.MainActivity;
 import com.jtecmusic.app.R;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -52,26 +59,719 @@ public class JtecMediaService extends MediaSessionService {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final long PREVIOUS_RESTART_THRESHOLD_MS = 3000L;
 
+    public interface ServiceCallback {
+        void onTrackChangedFromService(@NonNull MediaItem item, int queueIndex, @NonNull String reason);
+        void onTrackSourceNeededFromService(@NonNull String songId, boolean autoPlay);
+        void onQueueEndedFromService(@NonNull String reason);
+        void onPlayStateChangedFromService(boolean isPlaying);
+        void onPositionChangedFromService();
+        void onApplyEffectsRequested(@NonNull ExoPlayer player);
+        void onRequestUpcomingPendingSource(int activeQueueIndex);
+        void onPlayerErrorFromService(@NonNull PlaybackException error);
+    }
+
     // Strictly confined to the Android main Looper thread.
     private static ExoPlayer sharedPlayer;
     private static JtecDspAudioProcessor sharedDspProcessor;
     private static MediaSession sharedSession;
+    private static volatile JtecMediaService activeServiceInstance = null;
+    private static volatile ServiceCallback serviceCallback = null;
     private static volatile boolean serviceRunning = false;
     private static volatile boolean pendingSourceHydration = false;
     private static int pluginRefCount = 0;
 
+    // Authoritative native queue state (accessed strictly on the main thread).
+    private static final List<MediaItem> managedQueue = new ArrayList<>();
+    private static int activeQueueIndex = -1;
+    private static int exoSliceStartIndex = 0;
+    private static boolean playlistManaged = false;
+    private static int configuredRepeatMode = Player.REPEAT_MODE_ALL;
+    private static boolean configuredAutoplayNext = true;
+    private static String waitingPendingSongId = null;
+    private static long waitingPendingPositionMs = 0L;
+    private static boolean waitingPendingAutoPlay = false;
+    private static String suppressTransitionForSongId = null;
+    private static String pendingReasonOverride = null;
+    private static boolean handlingEndOfTrack = false;
+    private static boolean sharedListenerAttached = false;
+
     private volatile boolean promotedForegroundInSession = false;
+    private volatile boolean providerCreatedNotificationInPass = false;
+    private volatile boolean hasPostedRealMediaNotification = false;
+
+    private final Runnable notificationSyncRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!serviceRunning || sharedSession == null || hasPostedRealMediaNotification) {
+                return;
+            }
+            ExoPlayer active = sharedPlayer;
+            if (active != null && (active.getPlayWhenReady() || active.isPlaying() || pendingSourceHydration)) {
+                onUpdateNotification(sharedSession, true);
+            }
+        }
+    };
+
+    private static final Player.Listener SHARED_PLAYER_LISTENER = new Player.Listener() {
+        @Override
+        public void onIsPlayingChanged(boolean playing) {
+            try {
+                JtecMediaService svc = activeServiceInstance;
+                if (svc != null) {
+                    if (playing && sharedSession != null && !svc.hasPostedRealMediaNotification) {
+                        svc.onUpdateNotification(sharedSession, true);
+                    } else if (!playing && sharedPlayer != null && !sharedPlayer.getPlayWhenReady() && !pendingSourceHydration) {
+                        svc.promotedForegroundInSession = false;
+                    }
+                }
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onPlayStateChangedFromService(playing);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Error in SHARED_PLAYER_LISTENER.onIsPlayingChanged", t);
+            }
+        }
+
+        @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            try {
+                if (playlistManaged
+                        && !playWhenReady
+                        && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                    pendingSourceHydration = false;
+                    JtecMediaService svc = activeServiceInstance;
+                    if (svc != null) {
+                        svc.promotedForegroundInSession = false;
+                    }
+                    ServiceCallback cb = serviceCallback;
+                    if (cb != null) {
+                        cb.onPlayStateChangedFromService(false);
+                        cb.onQueueEndedFromService("autoplay_off");
+                    }
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Error in SHARED_PLAYER_LISTENER.onPlayWhenReadyChanged", t);
+            }
+        }
+
+        @Override
+        public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
+            try {
+                if (!playlistManaged || mediaItem == null) {
+                    return;
+                }
+                ExoPlayer activePlayer = sharedPlayer;
+                if (activePlayer == null) {
+                    return;
+                }
+
+                int exoIdx = activePlayer.getCurrentMediaItemIndex();
+                int resolvedQueueIdx = (exoIdx >= 0 && exoSliceStartIndex + exoIdx < managedQueue.size())
+                        ? (exoSliceStartIndex + exoIdx)
+                        : findQueueIndexBySongId(mediaItem.mediaId);
+                if (resolvedQueueIdx >= 0 && resolvedQueueIdx < managedQueue.size()) {
+                    activeQueueIndex = resolvedQueueIdx;
+                }
+
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+                        && suppressTransitionForSongId != null
+                        && suppressTransitionForSongId.equals(mediaItem.mediaId)) {
+                    suppressTransitionForSongId = null;
+                    pendingReasonOverride = null;
+                    ServiceCallback cb = serviceCallback;
+                    if (cb != null) {
+                        cb.onApplyEffectsRequested(activePlayer);
+                        if (activeQueueIndex >= 0) {
+                            cb.onRequestUpcomingPendingSource(activeQueueIndex);
+                        }
+                    }
+                    return;
+                }
+                if (suppressTransitionForSongId != null && !suppressTransitionForSongId.equals(mediaItem.mediaId)) {
+                    suppressTransitionForSongId = null;
+                }
+
+                String reasonStr;
+                if (pendingReasonOverride != null) {
+                    reasonStr = pendingReasonOverride;
+                    pendingReasonOverride = null;
+                } else {
+                    switch (reason) {
+                        case Player.MEDIA_ITEM_TRANSITION_REASON_AUTO:
+                            reasonStr = "auto";
+                            break;
+                        case Player.MEDIA_ITEM_TRANSITION_REASON_SEEK:
+                            reasonStr = "seek";
+                            break;
+                        case Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT:
+                            reasonStr = "repeat";
+                            break;
+                        default:
+                            reasonStr = "playlist";
+                            break;
+                    }
+                }
+
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onTrackChangedFromService(mediaItem, activeQueueIndex, reasonStr);
+                    cb.onApplyEffectsRequested(activePlayer);
+                }
+
+                if (isPendingItem(mediaItem)) {
+                    boolean shouldAutoPlay = waitingPendingAutoPlay
+                            || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                            || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                            || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                            || activePlayer.getPlayWhenReady();
+                    waitingPendingSongId = mediaItem.mediaId;
+                    waitingPendingPositionMs = 0L;
+                    waitingPendingAutoPlay = shouldAutoPlay;
+                    pendingSourceHydration = shouldAutoPlay;
+                    if (activePlayer.getPlayWhenReady()) {
+                        activePlayer.pause();
+                    }
+                    notifyTrackSourceNeededFromService(mediaItem.mediaId, shouldAutoPlay);
+                } else if (cb != null && activeQueueIndex >= 0) {
+                    cb.onRequestUpcomingPendingSource(activeQueueIndex);
+                }
+
+                refreshNotificationOnMain(activePlayer.getPlayWhenReady() || activePlayer.isPlaying() || pendingSourceHydration);
+            } catch (Throwable t) {
+                Log.e(TAG, "Error in SHARED_PLAYER_LISTENER.onMediaItemTransition", t);
+            }
+        }
+
+        @Override
+        public void onPlaybackStateChanged(int playbackState) {
+            try {
+                ExoPlayer activePlayer = sharedPlayer;
+                if (activePlayer == null) {
+                    return;
+                }
+                if (playbackState == Player.STATE_READY) {
+                    ServiceCallback cb = serviceCallback;
+                    if (cb != null) {
+                        cb.onApplyEffectsRequested(activePlayer);
+                        cb.onPositionChangedFromService();
+                    }
+                    JtecMediaService svc = activeServiceInstance;
+                    if (svc != null && sharedSession != null && (activePlayer.getPlayWhenReady() || activePlayer.isPlaying())) {
+                        svc.onUpdateNotification(sharedSession, true);
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    if (handlingEndOfTrack) {
+                        return;
+                    }
+                    handlingEndOfTrack = true;
+                    try {
+                        handlePlaybackEndedOnMain(activePlayer);
+                    } finally {
+                        handlingEndOfTrack = false;
+                    }
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Error in SHARED_PLAYER_LISTENER.onPlaybackStateChanged state=" + playbackState, t);
+            }
+        }
+
+        @Override
+        public void onPositionDiscontinuity(
+                @NonNull Player.PositionInfo oldPosition,
+                @NonNull Player.PositionInfo newPosition,
+                int reason
+        ) {
+            try {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    ServiceCallback cb = serviceCallback;
+                    if (cb != null) {
+                        cb.onPositionChangedFromService();
+                    }
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Error in SHARED_PLAYER_LISTENER.onPositionDiscontinuity", t);
+            }
+        }
+
+        @Override
+        public void onPlayerError(@NonNull PlaybackException error) {
+            try {
+                Log.e(TAG, "ExoPlayer playback error code=" + error.errorCode + " msg=" + error.getMessage(), error);
+                ExoPlayer activePlayer = sharedPlayer;
+                MediaItem currentItem = activePlayer != null ? activePlayer.getCurrentMediaItem() : null;
+                if (currentItem != null && isPendingItem(currentItem)) {
+                    boolean shouldAutoPlay = waitingPendingAutoPlay || activePlayer.getPlayWhenReady();
+                    waitingPendingSongId = currentItem.mediaId;
+                    waitingPendingAutoPlay = shouldAutoPlay;
+                    pendingSourceHydration = shouldAutoPlay;
+                    notifyTrackSourceNeededFromService(currentItem.mediaId, shouldAutoPlay);
+                    return;
+                }
+                pendingSourceHydration = false;
+                JtecMediaService svc = activeServiceInstance;
+                if (svc != null) {
+                    svc.promotedForegroundInSession = false;
+                }
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onPlayerErrorFromService(error);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Error inside SHARED_PLAYER_LISTENER.onPlayerError", t);
+            }
+        }
+    };
 
     public static boolean isServiceRunning() {
         return serviceRunning;
+    }
+
+    public static void setServiceCallback(@Nullable ServiceCallback callback) {
+        serviceCallback = callback;
     }
 
     public static void setPendingSourceHydration(boolean active) {
         pendingSourceHydration = active;
     }
 
+    public static boolean isPlaylistManaged() {
+        return playlistManaged;
+    }
+
+    public static int getActiveQueueIndex() {
+        return activeQueueIndex;
+    }
+
+    public static int getManagedQueueSize() {
+        return managedQueue.size();
+    }
+
+    @Nullable
+    public static MediaItem getManagedQueueItem(int index) {
+        if (index < 0 || index >= managedQueue.size()) {
+            return null;
+        }
+        return managedQueue.get(index);
+    }
+
+    @Nullable
+    public static String getWaitingPendingSongId() {
+        return waitingPendingSongId;
+    }
+
+    public static boolean isWaitingPendingAutoPlay() {
+        return waitingPendingAutoPlay;
+    }
+
+    public static void clearWaitingPendingState() {
+        waitingPendingSongId = null;
+        waitingPendingPositionMs = 0L;
+        waitingPendingAutoPlay = false;
+        pendingSourceHydration = false;
+    }
+
+    public static void clearManagedQueueForSingleItem() {
+        playlistManaged = false;
+        managedQueue.clear();
+        activeQueueIndex = -1;
+        exoSliceStartIndex = 0;
+        clearWaitingPendingState();
+    }
+
     public static boolean isMainThread() {
         return Looper.myLooper() == Looper.getMainLooper();
+    }
+
+    public static void refreshNotificationOnMain(final boolean startInForegroundRequired) {
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                JtecMediaService svc = activeServiceInstance;
+                if (svc != null && sharedSession != null) {
+                    svc.onUpdateNotification(sharedSession, startInForegroundRequired);
+                }
+            }
+        };
+        if (isMainThread()) {
+            task.run();
+        } else {
+            MAIN_HANDLER.post(task);
+        }
+    }
+
+    private static void notifyTrackSourceNeededFromService(@Nullable final String songId) {
+        notifyTrackSourceNeededFromService(songId, true);
+    }
+
+    private static void notifyTrackSourceNeededFromService(@Nullable final String songId, final boolean autoPlay) {
+        if (songId == null || songId.isEmpty()) {
+            return;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onTrackSourceNeededFromService(songId, autoPlay);
+                }
+            }
+        };
+        if (isMainThread()) {
+            task.run();
+        } else {
+            MAIN_HANDLER.post(task);
+        }
+    }
+
+    private static int findQueueIndexBySongId(@Nullable String songId) {
+        if (songId == null || songId.isEmpty()) {
+            return -1;
+        }
+        for (int i = 0; i < managedQueue.size(); i++) {
+            if (songId.equals(managedQueue.get(i).mediaId)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public static void applyPlaybackModeOnMain(
+            @NonNull ExoPlayer activePlayer,
+            @Nullable String repeatModeStr,
+            @Nullable Boolean autoplayNext
+    ) {
+        if (repeatModeStr != null) {
+            if ("one".equals(repeatModeStr)) {
+                configuredRepeatMode = Player.REPEAT_MODE_ONE;
+            } else if ("off".equals(repeatModeStr)) {
+                configuredRepeatMode = Player.REPEAT_MODE_OFF;
+            } else {
+                configuredRepeatMode = Player.REPEAT_MODE_ALL;
+            }
+        }
+        if (autoplayNext != null) {
+            configuredAutoplayNext = autoplayNext;
+        }
+        syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+    }
+
+    private static void syncExoPlayerRepeatAndPauseModeOnMain(@NonNull ExoPlayer activePlayer) {
+        boolean fullQueueLoaded = playlistManaged
+                && !managedQueue.isEmpty()
+                && exoSliceStartIndex == 0
+                && activePlayer.getMediaItemCount() == managedQueue.size();
+        int effectiveExoRepeat = (configuredRepeatMode == Player.REPEAT_MODE_ALL && !fullQueueLoaded)
+                ? Player.REPEAT_MODE_OFF
+                : configuredRepeatMode;
+        activePlayer.setRepeatMode(effectiveExoRepeat);
+        boolean pauseAtEnd = !configuredAutoplayNext && configuredRepeatMode != Player.REPEAT_MODE_ONE;
+        activePlayer.setPauseAtEndOfMediaItems(pauseAtEnd);
+    }
+
+    public static void setManagedQueueOnMain(
+            @NonNull ExoPlayer activePlayer,
+            @NonNull List<MediaItem> items,
+            int targetIdx,
+            long startPosMs,
+            boolean autoPlay,
+            boolean preservePlaying,
+            @Nullable String repeatModeStr,
+            @Nullable Boolean autoplayNext
+    ) {
+        if (!isMainThread()) {
+            throw new IllegalStateException("setManagedQueueOnMain must run on main thread");
+        }
+        playlistManaged = true;
+        if (repeatModeStr != null) {
+            if ("one".equals(repeatModeStr)) {
+                configuredRepeatMode = Player.REPEAT_MODE_ONE;
+            } else if ("off".equals(repeatModeStr)) {
+                configuredRepeatMode = Player.REPEAT_MODE_OFF;
+            } else {
+                configuredRepeatMode = Player.REPEAT_MODE_ALL;
+            }
+        }
+        if (autoplayNext != null) {
+            configuredAutoplayNext = autoplayNext;
+        }
+
+        managedQueue.clear();
+        managedQueue.addAll(items);
+
+        int safeTargetIdx = Math.max(0, Math.min(targetIdx, managedQueue.size() - 1));
+        MediaItem targetItem = managedQueue.get(safeTargetIdx);
+        MediaItem currentItem = activePlayer.getCurrentMediaItem();
+
+        boolean canPreserve = preservePlaying
+                && currentItem != null
+                && currentItem.mediaId != null
+                && currentItem.mediaId.equals(targetItem.mediaId)
+                && activePlayer.getMediaItemCount() > 0
+                && activePlayer.getPlaybackState() != Player.STATE_IDLE
+                && !isPendingItem(currentItem)
+                && !isPendingItem(targetItem);
+
+        if (canPreserve) {
+            long preservedPositionMs = Math.max(0L, activePlayer.getCurrentPosition());
+            activeQueueIndex = safeTargetIdx;
+
+            boolean allResolved = allItemsResolved();
+            int newSliceStart = allResolved ? 0 : safeTargetIdx;
+            int newSliceEnd = computeContiguousResolvedEnd(newSliceStart);
+            int curExoIdx = activePlayer.getCurrentMediaItemIndex();
+            if (curExoIdx >= 0 && curExoIdx < activePlayer.getMediaItemCount()) {
+                if (curExoIdx + 1 < activePlayer.getMediaItemCount()) {
+                    activePlayer.removeMediaItems(curExoIdx + 1, activePlayer.getMediaItemCount());
+                }
+                if (curExoIdx > 0) {
+                    activePlayer.removeMediaItems(0, curExoIdx);
+                }
+                if (newSliceStart < safeTargetIdx) {
+                    activePlayer.addMediaItems(0, new ArrayList<>(managedQueue.subList(newSliceStart, safeTargetIdx)));
+                }
+                int targetExoIdx = safeTargetIdx - newSliceStart;
+                if (safeTargetIdx + 1 < newSliceEnd) {
+                    activePlayer.addMediaItems(targetExoIdx + 1, new ArrayList<>(managedQueue.subList(safeTargetIdx + 1, newSliceEnd)));
+                }
+                if (!targetItem.equals(currentItem)) {
+                    activePlayer.replaceMediaItem(targetExoIdx, targetItem);
+                }
+                exoSliceStartIndex = newSliceStart;
+                syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onRequestUpcomingPendingSource(safeTargetIdx);
+                }
+                return;
+            }
+            startPosMs = preservedPositionMs;
+        }
+
+        clearWaitingPendingState();
+        loadQueueWindowAtIndexOnMain(activePlayer, safeTargetIdx, startPosMs, autoPlay, true, true, "playlist");
+    }
+
+    public static void updateManagedQueueItemUriOnMain(
+            @NonNull ExoPlayer activePlayer,
+            @NonNull String songId,
+            @NonNull Uri newUri,
+            boolean autoPlayIfActive
+    ) {
+        if (!isMainThread()) {
+            throw new IllegalStateException("updateManagedQueueItemUriOnMain must run on main thread");
+        }
+        int matchedQueueIdx = findQueueIndexBySongId(songId);
+        if (matchedQueueIdx < 0) {
+            return;
+        }
+        MediaItem oldItem = managedQueue.get(matchedQueueIdx);
+        MediaItem updatedItem = oldItem.buildUpon().setUri(newUri).build();
+        managedQueue.set(matchedQueueIdx, updatedItem);
+
+        boolean isWaitingTarget = songId.equals(waitingPendingSongId)
+                || (matchedQueueIdx == activeQueueIndex
+                    && (isPendingItem(activePlayer.getCurrentMediaItem())
+                        || activePlayer.getPlaybackState() == Player.STATE_IDLE
+                        || activePlayer.getPlayerError() != null));
+
+        if (matchedQueueIdx == activeQueueIndex && isWaitingTarget) {
+            long seekMs = songId.equals(waitingPendingSongId) ? waitingPendingPositionMs : Math.max(0L, activePlayer.getCurrentPosition());
+            boolean shouldPlay = songId.equals(waitingPendingSongId)
+                    ? waitingPendingAutoPlay
+                    : autoPlayIfActive;
+
+            clearWaitingPendingState();
+            loadQueueWindowAtIndexOnMain(activePlayer, matchedQueueIdx, seekMs, shouldPlay, true, true, "playlist");
+            return;
+        }
+
+        int currentExoCount = activePlayer.getMediaItemCount();
+        int sliceEnd = exoSliceStartIndex + currentExoCount;
+
+        if (matchedQueueIdx == sliceEnd) {
+            // Contiguously extends the active ExoPlayer playlist without interrupting playback!
+            int extendedEnd = computeContiguousResolvedEnd(matchedQueueIdx);
+            if (extendedEnd > matchedQueueIdx) {
+                activePlayer.addMediaItems(new ArrayList<>(managedQueue.subList(matchedQueueIdx, extendedEnd)));
+            }
+            if (allItemsResolved() && exoSliceStartIndex > 0) {
+                activePlayer.addMediaItems(0, new ArrayList<>(managedQueue.subList(0, exoSliceStartIndex)));
+                exoSliceStartIndex = 0;
+            }
+            syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+            return;
+        }
+
+        if (matchedQueueIdx >= exoSliceStartIndex && matchedQueueIdx < sliceEnd) {
+            int exoIdx = matchedQueueIdx - exoSliceStartIndex;
+            if (exoIdx != activePlayer.getCurrentMediaItemIndex()) {
+                activePlayer.replaceMediaItem(exoIdx, updatedItem);
+            }
+            syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+        }
+    }
+
+    public static void skipToQueueIndexOnMain(
+            @NonNull ExoPlayer activePlayer,
+            int targetQueueIdx,
+            long startPosMs,
+            boolean autoPlay,
+            @NonNull String reason
+    ) {
+        if (!isMainThread() || managedQueue.isEmpty()) {
+            return;
+        }
+        int safeIdx = Math.max(0, Math.min(targetQueueIdx, managedQueue.size() - 1));
+        MediaItem targetItem = managedQueue.get(safeIdx);
+
+        if (isPendingItem(targetItem)) {
+            loadQueueWindowAtIndexOnMain(activePlayer, safeIdx, startPosMs, autoPlay, false, false, reason);
+            return;
+        }
+
+        int exoCount = activePlayer.getMediaItemCount();
+        int exoEnd = exoSliceStartIndex + exoCount;
+        if (safeIdx >= exoSliceStartIndex && safeIdx < exoEnd && activePlayer.getPlaybackState() != Player.STATE_IDLE) {
+            int exoIdx = safeIdx - exoSliceStartIndex;
+            pendingSourceHydration = false;
+            clearWaitingPendingState();
+            activeQueueIndex = safeIdx;
+            pendingReasonOverride = reason;
+            activePlayer.seekTo(exoIdx, startPosMs);
+            if (activePlayer.getPlaybackState() == Player.STATE_IDLE) {
+                activePlayer.prepare();
+            }
+            ServiceCallback cb = serviceCallback;
+            if (cb != null) {
+                cb.onApplyEffectsRequested(activePlayer);
+            }
+            if (autoPlay) {
+                activePlayer.play();
+            }
+            refreshNotificationOnMain(autoPlay);
+            return;
+        }
+
+        loadQueueWindowAtIndexOnMain(activePlayer, safeIdx, startPosMs, autoPlay, true, false, reason);
+    }
+
+    private static boolean allItemsResolved() {
+        for (int i = 0; i < managedQueue.size(); i++) {
+            if (isPendingItem(managedQueue.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int computeContiguousResolvedEnd(int startIdx) {
+        int end = startIdx;
+        while (end < managedQueue.size() && !isPendingItem(managedQueue.get(end))) {
+            end++;
+        }
+        return end;
+    }
+
+    private static void loadQueueWindowAtIndexOnMain(
+            @NonNull ExoPlayer activePlayer,
+            int targetIdx,
+            long startPosMs,
+            boolean autoPlay,
+            boolean forceReload,
+            boolean suppressTransitionCallback,
+            @NonNull String reason
+    ) {
+        if (managedQueue.isEmpty() || targetIdx < 0 || targetIdx >= managedQueue.size()) {
+            return;
+        }
+        MediaItem targetItem = managedQueue.get(targetIdx);
+        activeQueueIndex = targetIdx;
+
+        if (isPendingItem(targetItem)) {
+            exoSliceStartIndex = targetIdx;
+            waitingPendingSongId = targetItem.mediaId;
+            waitingPendingPositionMs = startPosMs;
+            waitingPendingAutoPlay = autoPlay;
+            pendingSourceHydration = autoPlay;
+            suppressTransitionForSongId = suppressTransitionCallback ? targetItem.mediaId : null;
+            pendingReasonOverride = suppressTransitionCallback ? null : reason;
+
+            activePlayer.pause();
+            activePlayer.setMediaItems(Collections.singletonList(targetItem), 0, startPosMs);
+            syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+            notifyTrackSourceNeededFromService(targetItem.mediaId, autoPlay);
+            refreshNotificationOnMain(autoPlay);
+            return;
+        }
+
+        clearWaitingPendingState();
+
+        int sliceStart = allItemsResolved() ? 0 : targetIdx;
+        int sliceEnd = computeContiguousResolvedEnd(sliceStart);
+        List<MediaItem> slice = new ArrayList<>(managedQueue.subList(sliceStart, sliceEnd));
+        int initialExoIdx = targetIdx - sliceStart;
+
+        exoSliceStartIndex = sliceStart;
+        suppressTransitionForSongId = suppressTransitionCallback ? targetItem.mediaId : null;
+        pendingReasonOverride = suppressTransitionCallback ? null : reason;
+
+        activePlayer.setMediaItems(slice, initialExoIdx, startPosMs);
+        syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+        activePlayer.prepare();
+
+        ServiceCallback cb = serviceCallback;
+        if (cb != null) {
+            cb.onApplyEffectsRequested(activePlayer);
+            cb.onRequestUpcomingPendingSource(targetIdx);
+        }
+        if (autoPlay) {
+            activePlayer.play();
+        }
+        refreshNotificationOnMain(autoPlay);
+    }
+
+    private static void handlePlaybackEndedOnMain(@NonNull ExoPlayer activePlayer) {
+        pendingSourceHydration = false;
+        ServiceCallback cb = serviceCallback;
+        if (!playlistManaged) {
+            JtecMediaService svc = activeServiceInstance;
+            if (svc != null) {
+                svc.promotedForegroundInSession = false;
+            }
+            activePlayer.setPlayWhenReady(false);
+            if (cb != null) {
+                cb.onPositionChangedFromService();
+                cb.onPlayStateChangedFromService(false);
+                cb.onQueueEndedFromService("single_ended");
+            }
+            return;
+        }
+
+        int qSize = managedQueue.size();
+        if (configuredAutoplayNext && qSize > 0) {
+            int nextQueueIdx = -1;
+            if (activeQueueIndex >= 0 && activeQueueIndex + 1 < qSize) {
+                nextQueueIdx = activeQueueIndex + 1;
+            } else if (configuredRepeatMode == Player.REPEAT_MODE_ALL) {
+                nextQueueIdx = 0;
+            }
+            if (nextQueueIdx >= 0) {
+                skipToQueueIndexOnMain(activePlayer, nextQueueIdx, 0L, true, "auto");
+                return;
+            }
+        }
+
+        JtecMediaService svc = activeServiceInstance;
+        if (svc != null) {
+            svc.promotedForegroundInSession = false;
+        }
+        activePlayer.setPlayWhenReady(false);
+        if (cb != null) {
+            cb.onPositionChangedFromService();
+            cb.onPlayStateChangedFromService(false);
+            cb.onQueueEndedFromService(configuredAutoplayNext ? "completed" : "autoplay_off");
+        }
     }
 
     public static ExoPlayer getSharedPlayer(final Context context) {
@@ -206,7 +906,12 @@ public class JtecMediaService extends MediaSessionService {
             sharedPlayer.setAudioAttributes(audioAttributes, true);
             sharedPlayer.setHandleAudioBecomingNoisy(true);
             sharedPlayer.setWakeMode(C.WAKE_MODE_NETWORK);
+            sharedListenerAttached = false;
             Log.i(TAG, "Initialized shared ExoPlayer instance");
+        }
+        if (sharedPlayer != null && !sharedListenerAttached) {
+            sharedPlayer.addListener(SHARED_PLAYER_LISTENER);
+            sharedListenerAttached = true;
         }
         return sharedPlayer;
     }
@@ -217,6 +922,10 @@ public class JtecMediaService extends MediaSessionService {
         }
         if (sharedPlayer != null) {
             try {
+                if (sharedListenerAttached) {
+                    sharedPlayer.removeListener(SHARED_PLAYER_LISTENER);
+                    sharedListenerAttached = false;
+                }
                 sharedPlayer.stop();
                 sharedPlayer.release();
             } catch (Throwable t) {
@@ -225,11 +934,12 @@ public class JtecMediaService extends MediaSessionService {
                 sharedPlayer = null;
             }
         }
+        clearManagedQueueForSingleItem();
         sharedDspProcessor = null;
         Log.i(TAG, "Released shared ExoPlayer and DSP processor");
     }
 
-    private static boolean isPendingItem(@Nullable MediaItem item) {
+    public static boolean isPendingItem(@Nullable MediaItem item) {
         return item != null
                 && item.localConfiguration != null
                 && item.localConfiguration.uri != null
@@ -246,9 +956,15 @@ public class JtecMediaService extends MediaSessionService {
             super(player);
         }
 
+        private int getEffectiveQueueCount() {
+            return playlistManaged && !managedQueue.isEmpty()
+                    ? managedQueue.size()
+                    : getWrappedPlayer().getMediaItemCount();
+        }
+
         @Override
         public boolean isCommandAvailable(int command) {
-            int count = getMediaItemCount();
+            int count = getEffectiveQueueCount();
             if (command == COMMAND_SEEK_TO_NEXT || command == COMMAND_SEEK_TO_NEXT_MEDIA_ITEM || command == COMMAND_SEEK_TO_MEDIA_ITEM) {
                 return count > 0;
             }
@@ -269,7 +985,7 @@ public class JtecMediaService extends MediaSessionService {
         @Override
         public Commands getAvailableCommands() {
             Commands.Builder builder = super.getAvailableCommands().buildUpon();
-            int count = getMediaItemCount();
+            int count = getEffectiveQueueCount();
             if (count > 0) {
                 builder.add(COMMAND_PLAY_PAUSE);
                 builder.add(COMMAND_PREPARE);
@@ -303,23 +1019,31 @@ public class JtecMediaService extends MediaSessionService {
         @Override
         public void play() {
             try {
+                ExoPlayer activePlayer = sharedPlayer;
                 Player wrapped = getWrappedPlayer();
-                int count = wrapped.getMediaItemCount();
+                int count = getEffectiveQueueCount();
                 if (count > 0) {
                     if (wrapped.getPlaybackState() == Player.STATE_ENDED) {
+                        if (playlistManaged && !managedQueue.isEmpty() && activePlayer != null) {
+                            skipToQueueIndexOnMain(activePlayer, 0, 0L, true, "seek");
+                            return;
+                        }
                         wrapped.seekTo(0, 0L);
-                    } else if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
+                    } else if (wrapped.getPlaybackState() == Player.STATE_IDLE && !isPendingItem(wrapped.getCurrentMediaItem())) {
                         wrapped.prepare();
                     }
                 }
                 MediaItem currentItem = wrapped.getCurrentMediaItem();
                 if (isPendingItem(currentItem) && currentItem.mediaId != null && !currentItem.mediaId.isEmpty()) {
+                    waitingPendingSongId = currentItem.mediaId;
+                    waitingPendingAutoPlay = true;
                     pendingSourceHydration = true;
-                    JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(currentItem.mediaId);
+                    notifyTrackSourceNeededFromService(currentItem.mediaId, true);
                     return;
                 }
                 pendingSourceHydration = false;
                 super.play();
+                refreshNotificationOnMain(true);
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.play() failed", t);
             }
@@ -328,6 +1052,8 @@ public class JtecMediaService extends MediaSessionService {
         @Override
         public void pause() {
             try {
+                waitingPendingAutoPlay = false;
+                pendingSourceHydration = false;
                 super.pause();
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.pause() failed", t);
@@ -336,12 +1062,12 @@ public class JtecMediaService extends MediaSessionService {
 
         @Override
         public boolean hasNextMediaItem() {
-            return getMediaItemCount() > 0;
+            return getEffectiveQueueCount() > 0;
         }
 
         @Override
         public boolean hasPreviousMediaItem() {
-            return getMediaItemCount() > 0;
+            return getEffectiveQueueCount() > 0;
         }
 
         @Override
@@ -365,8 +1091,23 @@ public class JtecMediaService extends MediaSessionService {
         }
 
         @Override
+        public void seekTo(long positionMs) {
+            super.seekTo(positionMs);
+            ServiceCallback cb = serviceCallback;
+            if (cb != null) {
+                cb.onPositionChangedFromService();
+            }
+        }
+
+        @Override
         public void seekTo(int mediaItemIndex, long positionMs) {
             try {
+                ExoPlayer activePlayer = sharedPlayer;
+                if (playlistManaged && !managedQueue.isEmpty() && activePlayer != null) {
+                    int targetQueueIdx = Math.max(0, Math.min(exoSliceStartIndex + mediaItemIndex, managedQueue.size() - 1));
+                    skipToQueueIndexOnMain(activePlayer, targetQueueIdx, positionMs, activePlayer.getPlayWhenReady(), "seek");
+                    return;
+                }
                 Player wrapped = getWrappedPlayer();
                 int count = wrapped.getMediaItemCount();
                 if (count <= 0) {
@@ -379,7 +1120,7 @@ public class JtecMediaService extends MediaSessionService {
                     wrapped.pause();
                     wrapped.seekTo(targetIdx, positionMs);
                     if (targetItem.mediaId != null && !targetItem.mediaId.isEmpty()) {
-                        JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(targetItem.mediaId);
+                        notifyTrackSourceNeededFromService(targetItem.mediaId, true);
                     }
                     return;
                 }
@@ -388,6 +1129,10 @@ public class JtecMediaService extends MediaSessionService {
                 if (wrapped.getPlaybackState() == Player.STATE_IDLE) {
                     wrapped.prepare();
                 }
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onPositionChangedFromService();
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.seekTo() failed", t);
             }
@@ -395,6 +1140,20 @@ public class JtecMediaService extends MediaSessionService {
 
         private void performSkipNext() {
             try {
+                ExoPlayer activePlayer = sharedPlayer;
+                if (playlistManaged && !managedQueue.isEmpty() && activePlayer != null) {
+                    int count = managedQueue.size();
+                    int curIdx = (activeQueueIndex >= 0 && activeQueueIndex < count) ? activeQueueIndex : 0;
+                    int nextIdx = (curIdx + 1 < count) ? (curIdx + 1) : 0;
+                    MediaItem targetItem = managedQueue.get(nextIdx);
+                    if (isPendingItem(targetItem)) {
+                        skipToQueueIndexOnMain(activePlayer, nextIdx, 0L, true, "seek");
+                        return;
+                    }
+                    skipToQueueIndexOnMain(activePlayer, nextIdx, 0L, true, "seek");
+                    return;
+                }
+
                 Player wrapped = getWrappedPlayer();
                 int count = wrapped.getMediaItemCount();
                 if (count <= 0) {
@@ -408,7 +1167,7 @@ public class JtecMediaService extends MediaSessionService {
                     wrapped.pause();
                     wrapped.seekTo(nextIdx, 0L);
                     if (targetItem.mediaId != null && !targetItem.mediaId.isEmpty()) {
-                        JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(targetItem.mediaId);
+                        notifyTrackSourceNeededFromService(targetItem.mediaId, true);
                     }
                     return;
                 }
@@ -418,7 +1177,10 @@ public class JtecMediaService extends MediaSessionService {
                     wrapped.prepare();
                 }
                 wrapped.play();
-                JtecAudioPlayerPlugin.notifySkipFromServiceOnMain(nextIdx);
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onPositionChangedFromService();
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.performSkipNext() failed", t);
             }
@@ -429,8 +1191,21 @@ public class JtecMediaService extends MediaSessionService {
                 Player wrapped = getWrappedPlayer();
                 if (wrapped.getCurrentPosition() > PREVIOUS_RESTART_THRESHOLD_MS) {
                     wrapped.seekTo(0L);
+                    ServiceCallback cb = serviceCallback;
+                    if (cb != null) {
+                        cb.onPositionChangedFromService();
+                    }
                     return;
                 }
+                ExoPlayer activePlayer = sharedPlayer;
+                if (playlistManaged && !managedQueue.isEmpty() && activePlayer != null) {
+                    int count = managedQueue.size();
+                    int curIdx = (activeQueueIndex >= 0 && activeQueueIndex < count) ? activeQueueIndex : 0;
+                    int prevIdx = (curIdx > 0) ? (curIdx - 1) : (count - 1);
+                    skipToQueueIndexOnMain(activePlayer, prevIdx, 0L, true, "seek");
+                    return;
+                }
+
                 int count = wrapped.getMediaItemCount();
                 if (count <= 0) {
                     return;
@@ -443,7 +1218,7 @@ public class JtecMediaService extends MediaSessionService {
                     wrapped.pause();
                     wrapped.seekTo(prevIdx, 0L);
                     if (targetItem.mediaId != null && !targetItem.mediaId.isEmpty()) {
-                        JtecAudioPlayerPlugin.notifyTrackSourceNeededFromService(targetItem.mediaId);
+                        notifyTrackSourceNeededFromService(targetItem.mediaId, true);
                     }
                     return;
                 }
@@ -453,7 +1228,10 @@ public class JtecMediaService extends MediaSessionService {
                     wrapped.prepare();
                 }
                 wrapped.play();
-                JtecAudioPlayerPlugin.notifySkipFromServiceOnMain(prevIdx);
+                ServiceCallback cb = serviceCallback;
+                if (cb != null) {
+                    cb.onPositionChangedFromService();
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.performSkipPrevious() failed", t);
             }
@@ -490,9 +1268,38 @@ public class JtecMediaService extends MediaSessionService {
         }
     }
 
+    @Nullable
+    private Bitmap loadBoundedLocalArtwork(@Nullable Uri artUri) {
+        if (artUri == null || !"file".equals(artUri.getScheme())) {
+            return null;
+        }
+        String path = artUri.getPath();
+        if (path == null || path.isEmpty()) {
+            return null;
+        }
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, opts);
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                return null;
+            }
+            int sample = 1;
+            while ((opts.outWidth / (sample * 2)) >= 256 && (opts.outHeight / (sample * 2)) >= 256) {
+                sample *= 2;
+            }
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, decodeOpts);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private Notification buildSafeBootstrapNotification() {
         String title = "JTEC MUSIC";
         String artist = "Playing audio";
+        Bitmap largeIcon = null;
         ExoPlayer active = sharedPlayer;
         if (active != null) {
             try {
@@ -503,6 +1310,9 @@ public class JtecMediaService extends MediaSessionService {
                     }
                     if (meta.artist != null && meta.artist.length() > 0) {
                         artist = meta.artist.toString();
+                    }
+                    if (meta.artworkUri != null) {
+                        largeIcon = loadBoundedLocalArtwork(meta.artworkUri);
                     }
                 }
             } catch (Throwable t) {
@@ -519,11 +1329,32 @@ public class JtecMediaService extends MediaSessionService {
                 .setContentIntent(buildSessionActivityPendingIntent())
                 .setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PUBLIC);
+        if (largeIcon != null) {
+            builder.setLargeIcon(largeIcon);
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             builder.setStyle(new Notification.MediaStyle());
         }
         return builder.build();
+    }
+
+    private void scheduleNotificationSyncRetries() {
+        MAIN_HANDLER.removeCallbacks(notificationSyncRetryRunnable);
+        if (!hasPostedRealMediaNotification) {
+            MAIN_HANDLER.postDelayed(notificationSyncRetryRunnable, 60L);
+            MAIN_HANDLER.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (serviceRunning && sharedSession != null && !hasPostedRealMediaNotification) {
+                        ExoPlayer active = sharedPlayer;
+                        if (active != null && (active.getPlayWhenReady() || active.isPlaying() || pendingSourceHydration)) {
+                            onUpdateNotification(sharedSession, true);
+                        }
+                    }
+                }
+            }, 250L);
+        }
     }
 
     private void ensureStartForegroundCalledIfNeeded(@Nullable Intent intent) {
@@ -534,9 +1365,10 @@ public class JtecMediaService extends MediaSessionService {
         try {
             if (sharedSession != null) {
                 ExoPlayer active = sharedPlayer;
-                boolean isPlayingOrReady = active != null && (active.getPlayWhenReady() || active.isPlaying());
+                boolean isPlayingOrReady = active != null && (active.getPlayWhenReady() || active.isPlaying() || pendingSourceHydration);
+                providerCreatedNotificationInPass = false;
                 onUpdateNotification(sharedSession, isPlayingOrReady);
-                if (promotedForegroundInSession) {
+                if (providerCreatedNotificationInPass && promotedForegroundInSession) {
                     return;
                 }
             }
@@ -547,6 +1379,7 @@ public class JtecMediaService extends MediaSessionService {
                 startForeground(MEDIA_NOTIFICATION_ID, bootstrap);
             }
             promotedForegroundInSession = true;
+            scheduleNotificationSyncRetries();
             Log.i(TAG, "Promoted JtecMediaService to foreground immediately via bootstrap notification");
         } catch (Throwable t) {
             Log.e(TAG, "Immediate foreground promotion failed in JtecMediaService", t);
@@ -556,8 +1389,10 @@ public class JtecMediaService extends MediaSessionService {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeServiceInstance = this;
         serviceRunning = true;
         promotedForegroundInSession = false;
+        hasPostedRealMediaNotification = false;
         Log.i(TAG, "JtecMediaService.onCreate");
 
         ensureMediaNotificationChannel();
@@ -580,12 +1415,15 @@ public class JtecMediaService extends MediaSessionService {
                     @NonNull MediaNotification.Provider.Callback onNotificationChangedCallback
             ) {
                 try {
-                    return defaultProvider.createNotification(
+                    MediaNotification notification = defaultProvider.createNotification(
                             session,
                             customLayout,
                             actionFactory,
                             onNotificationChangedCallback
                     );
+                    providerCreatedNotificationInPass = true;
+                    hasPostedRealMediaNotification = true;
+                    return notification;
                 } catch (Throwable t) {
                     Log.e(TAG, "DefaultMediaNotificationProvider.createNotification failed; using fallback notification", t);
                     return new MediaNotification(MEDIA_NOTIFICATION_ID, buildSafeBootstrapNotification());
@@ -664,6 +1502,7 @@ public class JtecMediaService extends MediaSessionService {
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        activeServiceInstance = this;
         serviceRunning = true;
         Log.i(TAG, "JtecMediaService.onStartCommand action=" + (intent != null ? intent.getAction() : "null"));
         try {
@@ -684,7 +1523,8 @@ public class JtecMediaService extends MediaSessionService {
         if (sharedSession != null && !Intent.ACTION_MEDIA_BUTTON.equals(action)) {
             ExoPlayer active = sharedPlayer;
             if (active != null && (active.getPlayWhenReady() || active.isPlaying() || active.getMediaItemCount() > 0)) {
-                onUpdateNotification(sharedSession, active.getPlayWhenReady() || active.isPlaying());
+                onUpdateNotification(sharedSession, active.getPlayWhenReady() || active.isPlaying() || pendingSourceHydration);
+                scheduleNotificationSyncRetries();
             }
         }
         return result;
@@ -692,18 +1532,20 @@ public class JtecMediaService extends MediaSessionService {
 
     @Override
     public void onUpdateNotification(@NonNull MediaSession session, boolean startInForegroundRequired) {
+        boolean effectiveForeground = startInForegroundRequired || pendingSourceHydration;
         try {
-            super.onUpdateNotification(session, startInForegroundRequired);
-            if (startInForegroundRequired) {
+            providerCreatedNotificationInPass = false;
+            super.onUpdateNotification(session, effectiveForeground);
+            if (effectiveForeground && providerCreatedNotificationInPass) {
                 promotedForegroundInSession = true;
             }
         } catch (Throwable t) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t instanceof ForegroundServiceStartNotAllowedException) {
                 Log.w(TAG, "ForegroundServiceStartNotAllowedException in onUpdateNotification; retrying non-foreground", t);
             } else {
-                Log.e(TAG, "onUpdateNotification failed (startInForegroundRequired=" + startInForegroundRequired + ")", t);
+                Log.e(TAG, "onUpdateNotification failed (startInForegroundRequired=" + effectiveForeground + ")", t);
             }
-            if (startInForegroundRequired) {
+            if (effectiveForeground) {
                 try {
                     super.onUpdateNotification(session, false);
                 } catch (Throwable retryErr) {
@@ -723,7 +1565,7 @@ public class JtecMediaService extends MediaSessionService {
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         ExoPlayer active = sharedPlayer;
         boolean shouldKeepAlive = active != null
-                && active.getMediaItemCount() > 0
+                && (active.getMediaItemCount() > 0 || !managedQueue.isEmpty())
                 && active.getPlaybackState() != Player.STATE_IDLE
                 && active.getPlaybackState() != Player.STATE_ENDED;
         if (!shouldKeepAlive) {
@@ -735,8 +1577,13 @@ public class JtecMediaService extends MediaSessionService {
     @Override
     public void onDestroy() {
         Log.i(TAG, "JtecMediaService.onDestroy pluginRefCount=" + pluginRefCount);
+        MAIN_HANDLER.removeCallbacks(notificationSyncRetryRunnable);
+        if (activeServiceInstance == this) {
+            activeServiceInstance = null;
+        }
         serviceRunning = false;
         promotedForegroundInSession = false;
+        hasPostedRealMediaNotification = false;
         pendingSourceHydration = false;
         if (sharedSession != null) {
             try {

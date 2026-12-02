@@ -72,6 +72,7 @@ export interface JtecAudioPlayerPluginInterface {
     bassGain?: number;
     trebleGain?: number;
   }): Promise<void>;
+  refreshNotification?(): Promise<void>;
   addListener(eventName: string, listenerFunc: (data: any) => void): Promise<PluginListenerHandle>;
 }
 
@@ -148,7 +149,7 @@ class AudioEngine {
   private errorCallbacks: Set<(error: string) => void> = new Set();
   private nativeTrackChangeCallbacks: Set<(event: NativeQueueTrackEvent) => void> = new Set();
   private nativeQueueEndedCallbacks: Set<(event: NativeQueueEndedEvent) => void> = new Set();
-  private nativeSourceNeededCallbacks: Set<(songId: string) => void> = new Set();
+  private nativeSourceNeededCallbacks: Set<(songId: string, autoPlay?: boolean) => void> = new Set();
 
   private nativeListenersRegistered = false;
   private nativePlaylistActive = false;
@@ -217,9 +218,10 @@ class AudioEngine {
           this.nativeQueueEndedCallbacks.forEach((cb) => cb(event));
         }).catch((e) => this.reportNativeWarning('listener_queueEnded', e));
 
-        plugin.addListener('trackSourceNeeded', (data: { songId?: string }) => {
+        plugin.addListener('trackSourceNeeded', (data: { songId?: string; autoPlay?: boolean }) => {
           if (typeof data?.songId === 'string' && data.songId.length > 0) {
-            this.nativeSourceNeededCallbacks.forEach((cb) => cb(data.songId!));
+            const shouldAutoPlay = typeof data.autoPlay === 'boolean' ? data.autoPlay : undefined;
+            this.nativeSourceNeededCallbacks.forEach((cb) => cb(data.songId!, shouldAutoPlay));
           }
         }).catch((e) => this.reportNativeWarning('listener_trackSourceNeeded', e));
 
@@ -715,8 +717,15 @@ class AudioEngine {
     }
 
     const pendingArtUpdates: Array<{ songId: string; sig: string }> = [];
+    const targetCenterIdx =
+      typeof options.activeIndex === 'number' && options.activeIndex >= 0
+        ? options.activeIndex
+        : options.activeSongId
+          ? Math.max(0, songs.findIndex((s) => s.id === options.activeSongId))
+          : 0;
+    const useInlineArtWindow = songs.length > 40;
 
-    const items: NativeQueueItemPayload[] = songs.map((song) => {
+    const items: NativeQueueItemPayload[] = songs.map((song, idx) => {
       const explicitUri = options.resolvedUris?.[song.id] || this.nativeTrackUriCache.get(song.id) || '';
       let uri = explicitUri;
       if (!uri && !song.hasStoredBlob && song.audioUrl && !song.audioUrl.startsWith('blob:')) {
@@ -730,10 +739,17 @@ class AudioEngine {
 
       let artFields: { artworkDataUrl?: string; artworkUrl?: string } = {};
       if (artCandidate.startsWith('data:image/')) {
-        const sig = `${artCandidate.length}:${artCandidate.slice(0, 48)}:${artCandidate.slice(-24)}`;
-        if (artCache.artSigs.get(song.id) !== sig) {
-          artFields = { artworkDataUrl: artCandidate };
-          pendingArtUpdates.push({ songId: song.id, sig });
+        const withinInlineWindow =
+          !useInlineArtWindow ||
+          Math.abs(idx - targetCenterIdx) <= 20 ||
+          idx === 0 ||
+          idx === songs.length - 1;
+        if (withinInlineWindow) {
+          const sig = `${artCandidate.length}:${artCandidate.slice(0, 48)}:${artCandidate.slice(-24)}`;
+          if (artCache.artSigs.get(song.id) !== sig) {
+            artFields = { artworkDataUrl: artCandidate };
+            pendingArtUpdates.push({ songId: song.id, sig });
+          }
         }
       } else if (
         artCandidate &&
@@ -828,6 +844,16 @@ class AudioEngine {
     if (!this.isNativeAndroid()) return;
     this.init();
     await this.getNativePlugin().previous();
+  }
+
+  public async refreshNativeNotification(): Promise<void> {
+    if (!this.isNativeAndroid()) return;
+    this.init();
+    try {
+      await this.getNativePlugin().refreshNotification?.();
+    } catch (e) {
+      this.reportNativeWarning('refreshNotification', e);
+    }
   }
 
   public async play(): Promise<void> {
@@ -1223,7 +1249,7 @@ class AudioEngine {
     return () => this.nativeQueueEndedCallbacks.delete(cb);
   }
 
-  public onNativeSourceNeeded(cb: (songId: string) => void): () => void {
+  public onNativeSourceNeeded(cb: (songId: string, autoPlay?: boolean) => void): () => void {
     this.nativeSourceNeededCallbacks.add(cb);
     return () => this.nativeSourceNeededCallbacks.delete(cb);
   }
