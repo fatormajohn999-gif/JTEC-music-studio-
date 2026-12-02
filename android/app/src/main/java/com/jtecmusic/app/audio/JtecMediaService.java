@@ -1031,6 +1031,27 @@ public class JtecMediaService extends MediaSessionService {
                     : getWrappedPlayer().getMediaItemCount();
         }
 
+        private boolean isPendingHydrationActive() {
+            return playlistManaged && !managedQueue.isEmpty() && pendingSourceHydration;
+        }
+
+        @Override
+        public int getPlaybackState() {
+            int realState = super.getPlaybackState();
+            if (realState == Player.STATE_IDLE && isPendingHydrationActive()) {
+                return Player.STATE_BUFFERING;
+            }
+            return realState;
+        }
+
+        @Override
+        public boolean getPlayWhenReady() {
+            if (isPendingHydrationActive()) {
+                return true;
+            }
+            return super.getPlayWhenReady();
+        }
+
         void dispatchAvailableCommandsChanged() {
             Commands effectiveCommands = getAvailableCommands();
             for (Player.Listener listener : originalListeners) {
@@ -1057,6 +1078,30 @@ public class JtecMediaService extends MediaSessionService {
                             try {
                                 if ("onAvailableCommandsChanged".equals(name)) {
                                     listener.onAvailableCommandsChanged(JtecSessionPlayer.this.getAvailableCommands());
+                                    return null;
+                                }
+                                if ("onPlaybackStateChanged".equals(name)
+                                        && args != null
+                                        && args.length == 1
+                                        && args[0] instanceof Integer) {
+                                    int state = (Integer) args[0];
+                                    if (state == Player.STATE_IDLE && isPendingHydrationActive()) {
+                                        state = Player.STATE_BUFFERING;
+                                    }
+                                    listener.onPlaybackStateChanged(state);
+                                    return null;
+                                }
+                                if ("onPlayWhenReadyChanged".equals(name)
+                                        && args != null
+                                        && args.length == 2
+                                        && args[0] instanceof Boolean
+                                        && args[1] instanceof Integer) {
+                                    boolean pwr = (Boolean) args[0];
+                                    int reason = (Integer) args[1];
+                                    if (!pwr && isPendingHydrationActive()) {
+                                        pwr = true;
+                                    }
+                                    listener.onPlayWhenReadyChanged(pwr, reason);
                                     return null;
                                 }
                                 if ("onEvents".equals(name) && args != null && args.length == 2 && args[1] instanceof Player.Events) {
@@ -1496,9 +1541,10 @@ public class JtecMediaService extends MediaSessionService {
                     .setShowActionsInCompactView(0, 1, 2);
             if (sharedSession != null) {
                 try {
-                    android.media.session.MediaSession.Token platformToken = sharedSession.getPlatformToken();
-                    if (platformToken != null) {
-                        mediaStyle.setMediaSession(platformToken);
+                    android.support.v4.media.session.MediaSessionCompat.Token compatToken = sharedSession.getSessionCompatToken();
+                    Object rawToken = compatToken != null ? compatToken.getToken() : null;
+                    if (rawToken instanceof android.media.session.MediaSession.Token) {
+                        mediaStyle.setMediaSession((android.media.session.MediaSession.Token) rawToken);
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "Unable to attach MediaSession token to bootstrap notification", t);
@@ -1605,10 +1651,6 @@ public class JtecMediaService extends MediaSessionService {
         promotedForegroundInSession = false;
         hasPostedRealMediaNotification = false;
         Log.i(TAG, "JtecMediaService.onCreate");
-
-        // Keep DefaultMediaNotificationProvider active even while ExoPlayer is briefly in STATE_IDLE
-        // during jtec-pending:// track hydration so Media3 does not hide/detach the notification.
-        setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS);
 
         ensureMediaNotificationChannel();
         ExoPlayer player = ensurePlayerOnMain(this);

@@ -932,18 +932,20 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(settingsSrc.includes('audioEngine.refreshNativeNotification()'), true);
     });
 
-    await t.test('13. Root-cause Media3 notification delivery, ForwardingPlayer commands, deduplicated auto-next & manifest MediaButtonReceiver isolation', () => {
+    await t.test('13. Root-cause Media3 1.3.1 notification delivery, ForwardingPlayer commands, deduplicated auto-next & manifest MediaButtonReceiver isolation', () => {
       const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
       const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
       const manifestSrc = fs.readFileSync(MANIFEST_XML_PATH, 'utf8');
       const mediaSessionSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/mediaSession.ts'), 'utf8');
 
-      // 1. Idle-state notification visibility & ForwardingPlayer command propagation
-      const onCreateBody = extractJavaMethodBody(serviceSrc, 'public void onCreate()');
+      // 1. Media3 1.3.1 API compatibility (must NOT reference 1.4+/1.7+ APIs) & ForwardingPlayer state/command propagation
+      assert.equal(serviceSrc.includes('getPlatformToken'), false, 'Media3 1.3.1 must use getSessionCompatToken(), not 1.4+ getPlatformToken()');
+      assert.equal(serviceSrc.includes('SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS'), false, 'Media3 1.3.1 does not define SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS');
+      assert.equal(serviceSrc.includes('setShowNotificationForIdlePlayer'), false);
       assert.equal(
-        onCreateBody.includes('setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS)'),
+        serviceSrc.includes('if (realState == Player.STATE_IDLE && isPendingHydrationActive())'),
         true,
-        'JtecMediaService.onCreate must keep notification visible in STATE_IDLE during pending track hydration'
+        'JtecSessionPlayer must expose STATE_BUFFERING during pending track hydration so Media3 1.3.1 notification stays active'
       );
       assert.equal(
         serviceSrc.includes('listener.onAvailableCommandsChanged(JtecSessionPlayer.this.getAvailableCommands())'),
@@ -959,7 +961,7 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_PREVIOUS'), true);
       assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_PLAY_PAUSE'), true);
       assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_NEXT'), true);
-      assert.equal(bootstrapBody.includes('setMediaSession(platformToken)'), true);
+      assert.equal(bootstrapBody.includes('getSessionCompatToken()'), true);
       assert.equal(bootstrapBody.includes('setShowActionsInCompactView(0, 1, 2)'), true);
 
       // 3. Deduplicated pending trackSourceNeeded & auto-next trace invariants
