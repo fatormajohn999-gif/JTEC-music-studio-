@@ -1189,6 +1189,11 @@ public class JtecAudioPlayerPlugin extends Plugin {
 
                 boolean shouldEnsureService = isWaitingActive
                         && (autoPlayIfActive || JtecMediaService.isWaitingPendingAutoPlay());
+                Log.i(TAG, "[AutoNextTrace] updateQueueItemUri songId=" + songId
+                        + " activeIdxBefore=" + activeIdxBefore
+                        + " isWaitingActive=" + isWaitingActive
+                        + " shouldEnsureService=" + shouldEnsureService
+                        + " state=" + activePlayer.getPlaybackState());
                 if (shouldEnsureService) {
                     ensureMediaServiceStartedOnMain(resolveContext(), true);
                 }
@@ -1253,11 +1258,11 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         call.resolve();
                         return;
                     }
-                    JtecMediaService.skipToQueueIndexOnMain(activePlayer, nextIdx, 0L, false, "seek");
+                    ensureMediaServiceStartedOnMain(resolveContext(), true);
+                    JtecMediaService.skipToQueueIndexOnMain(activePlayer, nextIdx, 0L, true, "seek");
                     if (hasAppliedEffects) {
                         applyStoredEffectsOnMain(activePlayer);
                     }
-                    ensureMediaServiceStartedOnMain(resolveContext(), true);
                     activePlayer.play();
                     call.resolve();
                     return;
@@ -1318,11 +1323,11 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         call.resolve();
                         return;
                     }
-                    JtecMediaService.skipToQueueIndexOnMain(activePlayer, prevIdx, 0L, false, "seek");
+                    ensureMediaServiceStartedOnMain(resolveContext(), true);
+                    JtecMediaService.skipToQueueIndexOnMain(activePlayer, prevIdx, 0L, true, "seek");
                     if (hasAppliedEffects) {
                         applyStoredEffectsOnMain(activePlayer);
                     }
-                    ensureMediaServiceStartedOnMain(resolveContext(), true);
                     activePlayer.play();
                     call.resolve();
                     return;

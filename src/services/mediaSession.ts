@@ -862,6 +862,10 @@ export const MediaSessionManager = {
       }
     }
 
+    if (isNativeAndroid() && !actionHandlersInitialized) {
+      ensurePluginActionHandlersRegistered().catch(() => {});
+    }
+
     try {
       await MediaSession.setMetadata({
         title: cleanTitle,
@@ -992,81 +996,87 @@ export const MediaSessionManager = {
       });
     }
 
-    if (actionHandlersInitialized) return;
-    actionHandlersInitialized = true;
-
-    const actions: MediaSessionAction[] = [
-      'play',
-      'pause',
-      'previoustrack',
-      'nexttrack',
-      'seekto',
-      'seekbackward',
-      'seekforward',
-      'stop',
-    ];
-
-    for (const action of actions) {
-      try {
-        await MediaSession.setActionHandler({ action }, (details) => {
-          const activeCallbacks =
-            partyMediaSessionActive && partyActionCallbacks ? partyActionCallbacks : currentCallbacks;
-          if (!activeCallbacks) return;
-
-          switch (action) {
-            case 'play':
-              activeCallbacks.onPlay();
-              break;
-            case 'pause':
-              activeCallbacks.onPause();
-              break;
-            case 'previoustrack':
-              activeCallbacks.onPrevious();
-              break;
-            case 'nexttrack':
-              activeCallbacks.onNext();
-              break;
-            case 'seekto':
-              if (typeof details?.seekTime === 'number' && !isNaN(details.seekTime)) {
-                activeCallbacks.onSeek(details.seekTime);
-              }
-              break;
-            case 'seekbackward': {
-              const offset = (details as any)?.seekOffset || 10;
-              if (activeCallbacks.onSeekBackward) {
-                activeCallbacks.onSeekBackward(offset);
-              } else {
-                const target = Math.max(0, (audioEngine.currentTime || 0) - offset);
-                activeCallbacks.onSeek(target);
-              }
-              break;
-            }
-            case 'seekforward': {
-              const offset = (details as any)?.seekOffset || 10;
-              if (activeCallbacks.onSeekForward) {
-                activeCallbacks.onSeekForward(offset);
-              } else {
-                const maxDur = audioEngine.duration || lastKnownDuration || 0;
-                const rawTarget = (audioEngine.currentTime || 0) + offset;
-                const target = maxDur > 0 ? Math.min(maxDur, rawTarget) : rawTarget;
-                activeCallbacks.onSeek(target);
-              }
-              break;
-            }
-            case 'stop':
-              if (activeCallbacks.onStop) {
-                activeCallbacks.onStop();
-              } else {
-                activeCallbacks.onPause();
-              }
-              break;
-          }
-        });
-      } catch (err) {
-        console.warn(`Could not register MediaSession action: ${action}`, err);
-      }
+    if (!isNativeAndroid()) {
+      await ensurePluginActionHandlersRegistered();
     }
   },
 };
+
+async function ensurePluginActionHandlersRegistered() {
+  if (actionHandlersInitialized) return;
+  actionHandlersInitialized = true;
+
+  const actions: MediaSessionAction[] = [
+    'play',
+    'pause',
+    'previoustrack',
+    'nexttrack',
+    'seekto',
+    'seekbackward',
+    'seekforward',
+    'stop',
+  ];
+
+  for (const action of actions) {
+    try {
+      await MediaSession.setActionHandler({ action }, (details) => {
+        const activeCallbacks =
+          partyMediaSessionActive && partyActionCallbacks ? partyActionCallbacks : currentCallbacks;
+        if (!activeCallbacks) return;
+
+        switch (action) {
+          case 'play':
+            activeCallbacks.onPlay();
+            break;
+          case 'pause':
+            activeCallbacks.onPause();
+            break;
+          case 'previoustrack':
+            activeCallbacks.onPrevious();
+            break;
+          case 'nexttrack':
+            activeCallbacks.onNext();
+            break;
+          case 'seekto':
+            if (typeof details?.seekTime === 'number' && !isNaN(details.seekTime)) {
+              activeCallbacks.onSeek(details.seekTime);
+            }
+            break;
+          case 'seekbackward': {
+            const offset = (details as any)?.seekOffset || 10;
+            if (activeCallbacks.onSeekBackward) {
+              activeCallbacks.onSeekBackward(offset);
+            } else {
+              const target = Math.max(0, (audioEngine.currentTime || 0) - offset);
+              activeCallbacks.onSeek(target);
+            }
+            break;
+          }
+          case 'seekforward': {
+            const offset = (details as any)?.seekOffset || 10;
+            if (activeCallbacks.onSeekForward) {
+              activeCallbacks.onSeekForward(offset);
+            } else {
+              const maxDur = audioEngine.duration || lastKnownDuration || 0;
+              const rawTarget = (audioEngine.currentTime || 0) + offset;
+              const target = maxDur > 0 ? Math.min(maxDur, rawTarget) : rawTarget;
+              activeCallbacks.onSeek(target);
+            }
+            break;
+          }
+          case 'stop':
+            if (activeCallbacks.onStop) {
+              activeCallbacks.onStop();
+            } else {
+              activeCallbacks.onPause();
+            }
+            break;
+        }
+      });
+    } catch (err) {
+      console.warn(`Could not register MediaSession action: ${action}`, err);
+    }
+  }
+}
 
 

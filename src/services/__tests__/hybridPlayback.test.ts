@@ -931,6 +931,52 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/screens/SettingsScreen.tsx'), 'utf8');
       assert.equal(settingsSrc.includes('audioEngine.refreshNativeNotification()'), true);
     });
+
+    await t.test('13. Root-cause Media3 notification delivery, ForwardingPlayer commands, deduplicated auto-next & manifest MediaButtonReceiver isolation', () => {
+      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+      const manifestSrc = fs.readFileSync(MANIFEST_XML_PATH, 'utf8');
+      const mediaSessionSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/mediaSession.ts'), 'utf8');
+
+      // 1. Idle-state notification visibility & ForwardingPlayer command propagation
+      const onCreateBody = extractJavaMethodBody(serviceSrc, 'public void onCreate()');
+      assert.equal(
+        onCreateBody.includes('setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS)'),
+        true,
+        'JtecMediaService.onCreate must keep notification visible in STATE_IDLE during pending track hydration'
+      );
+      assert.equal(
+        serviceSrc.includes('listener.onAvailableCommandsChanged(JtecSessionPlayer.this.getAvailableCommands())'),
+        true,
+        'JtecSessionPlayer must wrap Player.Listener so MediaSession & DefaultMediaNotificationProvider always receive Prev/Next commands'
+      );
+      assert.equal(serviceSrc.includes('dispatchAvailableCommandsChanged()'), true);
+
+      // 2. Real DefaultMediaNotificationProvider diagnostics, bounded retries & non-bare bootstrap fallback
+      assert.equal(serviceSrc.includes('[MediaNotification] DefaultMediaNotificationProvider.createNotification SUCCESS'), true);
+      assert.equal(serviceSrc.includes('NOTIFICATION_RETRY_DELAYS_MS'), true);
+      const bootstrapBody = extractJavaMethodBody(serviceSrc, 'private Notification buildSafeBootstrapNotification()');
+      assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_PREVIOUS'), true);
+      assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_PLAY_PAUSE'), true);
+      assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_NEXT'), true);
+      assert.equal(bootstrapBody.includes('setMediaSession(platformToken)'), true);
+      assert.equal(bootstrapBody.includes('setShowActionsInCompactView(0, 1, 2)'), true);
+
+      // 3. Deduplicated pending trackSourceNeeded & auto-next trace invariants
+      assert.equal(serviceSrc.includes('suppressPendingRequestForSongId'), true);
+      const loadWindowBody = extractJavaMethodBody(serviceSrc, 'private static void loadQueueWindowAtIndexOnMain(');
+      assert.equal(loadWindowBody.includes('suppressPendingRequestForSongId = targetItem.mediaId'), true);
+      const endedBody = extractJavaMethodBody(serviceSrc, 'private static void handlePlaybackEndedOnMain(');
+      assert.equal(endedBody.includes('[AutoNextTrace] handlePlaybackEndedOnMain'), true);
+      assert.equal(endedBody.includes('configuredRepeatMode == Player.REPEAT_MODE_ONE'), true);
+      assert.equal(pluginSrc.includes('[AutoNextTrace] updateQueueItemUri'), true);
+
+      // 4. Competing @jofr legacy MediaButtonReceiver removed from merged APK manifest & @jofr action handlers scoped out of normal Android
+      assert.equal(manifestSrc.includes('xmlns:tools="http://schemas.android.com/tools"'), true);
+      assert.equal(manifestSrc.includes('android:name="androidx.media.session.MediaButtonReceiver"'), true);
+      assert.equal(manifestSrc.includes('tools:node="remove"'), true);
+      assert.equal(mediaSessionSrc.includes('if (!isNativeAndroid()) {\n      await ensurePluginActionHandlersRegistered();'), true);
+    });
   } finally {
     (Capacitor as any).isNativePlatform = origSuiteIsNative;
     (Capacitor as any).getPlatform = origSuiteGetPlatform;
