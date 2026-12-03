@@ -389,6 +389,10 @@ class AudioEngine {
       this.isInitialized = true;
       return;
     }
+    if (this.isInitialized && this.audioElement) return;
+    if (this.isInitialized && !this.audioElement) {
+      this.isInitialized = false;
+    }
     if (this.isInitialized) return;
 
     this.audioElement = new Audio();

@@ -284,6 +284,8 @@ test('JTEC Music Performance Optimization & Track Sync Suite', async (t) => {
       (audioEngine as any).nativePlaylistActive = false;
       (audioEngine as any).currentSource = null;
       (audioEngine as any).isPlaying = false;
+      (audioEngine as any).isInitialized = false;
+      (audioEngine as any).audioElement = null;
       if (!hadStorage) delete g.localStorage;
       else g.localStorage = origStorage;
     }

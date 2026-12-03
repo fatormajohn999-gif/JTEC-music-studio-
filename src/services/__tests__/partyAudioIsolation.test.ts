@@ -220,6 +220,9 @@ describe('JTEC Party Audio Isolation & Lifecycle', () => {
     await PartyService.leaveRoom(false);
     partyAudioEngine.stopAndUnload();
     audioEngine.pause();
+    (audioEngine as any).isInitialized = false;
+    (audioEngine as any).audioElement = null;
+    (audioEngine as any).nativePluginOverride = null;
     await MediaSessionManager.clearPartyMediaSession();
   });
 
