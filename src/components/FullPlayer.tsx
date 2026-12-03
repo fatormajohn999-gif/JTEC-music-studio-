@@ -340,9 +340,11 @@ export const FullPlayer: React.FC<FullPlayerProps> = React.memo(({
     setFailedArtUrl(null);
   }, [currentSong?.id, currentSong?.artworkUrl]);
 
-  const progressColor = palette.hasCover ? palette.primary || palette.main || '#f97316' : '#22d3ee';
+  const handleSleepTimerAction = useCallback(() => {
+    setShowSleepTimerSheet(true);
+  }, []);
 
-  if (!isOpen || !currentSong) return null;
+  const progressColor = palette.hasCover ? palette.primary || palette.main || '#f97316' : '#22d3ee';
 
   const isEffectsActive = Boolean(
     effects.isEnabled ??
@@ -355,14 +357,12 @@ export const FullPlayer: React.FC<FullPlayerProps> = React.memo(({
   );
 
   const hasCustomArtwork = Boolean(
-    currentSong.artworkUrl &&
+    currentSong?.artworkUrl &&
       currentSong.artworkUrl !== DEFAULT_FALLBACK_ARTWORK &&
       failedArtUrl !== currentSong.artworkUrl
   );
 
-  const handleSleepTimerAction = useCallback(() => {
-    setShowSleepTimerSheet(true);
-  }, []);
+  if (!isOpen || !currentSong) return null;
 
   return (
     <div className="fixed inset-0 z-40 bg-[#050811] flex flex-col justify-between overflow-hidden select-none animate-in fade-in duration-200">
