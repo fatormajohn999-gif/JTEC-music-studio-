@@ -477,7 +477,7 @@ async function applyMediaSessionPosition(
 
   // Do not overwrite active Party lockscreen banner while party media session owns OS controls,
   // and on native Android let Media3 JtecMediaService own the single OS notification & position state.
-  if (partyMediaSessionActive || isNativeAndroid()) {
+  if (partyMediaSessionActive) {
     return;
   }
 
@@ -532,7 +532,7 @@ export const MediaSessionManager = {
       lastSentArtworkCoverUrl = null;
       scheduleWidgetSync();
 
-      if (partyMediaSessionActive || isNativeAndroid()) {
+      if (partyMediaSessionActive) {
         return;
       }
 
@@ -608,7 +608,7 @@ export const MediaSessionManager = {
     }
     scheduleWidgetSync();
 
-    if (partyMediaSessionActive || isNativeAndroid()) {
+    if (partyMediaSessionActive) {
       return;
     }
 
@@ -710,7 +710,7 @@ export const MediaSessionManager = {
     }
     scheduleWidgetSync();
 
-    if (partyMediaSessionActive || isNativeAndroid()) {
+    if (partyMediaSessionActive) {
       return;
     }
 
@@ -862,7 +862,7 @@ export const MediaSessionManager = {
       }
     }
 
-    if (isNativeAndroid() && !actionHandlersInitialized) {
+    if (!actionHandlersInitialized) {
       ensurePluginActionHandlersRegistered().catch(() => {});
     }
 
@@ -920,12 +920,10 @@ export const MediaSessionManager = {
     partySessionToken += 1;
     partyActionCallbacks = null;
 
-    if (isNativeAndroid()) {
-      try {
-        await MediaSession.setPlaybackState({ playbackState: 'none' });
-      } catch {
-        // ignore
-      }
+    try {
+      await MediaSession.setPlaybackState({ playbackState: 'none' });
+    } catch {
+      // ignore
     }
 
     if (lastPublishedNormalSong) {
@@ -996,9 +994,7 @@ export const MediaSessionManager = {
       });
     }
 
-    if (!isNativeAndroid()) {
-      await ensurePluginActionHandlersRegistered();
-    }
+    await ensurePluginActionHandlersRegistered();
   },
 };
 
