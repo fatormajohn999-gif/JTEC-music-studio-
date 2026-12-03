@@ -938,8 +938,10 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       const manifestSrc = fs.readFileSync(MANIFEST_XML_PATH, 'utf8');
       const mediaSessionSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/mediaSession.ts'), 'utf8');
 
-      // 1. Media3 1.3.1 API compatibility (must NOT reference 1.4+/1.7+ APIs) & ForwardingPlayer state/command propagation
-      assert.equal(serviceSrc.includes('getPlatformToken'), false, 'Media3 1.3.1 must use getSessionCompatToken(), not 1.4+ getPlatformToken()');
+      // 1. Media3 1.3.1 API compatibility (must NOT reference 1.4+/1.7+ APIs or compile-time support MediaSessionCompat.Token)
+      assert.equal(serviceSrc.includes('.getPlatformToken('), false, 'Media3 1.3.1 must not directly invoke 1.4+ getPlatformToken()');
+      assert.equal(serviceSrc.includes('.getSessionCompatToken('), false, 'App compileClasspath omits MediaSessionCompat.Token; do not invoke getSessionCompatToken() directly');
+      assert.equal(serviceSrc.includes('MediaSessionCompat.Token'), false, 'JtecMediaService must have zero compile-time references to MediaSessionCompat.Token');
       assert.equal(serviceSrc.includes('SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS'), false, 'Media3 1.3.1 does not define SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS');
       assert.equal(serviceSrc.includes('setShowNotificationForIdlePlayer'), false);
       assert.equal(
@@ -961,8 +963,12 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_PREVIOUS'), true);
       assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_PLAY_PAUSE'), true);
       assert.equal(bootstrapBody.includes('ACTION_BOOTSTRAP_NEXT'), true);
-      assert.equal(bootstrapBody.includes('getSessionCompatToken()'), true);
+      assert.equal(bootstrapBody.includes('resolvePlatformSessionTokenCompat(sharedSession)'), true);
       assert.equal(bootstrapBody.includes('setShowActionsInCompactView(0, 1, 2)'), true);
+      const tokenCompatBody = extractJavaMethodBody(serviceSrc, 'private android.media.session.MediaSession.Token resolvePlatformSessionTokenCompat(');
+      assert.equal(tokenCompatBody.includes('MediaSession.class.getMethod("getPlatformToken")'), true);
+      assert.equal(tokenCompatBody.includes('MediaSession.class.getMethod("getSessionCompatToken")'), true);
+      assert.equal(tokenCompatBody.includes('compatToken.getClass().getMethod("getToken")'), true);
 
       // 3. Deduplicated pending trackSourceNeeded & auto-next trace invariants
       assert.equal(serviceSrc.includes('suppressPendingRequestForSongId'), true);

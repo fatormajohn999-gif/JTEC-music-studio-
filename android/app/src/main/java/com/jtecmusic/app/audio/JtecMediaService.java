@@ -1477,6 +1477,38 @@ public class JtecMediaService extends MediaSessionService {
         return PendingIntent.getService(this, requestCode, actionIntent, flags);
     }
 
+    @Nullable
+    private android.media.session.MediaSession.Token resolvePlatformSessionTokenCompat(@Nullable MediaSession session) {
+        if (session == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            return null;
+        }
+        try {
+            // Media3 1.4+ exposes getPlatformToken() directly; probe via reflection to keep Media3 1.3.1 compilation clean.
+            Method platformTokenMethod = MediaSession.class.getMethod("getPlatformToken");
+            Object tokenObj = platformTokenMethod.invoke(session);
+            if (tokenObj instanceof android.media.session.MediaSession.Token) {
+                return (android.media.session.MediaSession.Token) tokenObj;
+            }
+        } catch (Throwable ignored) {
+            // Expected on Media3 1.3.1 where getPlatformToken() is absent.
+        }
+        try {
+            // Media3 1.3.1 exposes getSessionCompatToken() returning an internal support-compat token type not on compileClasspath.
+            Method compatTokenMethod = MediaSession.class.getMethod("getSessionCompatToken");
+            Object compatToken = compatTokenMethod.invoke(session);
+            if (compatToken != null) {
+                Method getTokenMethod = compatToken.getClass().getMethod("getToken");
+                Object rawToken = getTokenMethod.invoke(compatToken);
+                if (rawToken instanceof android.media.session.MediaSession.Token) {
+                    return (android.media.session.MediaSession.Token) rawToken;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to attach MediaSession token to bootstrap notification via reflection", t);
+        }
+        return null;
+    }
+
     private Notification buildSafeBootstrapNotification() {
         String title = "JTEC MUSIC";
         String artist = "Playing audio";
@@ -1536,26 +1568,21 @@ public class JtecMediaService extends MediaSessionService {
         builder.addAction(playPauseAction);
         builder.addAction(nextAction);
 
+        boolean hasToken = false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             Notification.MediaStyle mediaStyle = new Notification.MediaStyle()
                     .setShowActionsInCompactView(0, 1, 2);
-            if (sharedSession != null) {
-                try {
-                    android.support.v4.media.session.MediaSessionCompat.Token compatToken = sharedSession.getSessionCompatToken();
-                    Object rawToken = compatToken != null ? compatToken.getToken() : null;
-                    if (rawToken instanceof android.media.session.MediaSession.Token) {
-                        mediaStyle.setMediaSession((android.media.session.MediaSession.Token) rawToken);
-                    }
-                } catch (Throwable t) {
-                    Log.w(TAG, "Unable to attach MediaSession token to bootstrap notification", t);
-                }
+            android.media.session.MediaSession.Token platformToken = resolvePlatformSessionTokenCompat(sharedSession);
+            if (platformToken != null) {
+                mediaStyle.setMediaSession(platformToken);
+                hasToken = true;
             }
             builder.setStyle(mediaStyle);
         }
         Log.i(TAG, "[MediaNotification] Built emergency bootstrap notification title=" + title
                 + " playingOrActive=" + playingOrActive
                 + " hasArtwork=" + (largeIcon != null)
-                + " hasToken=" + (sharedSession != null));
+                + " hasToken=" + hasToken);
         return builder.build();
     }
 
