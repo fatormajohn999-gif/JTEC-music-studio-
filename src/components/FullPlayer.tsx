@@ -30,6 +30,7 @@ import {
   SleepTimerState,
 } from '../types/music';
 import { SleepTimerSection } from './SleepTimerSection';
+import { audioEngine } from '../services/audioEngine';
 
 interface FullPlayerProps {
   isOpen: boolean;
@@ -100,13 +101,149 @@ function buildStaticAmbientBackground(palette: ArtworkPalette, useCoverGlow: boo
   ].join(', ');
 }
 
+interface FullPlayerProgressSectionProps {
+  isOpen: boolean;
+  isPartyGuest: boolean;
+  currentSongId?: string;
+  fallbackDuration: number;
+  propCurrentTime?: number;
+  propDuration?: number;
+  progressColor: string;
+  onSeek?: (seconds: number) => void;
+}
+
+const FullPlayerProgressSection: React.FC<FullPlayerProgressSectionProps> = React.memo(({
+  isOpen,
+  isPartyGuest,
+  currentSongId,
+  fallbackDuration,
+  propCurrentTime,
+  propDuration,
+  progressColor,
+  onSeek,
+}) => {
+  const usesExternalProps = isPartyGuest || propCurrentTime !== undefined;
+  const [liveTime, setLiveTime] = useState<number>(() =>
+    usesExternalProps ? (propCurrentTime || 0) : (audioEngine.currentTime || 0)
+  );
+  const [liveDuration, setLiveDuration] = useState<number>(() =>
+    usesExternalProps ? (propDuration || 0) : (audioEngine.duration || 0)
+  );
+  const [isSeeking, setIsSeeking] = useState(false);
+  const [seekTime, setSeekTime] = useState<number | null>(null);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (usesExternalProps) {
+      setLiveTime(propCurrentTime || 0);
+      setLiveDuration(propDuration || 0);
+      return;
+    }
+
+    setLiveTime(audioEngine.currentTime || 0);
+    setLiveDuration(audioEngine.duration || fallbackDuration || 0);
+
+    return audioEngine.onTimeUpdate((curr, dur) => {
+      setLiveTime((prev) => (Math.abs(curr - prev) >= 0.25 || (curr === 0 && prev !== 0) ? curr : prev));
+      setLiveDuration((prev) =>
+        Math.abs(dur - prev) >= 0.25 || (dur > 0 && prev <= 0) ? dur : prev
+      );
+    });
+  }, [isOpen, usesExternalProps, currentSongId, fallbackDuration, propCurrentTime, propDuration]);
+
+  const effectiveTimeSource = usesExternalProps ? (propCurrentTime || 0) : liveTime;
+  const effectiveDurationSource = usesExternalProps ? (propDuration || 0) : liveDuration;
+  const totalDuration = effectiveDurationSource > 0 ? effectiveDurationSource : fallbackDuration;
+  const effectiveCurrentTime = isSeeking && seekTime !== null ? seekTime : effectiveTimeSource;
+  const progressPercent = totalDuration > 0 ? (effectiveCurrentTime / totalDuration) * 100 : 0;
+  const clampedPercent = Math.min(100, Math.max(0, progressPercent));
+
+  const calculateSeekTime = useCallback(
+    (clientX: number) => {
+      if (isPartyGuest || !progressBarRef.current || totalDuration <= 0) return 0;
+      const rect = progressBarRef.current.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return ratio * totalDuration;
+    },
+    [totalDuration, isPartyGuest]
+  );
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isPartyGuest) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsSeeking(true);
+    setSeekTime(calculateSeekTime(e.clientX));
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isPartyGuest || !isSeeking) return;
+    setSeekTime(calculateSeekTime(e.clientX));
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSeeking) return;
+    const newTime = calculateSeekTime(e.clientX);
+    setIsSeeking(false);
+    setSeekTime(null);
+    setLiveTime(newTime);
+    if (onSeek) {
+      onSeek(newTime);
+    }
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div className="w-full space-y-1.5">
+      <div className="flex items-center justify-between text-xs font-medium text-white/65 tabular-nums px-0.5">
+        <span>{formatPlayerTime(effectiveCurrentTime)}</span>
+        <span>{formatPlayerTime(totalDuration)}</span>
+      </div>
+
+      <div
+        ref={progressBarRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        className={`group relative h-7 flex items-center touch-none ${
+          isPartyGuest ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+        }`}
+      >
+        <div className="relative w-full h-[3px] rounded-full bg-white/20 overflow-hidden">
+          <div
+            className="h-full rounded-full"
+            style={{
+              width: `${clampedPercent}%`,
+              backgroundColor: progressColor,
+            }}
+          />
+        </div>
+
+        <div
+          className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full pointer-events-none transition-transform group-hover:scale-125"
+          style={{
+            left: `${clampedPercent}%`,
+            backgroundColor: progressColor,
+            boxShadow: '0 1px 4px rgba(0,0,0,0.55)',
+          }}
+        />
+      </div>
+    </div>
+  );
+});
+
 export const FullPlayer: React.FC<FullPlayerProps> = ({
   isOpen,
   onClose,
   currentSong,
   isPlaying,
-  currentTime = 0,
-  duration = 0,
+  currentTime,
+  duration,
   effects,
   neonGlow = true,
   repeatMode,
@@ -129,8 +266,6 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
   onExtendSleepTimer,
   isPartyGuest = false,
 }) => {
-  const [isSeeking, setIsSeeking] = useState(false);
-  const [seekTime, setSeekTime] = useState<number | null>(null);
   const [failedArtUrl, setFailedArtUrl] = useState<string | null>(null);
   const [fallbackLogoFailed, setFallbackLogoFailed] = useState(false);
   const [showSleepTimerSheet, setShowSleepTimerSheet] = useState(false);
@@ -162,51 +297,7 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
     setFailedArtUrl(null);
   }, [currentSong?.id, currentSong?.artworkUrl]);
 
-  const progressBarRef = useRef<HTMLDivElement | null>(null);
-
-  const totalDuration = duration > 0 ? duration : currentSong?.duration || 0;
-  const effectiveCurrentTime = isSeeking && seekTime !== null ? seekTime : currentTime;
-  const progressPercent = totalDuration > 0 ? (effectiveCurrentTime / totalDuration) * 100 : 0;
-  const clampedPercent = Math.min(100, Math.max(0, progressPercent));
-
   const progressColor = palette.hasCover ? palette.primary || palette.main || '#f97316' : '#22d3ee';
-
-  const calculateSeekTime = useCallback(
-    (clientX: number) => {
-      if (isPartyGuest || !progressBarRef.current || totalDuration <= 0) return 0;
-      const rect = progressBarRef.current.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      return ratio * totalDuration;
-    },
-    [totalDuration, isPartyGuest]
-  );
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (isPartyGuest) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setIsSeeking(true);
-    setSeekTime(calculateSeekTime(e.clientX));
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (isPartyGuest || !isSeeking) return;
-    setSeekTime(calculateSeekTime(e.clientX));
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isSeeking) return;
-    const newTime = calculateSeekTime(e.clientX);
-    setIsSeeking(false);
-    setSeekTime(null);
-    if (onSeek) {
-      onSeek(newTime);
-    }
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-  };
 
   if (!isOpen || !currentSong) return null;
 
@@ -447,43 +538,17 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
           </button>
         </div>
 
-        {/* Progress Bar & Timestamps */}
-        <div className="w-full space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-medium text-white/65 tabular-nums px-0.5">
-            <span>{formatPlayerTime(effectiveCurrentTime)}</span>
-            <span>{formatPlayerTime(totalDuration)}</span>
-          </div>
-
-          <div
-            ref={progressBarRef}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
-            className={`group relative h-7 flex items-center touch-none ${
-              isPartyGuest ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
-            }`}
-          >
-            <div className="relative w-full h-[3px] rounded-full bg-white/20 overflow-hidden">
-              <div
-                className="h-full rounded-full"
-                style={{
-                  width: `${clampedPercent}%`,
-                  backgroundColor: progressColor,
-                }}
-              />
-            </div>
-
-            <div
-              className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full pointer-events-none transition-transform group-hover:scale-125"
-              style={{
-                left: `${clampedPercent}%`,
-                backgroundColor: progressColor,
-                boxShadow: '0 1px 4px rgba(0,0,0,0.55)',
-              }}
-            />
-          </div>
-        </div>
+        {/* Isolated Progress Bar & Timestamps (updates without re-rendering parent tree) */}
+        <FullPlayerProgressSection
+          isOpen={isOpen}
+          isPartyGuest={isPartyGuest}
+          currentSongId={currentSong.id}
+          fallbackDuration={currentSong.duration || 0}
+          propCurrentTime={currentTime}
+          propDuration={duration}
+          progressColor={progressColor}
+          onSeek={onSeek}
+        />
 
         {/* Primary Playback Controls Row (Repeat, Previous, Play/Pause, Next, Queue) */}
         <div className="flex items-center justify-between pt-1">

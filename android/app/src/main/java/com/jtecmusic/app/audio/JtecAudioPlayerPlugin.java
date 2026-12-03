@@ -37,15 +37,23 @@ import com.jtecmusic.app.R;
 import org.json.JSONObject;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -70,9 +78,12 @@ public class JtecAudioPlayerPlugin extends Plugin {
     private final ExecutorService ioExecutor = Executors.newFixedThreadPool(2);
     private final Map<String, Uri> artworkUriBySongId = new ConcurrentHashMap<>();
     private final Map<String, Uri> artworkUriByKey = new ConcurrentHashMap<>();
+    private final Map<String, String> latestRequestedArtUrlBySongId = new ConcurrentHashMap<>();
+    private final Set<String> inFlightRemoteArtDownloads = Collections.synchronizedSet(new HashSet<>());
     private volatile Uri cachedFallbackArtUri = null;
     private volatile Context appContext = null;
     private volatile boolean isDestroyed = false;
+    private volatile boolean appInBackground = false;
 
     private long lastEmittedTimeMs = -1L;
     private long lastEmittedDurationMs = -1L;
@@ -196,7 +207,8 @@ public class JtecAudioPlayerPlugin extends Plugin {
         @Override
         public void run() {
             try {
-                if (isDestroyed || !progressTickerRunning) {
+                if (isDestroyed || !progressTickerRunning || appInBackground) {
+                    progressTickerRunning = false;
                     return;
                 }
                 ExoPlayer activePlayer = player;
@@ -252,8 +264,46 @@ public class JtecAudioPlayerPlugin extends Plugin {
     }
 
     @Override
+    protected void handleOnPause() {
+        appInBackground = true;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopProgressTickerOnMain();
+        } else {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    stopProgressTickerOnMain();
+                }
+            });
+        }
+        super.handleOnPause();
+    }
+
+    @Override
+    protected void handleOnResume() {
+        appInBackground = false;
+        super.handleOnResume();
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (isDestroyed || appInBackground) {
+                    return;
+                }
+                ExoPlayer activePlayer = player;
+                if (activePlayer != null) {
+                    emitTimeUpdateOnMain();
+                    if (activePlayer.isPlaying()) {
+                        startProgressTickerOnMain();
+                    }
+                }
+            }
+        });
+    }
+
+    @Override
     protected void handleOnDestroy() {
         isDestroyed = true;
+        appInBackground = true;
         JtecMediaService.setServiceCallback(null);
         try {
             ioExecutor.shutdown();
@@ -351,7 +401,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
     }
 
     private void startProgressTickerOnMain() {
-        if (progressTickerRunning || isDestroyed) {
+        if (progressTickerRunning || isDestroyed || appInBackground) {
             return;
         }
         progressTickerRunning = true;
@@ -574,6 +624,31 @@ public class JtecAudioPlayerPlugin extends Plugin {
         return dir;
     }
 
+    private Map<String, File> buildCachedAudioFileMap(Context ctx) {
+        Map<String, File> map = new HashMap<>();
+        File dir = getSubCacheDir(ctx, AUDIO_CACHE_DIR);
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return map;
+        }
+        for (File f : files) {
+            if (f == null || f.length() <= 0L) {
+                continue;
+            }
+            String name = f.getName();
+            int dotIdx = name.lastIndexOf('.');
+            if (dotIdx <= 0) {
+                continue;
+            }
+            String stem = name.substring(0, dotIdx);
+            File existing = map.get(stem);
+            if (existing == null || f.lastModified() > existing.lastModified()) {
+                map.put(stem, f);
+            }
+        }
+        return map;
+    }
+
     @Nullable
     private File findCachedAudioFile(Context ctx, String songId) {
         String safePrefix = sanitizeFileKey(songId) + ".";
@@ -668,6 +743,115 @@ public class JtecAudioPlayerPlugin extends Plugin {
         return null;
     }
 
+    @Nullable
+    private File getRemoteArtCacheFile(Context ctx, String songId, String remoteUrl) {
+        File dir = getSubCacheDir(ctx, ART_CACHE_DIR);
+        String key = sanitizeFileKey(songId) + "_url_" + Integer.toHexString(remoteUrl.hashCode()) + ".jpg";
+        return new File(dir, key);
+    }
+
+    private void cacheRemoteArtworkAsync(
+            final Context ctx,
+            final String songId,
+            final String remoteUrl,
+            final boolean autoTrim
+    ) {
+        final String flightKey = songId + "|" + remoteUrl;
+        if (!inFlightRemoteArtDownloads.add(flightKey) || isDestroyed) {
+            return;
+        }
+        try {
+            ioExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection conn = null;
+                    File outFile = getRemoteArtCacheFile(ctx, songId, remoteUrl);
+                    try {
+                        if (isDestroyed || outFile == null) {
+                            return;
+                        }
+                        if (outFile.exists() && outFile.length() > 0L) {
+                            final Uri cachedUri = Uri.fromFile(outFile);
+                            if (remoteUrl.equals(latestRequestedArtUrlBySongId.get(songId))) {
+                                artworkUriBySongId.put(songId, cachedUri);
+                                JtecMediaService.prewarmArtworkAsync(cachedUri);
+                                mainHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (!isDestroyed && player != null && remoteUrl.equals(latestRequestedArtUrlBySongId.get(songId))) {
+                                            JtecMediaService.updateManagedQueueItemMetadataOnMain(
+                                                    player, songId, null, null, null, cachedUri, false
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            return;
+                        }
+
+                        URL url = new URL(remoteUrl);
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setConnectTimeout(8000);
+                        conn.setReadTimeout(8000);
+                        conn.setInstanceFollowRedirects(true);
+                        int code = conn.getResponseCode();
+                        if (code < 200 || code >= 300) {
+                            return;
+                        }
+                        try (InputStream is = conn.getInputStream();
+                             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                            byte[] buf = new byte[8192];
+                            int total = 0;
+                            final int maxBytes = 5 * 1024 * 1024;
+                            int read;
+                            while ((read = is.read(buf)) != -1) {
+                                total += read;
+                                if (total > maxBytes) {
+                                    return;
+                                }
+                                baos.write(buf, 0, read);
+                            }
+                            byte[] rawBytes = baos.toByteArray();
+                            if (rawBytes.length == 0) {
+                                return;
+                            }
+                            if (writeBoundedArtworkJpeg(rawBytes, outFile)) {
+                                outFile.setLastModified(System.currentTimeMillis());
+                                if (autoTrim) {
+                                    trimCacheDirectory(getSubCacheDir(ctx, ART_CACHE_DIR), MAX_ART_CACHE_FILES, 0L, outFile.getName());
+                                }
+                                final Uri cachedUri = Uri.fromFile(outFile);
+                                if (remoteUrl.equals(latestRequestedArtUrlBySongId.get(songId))) {
+                                    artworkUriBySongId.put(songId, cachedUri);
+                                    JtecMediaService.prewarmArtworkAsync(cachedUri);
+                                    mainHandler.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (!isDestroyed && player != null && remoteUrl.equals(latestRequestedArtUrlBySongId.get(songId))) {
+                                                JtecMediaService.updateManagedQueueItemMetadataOnMain(
+                                                        player, songId, null, null, null, cachedUri, false
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        // Remote cover remains active as https:// fallback
+                    } finally {
+                        if (conn != null) {
+                            conn.disconnect();
+                        }
+                        inFlightRemoteArtDownloads.remove(flightKey);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            inFlightRemoteArtDownloads.remove(flightKey);
+        }
+    }
+
     private Uri materializeArtworkUri(
             Context ctx,
             String songId,
@@ -676,15 +860,48 @@ public class JtecAudioPlayerPlugin extends Plugin {
             Uri fallbackArtUri,
             @Nullable boolean[] wroteNewFileFlag
     ) {
+        return materializeArtworkUri(ctx, songId, artworkUrl, artworkDataUrl, fallbackArtUri, wroteNewFileFlag, true, false);
+    }
+
+    private Uri materializeArtworkUri(
+            Context ctx,
+            String songId,
+            String artworkUrl,
+            String artworkDataUrl,
+            Uri fallbackArtUri,
+            @Nullable boolean[] wroteNewFileFlag,
+            boolean allowRememberedArtwork,
+            boolean clearArtwork
+    ) {
+        if (clearArtwork) {
+            artworkUriBySongId.remove(songId);
+            latestRequestedArtUrlBySongId.remove(songId);
+            return fallbackArtUri;
+        }
         if (artworkUrl != null && !artworkUrl.trim().isEmpty()) {
             String trimmed = artworkUrl.trim();
-            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")
-                    || trimmed.startsWith("file://") || trimmed.startsWith("content://")) {
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                latestRequestedArtUrlBySongId.put(songId, trimmed);
+                File cachedRemote = getRemoteArtCacheFile(ctx, songId, trimmed);
+                if (cachedRemote != null && cachedRemote.exists() && cachedRemote.length() > 0L) {
+                    cachedRemote.setLastModified(System.currentTimeMillis());
+                    Uri cachedUri = Uri.fromFile(cachedRemote);
+                    artworkUriBySongId.put(songId, cachedUri);
+                    return cachedUri;
+                }
+                Uri parsed = Uri.parse(trimmed);
+                artworkUriBySongId.put(songId, parsed);
+                cacheRemoteArtworkAsync(ctx, songId, trimmed, wroteNewFileFlag == null);
+                return parsed;
+            }
+            if (trimmed.startsWith("file://") || trimmed.startsWith("content://")) {
+                latestRequestedArtUrlBySongId.remove(songId);
                 Uri parsed = Uri.parse(trimmed);
                 artworkUriBySongId.put(songId, parsed);
                 return parsed;
             }
             if (trimmed.startsWith("data:image/")) {
+                latestRequestedArtUrlBySongId.remove(songId);
                 Uri cached = writeDataImageToCache(ctx, songId, trimmed, wroteNewFileFlag);
                 if (cached != null) {
                     artworkUriBySongId.put(songId, cached);
@@ -693,22 +910,25 @@ public class JtecAudioPlayerPlugin extends Plugin {
             }
         }
         if (artworkDataUrl != null && artworkDataUrl.startsWith("data:image/")) {
+            latestRequestedArtUrlBySongId.remove(songId);
             Uri cached = writeDataImageToCache(ctx, songId, artworkDataUrl, wroteNewFileFlag);
             if (cached != null) {
                 artworkUriBySongId.put(songId, cached);
                 return cached;
             }
         }
-        Uri remembered = artworkUriBySongId.get(songId);
-        if (remembered != null) {
-            if ("file".equals(remembered.getScheme())) {
-                String p = remembered.getPath();
-                if (p != null && new File(p).exists()) {
+        if (allowRememberedArtwork) {
+            Uri remembered = artworkUriBySongId.get(songId);
+            if (remembered != null) {
+                if ("file".equals(remembered.getScheme())) {
+                    String p = remembered.getPath();
+                    if (p != null && new File(p).exists()) {
+                        return remembered;
+                    }
+                    artworkUriBySongId.remove(songId);
+                } else {
                     return remembered;
                 }
-                artworkUriBySongId.remove(songId);
-            } else {
-                return remembered;
             }
         }
         return fallbackArtUri;
@@ -1062,6 +1282,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         fallbackArtUri = ensureNativeFallbackArtUri(ctx);
                     }
 
+                    final Map<String, File> cachedAudioMap = buildCachedAudioFileMap(ctx);
                     for (int i = 0; i < rawItems.length(); i++) {
                         JSONObject obj = rawItems.getJSONObject(i);
                         String songId = obj.optString("songId", "");
@@ -1074,8 +1295,8 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         }
                         Uri itemUri;
                         if (rawUri.isEmpty()) {
-                            File cachedAudio = findCachedAudioFile(ctx, songId);
-                            if (cachedAudio != null) {
+                            File cachedAudio = cachedAudioMap.get(sanitizeFileKey(songId));
+                            if (cachedAudio != null && cachedAudio.length() > 0L) {
                                 cachedAudio.setLastModified(System.currentTimeMillis());
                                 itemUri = Uri.fromFile(cachedAudio);
                             } else {
@@ -1090,7 +1311,10 @@ public class JtecAudioPlayerPlugin extends Plugin {
                         String album = obj.optString("album", "JTEC MUSIC");
                         String artUrl = obj.optString("artworkUrl", "");
                         String artDataUrl = obj.optString("artworkDataUrl", "");
-                        Uri artUri = materializeArtworkUri(ctx, songId, artUrl, artDataUrl, fallbackArtUri, wroteArtFile);
+                        boolean clearArt = obj.optBoolean("clearArtwork", false);
+                        Uri artUri = materializeArtworkUri(
+                                ctx, songId, artUrl, artDataUrl, fallbackArtUri, wroteArtFile, !clearArt, clearArt
+                        );
 
                         MediaItem item = buildMediaItem(songId, itemUri, title, artist, album, artUri);
                         if (activeSongId != null && activeSongId.equals(songId)) {
@@ -1215,6 +1439,64 @@ public class JtecAudioPlayerPlugin extends Plugin {
                 }
 
                 call.resolve();
+            }
+        });
+    }
+
+    @PluginMethod
+    public void updateQueueItemMetadata(final PluginCall call) {
+        final String songId = call.getString("songId");
+        if (songId == null || songId.trim().isEmpty()) {
+            call.reject("songId is required");
+            return;
+        }
+        final Context ctx = resolveContext();
+        if (ctx == null) {
+            call.reject("Context not available");
+            return;
+        }
+        final String title = call.getString("title");
+        final String artist = call.getString("artist");
+        final String album = call.getString("album");
+        final String artUrl = call.getString("artworkUrl", "");
+        final String artDataUrl = call.getString("artworkDataUrl", "");
+        final boolean clearArtwork = Boolean.TRUE.equals(call.getBoolean("clearArtwork", false));
+
+        ioExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (isDestroyed) {
+                    call.reject("Audio plugin is destroyed");
+                    return;
+                }
+                Uri fallbackArtUri = ensureNativeFallbackArtUri(ctx);
+                final boolean hasArtInput = clearArtwork
+                        || (artUrl != null && !artUrl.trim().isEmpty())
+                        || (artDataUrl != null && artDataUrl.startsWith("data:image/"));
+                final Uri resolvedArtUri = hasArtInput
+                        ? materializeArtworkUri(ctx, songId, artUrl, artDataUrl, fallbackArtUri, null, !clearArtwork, clearArtwork)
+                        : null;
+
+                runOnMainThread(call, new Runnable() {
+                    @Override
+                    public void run() {
+                        ExoPlayer activePlayer = ensurePlayerReadyOnMain();
+                        if (activePlayer == null) {
+                            call.reject("Player not initialized");
+                            return;
+                        }
+                        JtecMediaService.updateManagedQueueItemMetadataOnMain(
+                                activePlayer,
+                                songId,
+                                title,
+                                artist,
+                                album,
+                                resolvedArtUri,
+                                clearArtwork
+                        );
+                        call.resolve();
+                    }
+                });
             }
         });
     }
@@ -1576,7 +1858,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     call.reject("Player not initialized");
                     return;
                 }
-                JtecMediaService.clearWaitingPendingState();
+                JtecMediaService.cancelPendingAutoPlayOnMain();
                 activePlayer.pause();
                 call.resolve();
             }

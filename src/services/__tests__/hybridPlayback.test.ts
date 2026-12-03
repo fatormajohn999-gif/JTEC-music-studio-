@@ -124,6 +124,9 @@ function createFakeNativeBridge() {
     async updateQueueItemUri(opts) {
       calls.push({ method: 'updateQueueItemUri', args: opts });
     },
+    async updateQueueItemMetadata(opts) {
+      calls.push({ method: 'updateQueueItemMetadata', args: opts });
+    },
     async updatePlaybackMode(opts) {
       calls.push({ method: 'updatePlaybackMode', args: opts });
       currentMode = opts;
@@ -984,6 +987,119 @@ test('JTEC Music Hybrid Playback Architecture, Queue Sync & DSP Regression Suite
       assert.equal(manifestSrc.includes('android:name="androidx.media.session.MediaButtonReceiver"'), true);
       assert.equal(manifestSrc.includes('tools:node="remove"'), true);
       assert.equal(mediaSessionSrc.includes('if (!isNativeAndroid()) {\n      await ensurePluginActionHandlersRegistered();'), true);
+    });
+
+    await t.test('14. Authoritative notification metadata, artwork updates, and anti-stale notification guards', async () => {
+      await withNativeAndroidEngine(async (bridge) => {
+        const songA: Song = {
+          id: 'song_a',
+          title: 'Track A Clean',
+          artist: 'Artist A',
+          album: 'Album A',
+          artworkUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2w==',
+          duration: 180,
+          dateAdded: 1,
+          isCloud: true,
+          audioUrl: 'https://cdn.example.com/audio/a.mp3',
+        };
+        const songB: Song = {
+          id: 'song_b',
+          title: 'Track B Clean',
+          artist: 'Artist B',
+          album: 'Album B',
+          artworkUrl: 'https://cdn.example.com/covers/b.jpg',
+          duration: 200,
+          dateAdded: 2,
+          isCloud: true,
+          audioUrl: 'https://cdn.example.com/audio/b.mp3',
+        };
+
+        await audioEngine.syncNativeQueue([songA, songB], { activeSongId: 'song_a', autoPlay: true });
+        await audioEngine.updateNativeQueueItemMetadata({ ...songA, artworkUrl: undefined, coverUrl: undefined }, true);
+        await audioEngine.ensureNativeTrackArtworkSynced({ ...songB, artworkUrl: 'data:image/png;base64,iVBORw0KGgo=' });
+
+        const metaCalls = bridge.calls.filter((c) => c.method === 'updateQueueItemMetadata');
+        assert.equal(metaCalls.length, 2);
+        assert.equal(metaCalls[0].args.songId, 'song_a');
+        assert.equal(metaCalls[0].args.clearArtwork, true);
+        assert.equal(metaCalls[1].args.songId, 'song_b');
+        assert.equal(metaCalls[1].args.artworkDataUrl, 'data:image/png;base64,iVBORw0KGgo=');
+      });
+
+      const serviceSrc = fs.readFileSync(SERVICE_JAVA_PATH, 'utf8');
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+
+      // 1. Track A -> Track B & auto-next always expose authoritative managedQueue metadata instead of embedded audio ID3 tags
+      const authMetaBody = extractJavaMethodBody(serviceSrc, 'private static MediaItem getAuthoritativeCurrentMediaItem()');
+      assert.equal(authMetaBody.includes('managedQueue'), true);
+      assert.equal(serviceSrc.includes('public MediaItem getCurrentMediaItem()'), true);
+      assert.equal(serviceSrc.includes('public MediaMetadata getMediaMetadata()'), true);
+      assert.equal(serviceSrc.includes('public MediaMetadata getPlaylistMetadata()'), true);
+      assert.equal(serviceSrc.includes('dispatchMediaMetadataChanged()'), true);
+
+      // Dynamic Proxy Listener forwards authoritative metadata & implements equals/hashCode for Media3 ListenerSet
+      const addListenerBody = extractJavaMethodBody(serviceSrc, 'public void addListener(@NonNull final Listener listener)');
+      assert.equal(addListenerBody.includes('"equals".equals(name)'), true);
+      assert.equal(addListenerBody.includes('"hashCode".equals(name)'), true);
+      assert.equal(addListenerBody.includes('"onMediaMetadataChanged".equals(name)'), true);
+      assert.equal(addListenerBody.includes('"onMediaItemTransition".equals(name)'), true);
+      assert.equal(addListenerBody.includes('getAuthoritativeCurrentMediaItem()'), true);
+
+      // 2. Notification Pause actually cancels pending autoplay & pauses ExoPlayer; Notification Play clears pending hydration & resumes
+      const sessionPauseBody = extractJavaMethodBody(serviceSrc, 'public void pause()');
+      assert.equal(sessionPauseBody.includes('cancelPendingAutoPlayOnMain()'), true);
+      assert.equal(sessionPauseBody.includes('super.pause()'), true);
+      const cancelPendingBody = extractJavaMethodBody(serviceSrc, 'public static void cancelPendingAutoPlayOnMain()');
+      assert.equal(cancelPendingBody.includes('waitingPendingAutoPlay = false'), true);
+      assert.equal(cancelPendingBody.includes('pendingSourceHydration = false'), true);
+      const sessionPlayBody = extractJavaMethodBody(serviceSrc, 'public void play()');
+      assert.equal(sessionPlayBody.includes('pendingSourceHydration = false'), true);
+      assert.equal(sessionPlayBody.includes('super.play()'), true);
+
+      // 3. Notification Next, Previous, and automatic next-track synchronize managedQueue + metadata + artwork prewarm
+      assert.equal(serviceSrc.includes('prewarmQueueWindowArtworkOnMain('), true);
+      const skipBody = extractJavaMethodBody(serviceSrc, 'public static void skipToQueueIndexOnMain(');
+      assert.equal(skipBody.includes('dispatchMediaMetadataChanged()'), true);
+      assert.equal(skipBody.includes('prewarmQueueWindowArtworkOnMain(safeIdx)'), true);
+
+      // 4. Repeated track changes drop stale async notification updates & coalesce main-thread posts
+      assert.equal(serviceSrc.includes('NOTIFICATION_GENERATION'), true);
+      assert.equal(serviceSrc.includes('isNotificationContextCurrent(capturedGen, capturedSongId, capturedArtUri)'), true);
+      assert.equal(serviceSrc.includes('COALESCED_NOTIFICATION_RUNNABLE'), true);
+      assert.equal(serviceSrc.includes('ARTWORK_LRU_CACHE'), true);
+      assert.equal(serviceSrc.includes('attachLargeIconIfSupported('), true);
+
+      // 5. Remote cloud cover download caches offline art and updates live metadata without touching active audio stream
+      assert.equal(pluginSrc.includes('cacheRemoteArtworkAsync('), true);
+      assert.equal(pluginSrc.includes('public void updateQueueItemMetadata(final PluginCall call)'), true);
+      assert.equal(serviceSrc.includes('public static void updateManagedQueueItemMetadataOnMain('), true);
+    });
+
+    await t.test('15. Progress ticker isolation (no root App.tsx state churn, background tick pause, O(N) disk scan eliminated)', () => {
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+      const fullPlayerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/FullPlayer.tsx'), 'utf8');
+      const pluginSrc = fs.readFileSync(PLUGIN_JAVA_PATH, 'utf8');
+
+      // App.tsx must not hold React state for currentTime/duration ticks or pass ticking props into FullPlayer
+      assert.equal(appSrc.includes('setCurrentTime('), false, 'App.tsx must not call setCurrentTime on playback ticks');
+      assert.equal(appSrc.includes('setDuration('), false, 'App.tsx must not call setDuration on playback ticks');
+      assert.equal(appSrc.includes('currentTime={currentTime}'), false);
+      assert.equal(appSrc.includes('duration={duration}'), false);
+
+      // FullPlayer isolates live progress subscription inside memoized FullPlayerProgressSection gated by isOpen
+      assert.equal(fullPlayerSrc.includes('const FullPlayerProgressSection'), true);
+      assert.equal(fullPlayerSrc.includes('React.memo'), true);
+      const progressSectionIdx = fullPlayerSrc.indexOf('const FullPlayerProgressSection');
+      const progressSlice = fullPlayerSrc.slice(progressSectionIdx, progressSectionIdx + 1600);
+      assert.equal(progressSlice.includes('if (!isOpen) return;'), true);
+      assert.equal(progressSlice.includes('audioEngine.onTimeUpdate('), true);
+
+      // Native plugin pauses 500ms handler loop while backgrounded and pre-indexes audio cache before setQueue loop
+      assert.equal(pluginSrc.includes('protected void handleOnPause()'), true);
+      assert.equal(pluginSrc.includes('protected void handleOnResume()'), true);
+      assert.equal(pluginSrc.includes('appInBackground = true'), true);
+      assert.equal(pluginSrc.includes('stopProgressTickerOnMain()'), true);
+      assert.equal(pluginSrc.includes('buildCachedAudioFileMap(ctx)'), true);
     });
   } finally {
     (Capacitor as any).isNativePlatform = origSuiteIsNative;

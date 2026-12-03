@@ -18,6 +18,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.util.LruCache;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -49,11 +50,16 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 @SuppressLint("UnsafeOptInUsageError")
@@ -109,9 +115,35 @@ public class JtecMediaService extends MediaSessionService {
     private static boolean handlingEndOfTrack = false;
     private static boolean sharedListenerAttached = false;
 
+    private static final int ARTWORK_LRU_MAX_BYTES = 8 * 1024 * 1024;
+    private static final ExecutorService ARTWORK_EXECUTOR = Executors.newFixedThreadPool(2);
+    private static final Set<String> IN_FLIGHT_ARTWORK_LOADS = Collections.synchronizedSet(new HashSet<>());
+    private static final LruCache<String, Bitmap> ARTWORK_LRU_CACHE = new LruCache<String, Bitmap>(ARTWORK_LRU_MAX_BYTES) {
+        @Override
+        protected int sizeOf(@NonNull String key, @NonNull Bitmap value) {
+            return Math.max(1, value.getAllocationByteCount());
+        }
+    };
+    private static final AtomicLong NOTIFICATION_GENERATION = new AtomicLong(0L);
+    private static boolean coalescedNotificationScheduled = false;
+    private static boolean coalescedNotificationForeground = false;
+
     private volatile boolean promotedForegroundInSession = false;
     private volatile boolean providerCreatedNotificationInPass = false;
     private volatile boolean hasPostedRealMediaNotification = false;
+
+    private static final Runnable COALESCED_NOTIFICATION_RUNNABLE = new Runnable() {
+        @Override
+        public void run() {
+            boolean fgRequired = coalescedNotificationForeground;
+            coalescedNotificationScheduled = false;
+            coalescedNotificationForeground = false;
+            JtecMediaService svc = activeServiceInstance;
+            if (svc != null && sharedSession != null) {
+                svc.onUpdateNotification(sharedSession, fgRequired);
+            }
+        }
+    };
 
     private final Runnable notificationSyncRetryRunnable = new Runnable() {
         @Override
@@ -133,16 +165,17 @@ public class JtecMediaService extends MediaSessionService {
         @Override
         public void onIsPlayingChanged(boolean playing) {
             try {
+                boolean isHydrationPauseFlicker = !playing && pendingSourceHydration;
                 JtecMediaService svc = activeServiceInstance;
                 if (svc != null) {
                     if (playing && sharedSession != null && !svc.hasPostedRealMediaNotification) {
-                        svc.onUpdateNotification(sharedSession, true);
+                        refreshNotificationOnMain(true);
                     } else if (!playing && sharedPlayer != null && !sharedPlayer.getPlayWhenReady() && !pendingSourceHydration) {
                         svc.promotedForegroundInSession = false;
                     }
                 }
                 ServiceCallback cb = serviceCallback;
-                if (cb != null) {
+                if (cb != null && !isHydrationPauseFlicker) {
                     cb.onPlayStateChangedFromService(playing);
                 }
             } catch (Throwable t) {
@@ -236,34 +269,45 @@ public class JtecMediaService extends MediaSessionService {
                     }
                 }
 
-                Log.i(TAG, "[AutoNextTrace] onMediaItemTransition songId=" + mediaItem.mediaId
+                NOTIFICATION_GENERATION.incrementAndGet();
+                if (activeQueueIndex >= 0) {
+                    prewarmQueueWindowArtworkOnMain(activeQueueIndex);
+                }
+                MediaItem authoritativeItem = getAuthoritativeCurrentMediaItem();
+                MediaItem eventItem = authoritativeItem != null ? authoritativeItem : mediaItem;
+
+                Log.i(TAG, "[AutoNextTrace] onMediaItemTransition songId=" + eventItem.mediaId
                         + " queueIdx=" + activeQueueIndex + "/" + managedQueue.size()
                         + " exoIdx=" + exoIdx + " reason=" + reasonStr
-                        + " isPending=" + isPendingItem(mediaItem));
+                        + " isPending=" + isPendingItem(eventItem));
+
+                if (sharedSessionPlayer != null) {
+                    sharedSessionPlayer.dispatchMediaMetadataChanged();
+                }
 
                 ServiceCallback cb = serviceCallback;
                 if (cb != null) {
-                    cb.onTrackChangedFromService(mediaItem, activeQueueIndex, reasonStr);
+                    cb.onTrackChangedFromService(eventItem, activeQueueIndex, reasonStr);
                     cb.onApplyEffectsRequested(activePlayer);
                 }
 
-                if (isPendingItem(mediaItem)) {
+                if (isPendingItem(eventItem)) {
                     boolean shouldAutoPlay = waitingPendingAutoPlay
                             || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
                             || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
                             || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
                             || activePlayer.getPlayWhenReady();
-                    waitingPendingSongId = mediaItem.mediaId;
+                    waitingPendingSongId = eventItem.mediaId;
                     waitingPendingPositionMs = 0L;
                     waitingPendingAutoPlay = shouldAutoPlay;
                     pendingSourceHydration = shouldAutoPlay;
                     if (activePlayer.getPlayWhenReady()) {
                         activePlayer.pause();
                     }
-                    if (suppressPendingRequestForSongId != null && suppressPendingRequestForSongId.equals(mediaItem.mediaId)) {
+                    if (suppressPendingRequestForSongId != null && suppressPendingRequestForSongId.equals(eventItem.mediaId)) {
                         suppressPendingRequestForSongId = null;
                     } else {
-                        notifyTrackSourceNeededFromService(mediaItem.mediaId, shouldAutoPlay);
+                        notifyTrackSourceNeededFromService(eventItem.mediaId, shouldAutoPlay);
                     }
                 } else if (cb != null && activeQueueIndex >= 0) {
                     cb.onRequestUpcomingPendingSource(activeQueueIndex);
@@ -289,8 +333,9 @@ public class JtecMediaService extends MediaSessionService {
                         cb.onPositionChangedFromService();
                     }
                     JtecMediaService svc = activeServiceInstance;
-                    if (svc != null && sharedSession != null && (activePlayer.getPlayWhenReady() || activePlayer.isPlaying())) {
-                        svc.onUpdateNotification(sharedSession, true);
+                    if (svc != null && !svc.hasPostedRealMediaNotification
+                            && (activePlayer.getPlayWhenReady() || activePlayer.isPlaying())) {
+                        refreshNotificationOnMain(true);
                     }
                 } else if (playbackState == Player.STATE_ENDED) {
                     if (handlingEndOfTrack) {
@@ -397,6 +442,15 @@ public class JtecMediaService extends MediaSessionService {
         return waitingPendingAutoPlay;
     }
 
+    public static void cancelPendingAutoPlayOnMain() {
+        waitingPendingAutoPlay = false;
+        pendingSourceHydration = false;
+        if (waitingPendingSongId == null) {
+            waitingPendingPositionMs = 0L;
+            suppressPendingRequestForSongId = null;
+        }
+    }
+
     public static void clearWaitingPendingState() {
         waitingPendingSongId = null;
         waitingPendingPositionMs = 0L;
@@ -411,8 +465,10 @@ public class JtecMediaService extends MediaSessionService {
         activeQueueIndex = -1;
         exoSliceStartIndex = 0;
         clearWaitingPendingState();
+        NOTIFICATION_GENERATION.incrementAndGet();
         if (sharedSessionPlayer != null) {
             sharedSessionPlayer.dispatchAvailableCommandsChanged();
+            sharedSessionPlayer.dispatchMediaMetadataChanged();
         }
     }
 
@@ -420,20 +476,134 @@ public class JtecMediaService extends MediaSessionService {
         return Looper.myLooper() == Looper.getMainLooper();
     }
 
+    @Nullable
+    private static MediaItem getAuthoritativeCurrentMediaItem() {
+        ExoPlayer active = sharedPlayer;
+        MediaItem exoCurrent = active != null ? active.getCurrentMediaItem() : null;
+        if (playlistManaged && !managedQueue.isEmpty()) {
+            if (activeQueueIndex >= 0 && activeQueueIndex < managedQueue.size()) {
+                MediaItem managed = managedQueue.get(activeQueueIndex);
+                if (exoCurrent == null || exoCurrent.mediaId == null || exoCurrent.mediaId.equals(managed.mediaId)) {
+                    return managed;
+                }
+            }
+            if (exoCurrent != null && exoCurrent.mediaId != null) {
+                int idx = findQueueIndexBySongId(exoCurrent.mediaId);
+                if (idx >= 0) {
+                    return managedQueue.get(idx);
+                }
+            }
+            if (activeQueueIndex >= 0 && activeQueueIndex < managedQueue.size()) {
+                return managedQueue.get(activeQueueIndex);
+            }
+        }
+        return exoCurrent;
+    }
+
+    @Nullable
+    public static Bitmap getCachedArtworkBitmap(@Nullable Uri artUri) {
+        if (artUri == null) {
+            return null;
+        }
+        Bitmap cached = ARTWORK_LRU_CACHE.get(artUri.toString());
+        if (cached != null && !cached.isRecycled()) {
+            return cached;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static Bitmap decodeBoundedFileBitmap(@Nullable Uri artUri) {
+        if (artUri == null || !"file".equals(artUri.getScheme())) {
+            return null;
+        }
+        String path = artUri.getPath();
+        if (path == null || path.isEmpty()) {
+            return null;
+        }
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, opts);
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                return null;
+            }
+            int sample = 1;
+            while ((opts.outWidth / (sample * 2)) >= 256 && (opts.outHeight / (sample * 2)) >= 256) {
+                sample *= 2;
+            }
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, decodeOpts);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static void prewarmArtworkAsync(@Nullable final Uri artUri) {
+        if (artUri == null || !"file".equals(artUri.getScheme())) {
+            return;
+        }
+        final String key = artUri.toString();
+        Bitmap existing = ARTWORK_LRU_CACHE.get(key);
+        if (existing != null && !existing.isRecycled()) {
+            return;
+        }
+        if (!IN_FLIGHT_ARTWORK_LOADS.add(key)) {
+            return;
+        }
+        try {
+            ARTWORK_EXECUTOR.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Bitmap bmp = decodeBoundedFileBitmap(artUri);
+                        if (bmp != null && !bmp.isRecycled()) {
+                            ARTWORK_LRU_CACHE.put(key, bmp);
+                        }
+                    } finally {
+                        IN_FLIGHT_ARTWORK_LOADS.remove(key);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            IN_FLIGHT_ARTWORK_LOADS.remove(key);
+        }
+    }
+
+    private static void prewarmQueueWindowArtworkOnMain(int centerIdx) {
+        int size = managedQueue.size();
+        if (size == 0 || centerIdx < 0 || centerIdx >= size) {
+            return;
+        }
+        int[] indices = size == 1
+                ? new int[]{centerIdx}
+                : size == 2
+                    ? new int[]{centerIdx, (centerIdx + 1) % size}
+                    : new int[]{centerIdx, (centerIdx + 1) % size, (centerIdx - 1 + size) % size};
+        for (int idx : indices) {
+            MediaItem item = managedQueue.get(idx);
+            if (item != null && item.mediaMetadata != null && item.mediaMetadata.artworkUri != null) {
+                prewarmArtworkAsync(item.mediaMetadata.artworkUri);
+            }
+        }
+    }
+
     public static void refreshNotificationOnMain(final boolean startInForegroundRequired) {
-        Runnable task = new Runnable() {
+        Runnable schedule = new Runnable() {
             @Override
             public void run() {
-                JtecMediaService svc = activeServiceInstance;
-                if (svc != null && sharedSession != null) {
-                    svc.onUpdateNotification(sharedSession, startInForegroundRequired);
+                coalescedNotificationForeground = coalescedNotificationForeground || startInForegroundRequired;
+                if (!coalescedNotificationScheduled) {
+                    coalescedNotificationScheduled = true;
+                    MAIN_HANDLER.post(COALESCED_NOTIFICATION_RUNNABLE);
                 }
             }
         };
         if (isMainThread()) {
-            task.run();
+            schedule.run();
         } else {
-            MAIN_HANDLER.post(task);
+            MAIN_HANDLER.post(schedule);
         }
     }
 
@@ -571,18 +741,25 @@ public class JtecMediaService extends MediaSessionService {
                 if (safeTargetIdx + 1 < newSliceEnd) {
                     activePlayer.addMediaItems(targetExoIdx + 1, new ArrayList<>(managedQueue.subList(safeTargetIdx + 1, newSliceEnd)));
                 }
-                if (!targetItem.equals(currentItem)) {
+                boolean uriChanged = targetItem.localConfiguration == null
+                        || currentItem.localConfiguration == null
+                        || !targetItem.localConfiguration.equals(currentItem.localConfiguration);
+                if (uriChanged) {
                     activePlayer.replaceMediaItem(targetExoIdx, targetItem);
                 }
                 exoSliceStartIndex = newSliceStart;
                 syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+                prewarmQueueWindowArtworkOnMain(safeTargetIdx);
+                NOTIFICATION_GENERATION.incrementAndGet();
                 if (sharedSessionPlayer != null) {
                     sharedSessionPlayer.dispatchAvailableCommandsChanged();
+                    sharedSessionPlayer.dispatchMediaMetadataChanged();
                 }
                 ServiceCallback cb = serviceCallback;
                 if (cb != null) {
                     cb.onRequestUpcomingPendingSource(safeTargetIdx);
                 }
+                refreshNotificationOnMain(activePlayer.getPlayWhenReady() || activePlayer.isPlaying() || pendingSourceHydration);
                 return;
             }
             startPosMs = preservedPositionMs;
@@ -590,8 +767,78 @@ public class JtecMediaService extends MediaSessionService {
 
         clearWaitingPendingState();
         loadQueueWindowAtIndexOnMain(activePlayer, safeTargetIdx, startPosMs, autoPlay, true, true, "playlist");
+        prewarmQueueWindowArtworkOnMain(safeTargetIdx);
         if (sharedSessionPlayer != null) {
             sharedSessionPlayer.dispatchAvailableCommandsChanged();
+            sharedSessionPlayer.dispatchMediaMetadataChanged();
+        }
+    }
+
+    public static void updateManagedQueueItemMetadataOnMain(
+            @NonNull ExoPlayer activePlayer,
+            @NonNull String songId,
+            @Nullable String title,
+            @Nullable String artist,
+            @Nullable String album,
+            @Nullable Uri artworkUri,
+            boolean clearArtwork
+    ) {
+        if (!isMainThread()) {
+            throw new IllegalStateException("updateManagedQueueItemMetadataOnMain must run on main thread");
+        }
+        int matchedQueueIdx = findQueueIndexBySongId(songId);
+        if (matchedQueueIdx < 0) {
+            return;
+        }
+        MediaItem oldItem = managedQueue.get(matchedQueueIdx);
+        MediaMetadata oldMeta = oldItem.mediaMetadata != null ? oldItem.mediaMetadata : MediaMetadata.EMPTY;
+
+        MediaMetadata.Builder metaBuilder = new MediaMetadata.Builder()
+                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                .setIsBrowsable(false)
+                .setIsPlayable(true);
+
+        CharSequence cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : oldMeta.title;
+        CharSequence cleanArtist = (artist != null && !artist.trim().isEmpty()) ? artist.trim() : oldMeta.artist;
+        CharSequence cleanAlbum = (album != null && !album.trim().isEmpty()) ? album.trim() : oldMeta.albumTitle;
+
+        if (cleanTitle != null) {
+            metaBuilder.setTitle(cleanTitle).setDisplayTitle(cleanTitle);
+        }
+        if (cleanArtist != null) {
+            metaBuilder.setArtist(cleanArtist).setSubtitle(cleanArtist).setAlbumArtist(cleanArtist);
+        }
+        if (cleanAlbum != null) {
+            metaBuilder.setAlbumTitle(cleanAlbum);
+        }
+
+        Uri nextArtUri = clearArtwork ? artworkUri : (artworkUri != null ? artworkUri : oldMeta.artworkUri);
+        if (nextArtUri != null) {
+            metaBuilder.setArtworkUri(nextArtUri);
+        }
+
+        MediaItem updatedItem = oldItem.buildUpon().setMediaMetadata(metaBuilder.build()).build();
+        managedQueue.set(matchedQueueIdx, updatedItem);
+
+        if (nextArtUri != null) {
+            prewarmArtworkAsync(nextArtUri);
+        }
+
+        int currentExoCount = activePlayer.getMediaItemCount();
+        int sliceEnd = exoSliceStartIndex + currentExoCount;
+        if (matchedQueueIdx >= exoSliceStartIndex && matchedQueueIdx < sliceEnd && matchedQueueIdx != activeQueueIndex) {
+            int exoIdx = matchedQueueIdx - exoSliceStartIndex;
+            if (exoIdx != activePlayer.getCurrentMediaItemIndex()) {
+                activePlayer.replaceMediaItem(exoIdx, updatedItem);
+            }
+        }
+
+        if (matchedQueueIdx == activeQueueIndex) {
+            NOTIFICATION_GENERATION.incrementAndGet();
+            if (sharedSessionPlayer != null) {
+                sharedSessionPlayer.dispatchMediaMetadataChanged();
+            }
+            refreshNotificationOnMain(activePlayer.getPlayWhenReady() || activePlayer.isPlaying() || pendingSourceHydration);
         }
     }
 
@@ -667,6 +914,7 @@ public class JtecMediaService extends MediaSessionService {
         }
         int safeIdx = Math.max(0, Math.min(targetQueueIdx, managedQueue.size() - 1));
         MediaItem targetItem = managedQueue.get(safeIdx);
+        prewarmQueueWindowArtworkOnMain(safeIdx);
 
         if (isPendingItem(targetItem)) {
             loadQueueWindowAtIndexOnMain(activePlayer, safeIdx, startPosMs, autoPlay, false, false, reason);
@@ -679,15 +927,23 @@ public class JtecMediaService extends MediaSessionService {
             int exoIdx = safeIdx - exoSliceStartIndex;
             pendingSourceHydration = false;
             clearWaitingPendingState();
+            boolean sameExoIndex = (exoIdx == activePlayer.getCurrentMediaItemIndex());
             activeQueueIndex = safeIdx;
+            NOTIFICATION_GENERATION.incrementAndGet();
             pendingReasonOverride = reason;
             activePlayer.seekTo(exoIdx, startPosMs);
             if (activePlayer.getPlaybackState() == Player.STATE_IDLE) {
                 activePlayer.prepare();
             }
+            if (sharedSessionPlayer != null) {
+                sharedSessionPlayer.dispatchMediaMetadataChanged();
+            }
             ServiceCallback cb = serviceCallback;
             if (cb != null) {
                 cb.onApplyEffectsRequested(activePlayer);
+                if (sameExoIndex) {
+                    cb.onPositionChangedFromService();
+                }
             }
             if (autoPlay) {
                 activePlayer.play();
@@ -730,6 +986,8 @@ public class JtecMediaService extends MediaSessionService {
         }
         MediaItem targetItem = managedQueue.get(targetIdx);
         activeQueueIndex = targetIdx;
+        NOTIFICATION_GENERATION.incrementAndGet();
+        prewarmQueueWindowArtworkOnMain(targetIdx);
 
         if (isPendingItem(targetItem)) {
             exoSliceStartIndex = targetIdx;
@@ -745,6 +1003,9 @@ public class JtecMediaService extends MediaSessionService {
             activePlayer.setMediaItems(Collections.singletonList(targetItem), 0, startPosMs);
             suppressPendingRequestForSongId = null;
             syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
+            if (sharedSessionPlayer != null) {
+                sharedSessionPlayer.dispatchMediaMetadataChanged();
+            }
             notifyTrackSourceNeededFromService(targetItem.mediaId, autoPlay);
             refreshNotificationOnMain(autoPlay);
             return;
@@ -764,6 +1025,9 @@ public class JtecMediaService extends MediaSessionService {
         activePlayer.setMediaItems(slice, initialExoIdx, startPosMs);
         syncExoPlayerRepeatAndPauseModeOnMain(activePlayer);
         activePlayer.prepare();
+        if (sharedSessionPlayer != null) {
+            sharedSessionPlayer.dispatchMediaMetadataChanged();
+        }
 
         ServiceCallback cb = serviceCallback;
         if (cb != null) {
@@ -1052,6 +1316,33 @@ public class JtecMediaService extends MediaSessionService {
             return super.getPlayWhenReady();
         }
 
+        @Nullable
+        @Override
+        public MediaItem getCurrentMediaItem() {
+            MediaItem auth = getAuthoritativeCurrentMediaItem();
+            return auth != null ? auth : super.getCurrentMediaItem();
+        }
+
+        @NonNull
+        @Override
+        public MediaMetadata getMediaMetadata() {
+            MediaItem auth = getAuthoritativeCurrentMediaItem();
+            if (auth != null && auth.mediaMetadata != null) {
+                return auth.mediaMetadata;
+            }
+            return super.getMediaMetadata();
+        }
+
+        @NonNull
+        @Override
+        public MediaMetadata getPlaylistMetadata() {
+            MediaItem auth = getAuthoritativeCurrentMediaItem();
+            if (auth != null && auth.mediaMetadata != null) {
+                return auth.mediaMetadata;
+            }
+            return super.getPlaylistMetadata();
+        }
+
         void dispatchAvailableCommandsChanged() {
             Commands effectiveCommands = getAvailableCommands();
             for (Player.Listener listener : originalListeners) {
@@ -1059,6 +1350,17 @@ public class JtecMediaService extends MediaSessionService {
                     listener.onAvailableCommandsChanged(effectiveCommands);
                 } catch (Throwable t) {
                     Log.w(TAG, "Error dispatching available commands to session listener", t);
+                }
+            }
+        }
+
+        void dispatchMediaMetadataChanged() {
+            MediaMetadata effectiveMetadata = getMediaMetadata();
+            for (Player.Listener listener : originalListeners) {
+                try {
+                    listener.onMediaMetadataChanged(effectiveMetadata);
+                } catch (Throwable t) {
+                    Log.w(TAG, "Error dispatching media metadata to session listener", t);
                 }
             }
         }
@@ -1076,8 +1378,36 @@ public class JtecMediaService extends MediaSessionService {
                         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
                             String name = method.getName();
                             try {
+                                if ("equals".equals(name)) {
+                                    return proxy == (args != null && args.length == 1 ? args[0] : null);
+                                }
+                                if ("hashCode".equals(name)) {
+                                    return System.identityHashCode(proxy);
+                                }
+                                if ("toString".equals(name)) {
+                                    return "JtecSessionListenerProxy(" + listener + ")";
+                                }
                                 if ("onAvailableCommandsChanged".equals(name)) {
                                     listener.onAvailableCommandsChanged(JtecSessionPlayer.this.getAvailableCommands());
+                                    return null;
+                                }
+                                if ("onMediaMetadataChanged".equals(name)) {
+                                    listener.onMediaMetadataChanged(JtecSessionPlayer.this.getMediaMetadata());
+                                    return null;
+                                }
+                                if ("onPlaylistMetadataChanged".equals(name)) {
+                                    listener.onPlaylistMetadataChanged(JtecSessionPlayer.this.getPlaylistMetadata());
+                                    return null;
+                                }
+                                if ("onMediaItemTransition".equals(name)
+                                        && args != null
+                                        && args.length == 2
+                                        && args[1] instanceof Integer) {
+                                    MediaItem authItem = getAuthoritativeCurrentMediaItem();
+                                    MediaItem dispatchedItem = authItem != null
+                                            ? authItem
+                                            : (args[0] instanceof MediaItem ? (MediaItem) args[0] : null);
+                                    listener.onMediaItemTransition(dispatchedItem, (Integer) args[1]);
                                     return null;
                                 }
                                 if ("onPlaybackStateChanged".equals(name)
@@ -1222,8 +1552,7 @@ public class JtecMediaService extends MediaSessionService {
         @Override
         public void pause() {
             try {
-                waitingPendingAutoPlay = false;
-                pendingSourceHydration = false;
+                cancelPendingAutoPlayOnMain();
                 super.pause();
             } catch (Throwable t) {
                 Log.e(TAG, "JtecSessionPlayer.pause() failed", t);
@@ -1440,30 +1769,49 @@ public class JtecMediaService extends MediaSessionService {
 
     @Nullable
     private Bitmap loadBoundedLocalArtwork(@Nullable Uri artUri) {
-        if (artUri == null || !"file".equals(artUri.getScheme())) {
+        if (artUri == null) {
             return null;
         }
-        String path = artUri.getPath();
-        if (path == null || path.isEmpty()) {
-            return null;
+        Bitmap cached = getCachedArtworkBitmap(artUri);
+        if (cached != null) {
+            return cached;
         }
-        try {
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(path, opts);
-            if (opts.outWidth <= 0 || opts.outHeight <= 0) {
-                return null;
+        prewarmArtworkAsync(artUri);
+        return null;
+    }
+
+    private boolean isNotificationContextCurrent(
+            long expectedGen,
+            @Nullable String expectedSongId,
+            @Nullable Uri expectedArtUri
+    ) {
+        if (NOTIFICATION_GENERATION.get() != expectedGen) {
+            return false;
+        }
+        MediaItem curItem = getAuthoritativeCurrentMediaItem();
+        String curSongId = curItem != null ? curItem.mediaId : null;
+        if (expectedSongId != null && !expectedSongId.equals(curSongId)) {
+            return false;
+        }
+        Uri curArtUri = (curItem != null && curItem.mediaMetadata != null) ? curItem.mediaMetadata.artworkUri : null;
+        if (expectedArtUri == null) {
+            return curArtUri == null;
+        }
+        return expectedArtUri.equals(curArtUri);
+    }
+
+    @NonNull
+    private Notification attachLargeIconIfSupported(@NonNull Notification built, @NonNull Bitmap artworkBmp) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !artworkBmp.isRecycled()) {
+            try {
+                return Notification.Builder.recoverBuilder(this, built)
+                        .setLargeIcon(artworkBmp)
+                        .build();
+            } catch (Throwable t) {
+                Log.w(TAG, "Unable to attach cached largeIcon via recoverBuilder", t);
             }
-            int sample = 1;
-            while ((opts.outWidth / (sample * 2)) >= 256 && (opts.outHeight / (sample * 2)) >= 256) {
-                sample *= 2;
-            }
-            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
-            decodeOpts.inSampleSize = sample;
-            return BitmapFactory.decodeFile(path, decodeOpts);
-        } catch (Throwable ignored) {
-            return null;
         }
+        return built;
     }
 
     private PendingIntent buildServiceActionPendingIntent(String action, int requestCode) {
@@ -1518,7 +1866,10 @@ public class JtecMediaService extends MediaSessionService {
         if (active != null) {
             try {
                 playingOrActive = active.isPlaying() || active.getPlayWhenReady() || pendingSourceHydration;
-                MediaMetadata meta = active.getMediaMetadata();
+                MediaItem authItem = getAuthoritativeCurrentMediaItem();
+                MediaMetadata meta = (authItem != null && authItem.mediaMetadata != null)
+                        ? authItem.mediaMetadata
+                        : active.getMediaMetadata();
                 if (meta != null) {
                     if (meta.title != null && meta.title.length() > 0) {
                         title = meta.title.toString();
@@ -1698,22 +2049,88 @@ public class JtecMediaService extends MediaSessionService {
                     @NonNull MediaNotification.ActionFactory actionFactory,
                     @NonNull MediaNotification.Provider.Callback onNotificationChangedCallback
             ) {
+                final MediaItem authItem = getAuthoritativeCurrentMediaItem();
+                final MediaMetadata authMeta = (authItem != null && authItem.mediaMetadata != null)
+                        ? authItem.mediaMetadata
+                        : session.getPlayer().getMediaMetadata();
+                final String capturedSongId = authItem != null ? authItem.mediaId : null;
+                final Uri capturedArtUri = authMeta != null ? authMeta.artworkUri : null;
+                final long capturedGen = NOTIFICATION_GENERATION.get();
+
+                MediaNotification.Provider.Callback guardedCallback = new MediaNotification.Provider.Callback() {
+                    @Override
+                    public void onNotificationChanged(@NonNull MediaNotification updated) {
+                        if (!isNotificationContextCurrent(capturedGen, capturedSongId, capturedArtUri)) {
+                            return;
+                        }
+                        Notification updatedBuilt = updated.notification;
+                        if (updatedBuilt != null && updatedBuilt.getLargeIcon() == null && capturedArtUri != null) {
+                            Bitmap memBmp = getCachedArtworkBitmap(capturedArtUri);
+                            if (memBmp != null) {
+                                updated = new MediaNotification(
+                                        updated.notificationId,
+                                        attachLargeIconIfSupported(updatedBuilt, memBmp)
+                                );
+                            }
+                        }
+                        onNotificationChangedCallback.onNotificationChanged(updated);
+                    }
+                };
+
                 try {
                     MediaNotification mediaNotification = defaultProvider.createNotification(
                             session,
                             customLayout,
                             actionFactory,
-                            onNotificationChangedCallback
+                            guardedCallback
                     );
                     providerCreatedNotificationInPass = true;
                     hasPostedRealMediaNotification = true;
 
                     Notification built = mediaNotification.notification;
+                    if (built != null && built.getLargeIcon() == null && capturedArtUri != null) {
+                        Bitmap memBmp = getCachedArtworkBitmap(capturedArtUri);
+                        if (memBmp != null) {
+                            built = attachLargeIconIfSupported(built, memBmp);
+                            mediaNotification = new MediaNotification(mediaNotification.notificationId, built);
+                        } else if ("file".equals(capturedArtUri.getScheme())) {
+                            final String artKey = capturedArtUri.toString();
+                            if (IN_FLIGHT_ARTWORK_LOADS.add(artKey)) {
+                                try {
+                                    ARTWORK_EXECUTOR.execute(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            try {
+                                                final Bitmap decoded = decodeBoundedFileBitmap(capturedArtUri);
+                                                if (decoded != null && !decoded.isRecycled()) {
+                                                    ARTWORK_LRU_CACHE.put(artKey, decoded);
+                                                    MAIN_HANDLER.post(new Runnable() {
+                                                        @Override
+                                                        public void run() {
+                                                            if (isNotificationContextCurrent(capturedGen, capturedSongId, capturedArtUri)) {
+                                                                ExoPlayer active = sharedPlayer;
+                                                                boolean fg = active != null && (active.getPlayWhenReady() || active.isPlaying() || pendingSourceHydration);
+                                                                refreshNotificationOnMain(fg);
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            } finally {
+                                                IN_FLIGHT_ARTWORK_LOADS.remove(artKey);
+                                            }
+                                        }
+                                    });
+                                } catch (Throwable submitErr) {
+                                    IN_FLIGHT_ARTWORK_LOADS.remove(artKey);
+                                }
+                            }
+                        }
+                    }
+
                     int actionCount = built != null && built.actions != null ? built.actions.length : 0;
                     boolean hasLargeIcon = built != null && built.getLargeIcon() != null;
-                    MediaMetadata meta = session.getPlayer().getMediaMetadata();
-                    String title = meta != null && meta.title != null ? meta.title.toString() : "";
-                    String artist = meta != null && meta.artist != null ? meta.artist.toString() : "";
+                    String title = authMeta != null && authMeta.title != null ? authMeta.title.toString() : "";
+                    String artist = authMeta != null && authMeta.artist != null ? authMeta.artist.toString() : "";
                     NotificationManager nm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                             ? getSystemService(NotificationManager.class)
                             : null;
@@ -1902,6 +2319,9 @@ public class JtecMediaService extends MediaSessionService {
     public void onDestroy() {
         Log.i(TAG, "JtecMediaService.onDestroy pluginRefCount=" + pluginRefCount);
         MAIN_HANDLER.removeCallbacks(notificationSyncRetryRunnable);
+        MAIN_HANDLER.removeCallbacks(COALESCED_NOTIFICATION_RUNNABLE);
+        coalescedNotificationScheduled = false;
+        coalescedNotificationForeground = false;
         if (activeServiceInstance == this) {
             activeServiceInstance = null;
         }

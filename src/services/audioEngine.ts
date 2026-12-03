@@ -12,6 +12,7 @@ export interface NativeQueueItemPayload {
   album: string;
   artworkUrl?: string;
   artworkDataUrl?: string;
+  clearArtwork?: boolean;
   duration?: number;
 }
 
@@ -57,6 +58,15 @@ export interface JtecAudioPlayerPluginInterface {
     fallbackArtworkDataUrl?: string;
   }): Promise<void>;
   updateQueueItemUri(options: { songId: string; uri: string; autoPlay?: boolean }): Promise<void>;
+  updateQueueItemMetadata?(options: {
+    songId: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    artworkUrl?: string;
+    artworkDataUrl?: string;
+    clearArtwork?: boolean;
+  }): Promise<void>;
   updatePlaybackMode(options: { repeatMode?: RepeatMode; autoplayNext?: boolean }): Promise<void>;
   next(): Promise<void>;
   previous(): Promise<void>;
@@ -737,7 +747,7 @@ class AudioEngine {
         song.coverUrl ||
         '';
 
-      let artFields: { artworkDataUrl?: string; artworkUrl?: string } = {};
+      let artFields: { artworkDataUrl?: string; artworkUrl?: string; clearArtwork?: boolean } = {};
       if (artCandidate.startsWith('data:image/')) {
         const withinInlineWindow =
           !useInlineArtWindow ||
@@ -760,6 +770,8 @@ class AudioEngine {
           artCandidate.startsWith('content://'))
       ) {
         artFields = { artworkUrl: artCandidate };
+      } else if (!artCandidate && artCache.artSigs.delete(song.id)) {
+        artFields = { clearArtwork: true };
       }
 
       return {
@@ -826,6 +838,86 @@ class AudioEngine {
     this.init();
     this.nativeTrackUriCache.set(songId, uri);
     await this.getNativePlugin().updateQueueItemUri({ songId, uri, autoPlay });
+  }
+
+  public async updateNativeQueueItemMetadata(song: Song, clearArtwork = false): Promise<void> {
+    if (!this.isNativeAndroid() || !song?.id) return;
+    this.init();
+    const plugin = this.getNativePlugin();
+    if (!plugin.updateQueueItemMetadata) return;
+
+    let artCache = this.nativeSentArtCache.get(plugin);
+    if (!artCache) {
+      artCache = { fallbackSig: '', artSigs: new Map() };
+      this.nativeSentArtCache.set(plugin, artCache);
+    }
+
+    const artCandidate =
+      clearArtwork
+        ? ''
+        : (song.artworkUrl && !song.artworkUrl.startsWith('data:image/svg') ? song.artworkUrl : '') ||
+          song.coverUrl ||
+          '';
+
+    const payload: {
+      songId: string;
+      title: string;
+      artist: string;
+      album: string;
+      artworkUrl?: string;
+      artworkDataUrl?: string;
+      clearArtwork?: boolean;
+    } = {
+      songId: song.id,
+      title: cleanDisplayTitle(song.title),
+      artist: cleanDisplayArtist(song.artist),
+      album: cleanDisplayAlbum(song.album),
+    };
+
+    if (clearArtwork || !artCandidate) {
+      artCache.artSigs.delete(song.id);
+      if (clearArtwork) {
+        payload.clearArtwork = true;
+      }
+    } else if (artCandidate.startsWith('data:image/')) {
+      const sig = `${artCandidate.length}:${artCandidate.slice(0, 48)}:${artCandidate.slice(-24)}`;
+      payload.artworkDataUrl = artCandidate;
+      artCache.artSigs.set(song.id, sig);
+      if (artCache.artSigs.size > 32) {
+        const oldestKey = artCache.artSigs.keys().next().value;
+        if (oldestKey !== undefined) {
+          artCache.artSigs.delete(oldestKey);
+        }
+      }
+    } else if (
+      !artCandidate.startsWith('blob:') &&
+      (artCandidate.startsWith('http://') ||
+        artCandidate.startsWith('https://') ||
+        artCandidate.startsWith('file://') ||
+        artCandidate.startsWith('content://'))
+    ) {
+      payload.artworkUrl = artCandidate;
+    }
+
+    try {
+      await plugin.updateQueueItemMetadata(payload);
+    } catch (e) {
+      this.reportNativeWarning('updateQueueItemMetadata', e);
+    }
+  }
+
+  public async ensureNativeTrackArtworkSynced(song: Song): Promise<void> {
+    if (!this.isNativeAndroid() || !song?.id) return;
+    const artCandidate =
+      (song.artworkUrl && !song.artworkUrl.startsWith('data:image/svg') ? song.artworkUrl : '') ||
+      song.coverUrl ||
+      '';
+    if (!artCandidate.startsWith('data:image/')) return;
+    const plugin = this.getNativePlugin();
+    const artCache = this.nativeSentArtCache.get(plugin);
+    const sig = `${artCandidate.length}:${artCandidate.slice(0, 48)}:${artCandidate.slice(-24)}`;
+    if (artCache?.artSigs.get(song.id) === sig) return;
+    await this.updateNativeQueueItemMetadata(song, false);
   }
 
   public async updateNativePlaybackMode(repeatMode: RepeatMode, autoplayNext: boolean): Promise<void> {
