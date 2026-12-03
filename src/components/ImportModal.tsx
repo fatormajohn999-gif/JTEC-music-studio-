@@ -136,7 +136,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in duration-200">
       <div 
         className="w-full max-w-md rounded-3xl bg-[#0a0e22] border border-cyan-500/30 p-6 sm:p-7 shadow-2xl relative overflow-hidden"
         onDrop={handleDrop}

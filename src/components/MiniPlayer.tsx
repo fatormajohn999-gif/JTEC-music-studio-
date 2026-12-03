@@ -13,7 +13,7 @@ interface MiniPlayerProps {
   isPartyGuest?: boolean;
 }
 
-export const MiniPlayer: React.FC<MiniPlayerProps> = ({
+export const MiniPlayer: React.FC<MiniPlayerProps> = React.memo(({
   currentSong,
   isPlaying,
   effects,
@@ -40,14 +40,15 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
     >
       <div 
         onClick={onOpenFullPlayer}
-        className="pointer-events-auto relative overflow-hidden rounded-2xl glass-panel-elevated bg-[#0a0f24]/95 backdrop-blur-2xl border border-cyan-500/30 p-2.5 flex items-center gap-3 cursor-pointer shadow-2xl active:scale-[0.99] transition duration-200 group"
+        className="pointer-events-auto relative overflow-hidden rounded-2xl glass-panel-elevated bg-[#0a0f24]/[0.98] border border-cyan-500/30 p-2.5 flex items-center gap-3 cursor-pointer shadow-2xl active:scale-[0.99] transition duration-200 group"
       >
         {/* Circular Artwork Profile / Default Cover */}
         <div className="relative shrink-0">
           <img
             src={currentSong.artworkUrl || './pwa-192x192.png'}
             alt={currentSong.title}
-            className={`w-11 h-11 rounded-full object-cover border transition-all duration-300 ${
+            decoding="async"
+            className={`w-11 h-11 rounded-full object-cover border transition-colors duration-200 ${
               isPlaying ? 'border-cyan-400 shadow-md shadow-cyan-500/30' : 'border-white/15'
             }`}
           />
@@ -123,4 +124,4 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
       </div>
     </div>
   );
-};
+});

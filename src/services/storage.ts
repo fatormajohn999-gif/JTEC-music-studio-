@@ -343,7 +343,7 @@ export const StorageService = {
     });
   },
 
-  async addRecentlyPlayed(songId: string): Promise<void> {
+  async addRecentlyPlayed(songId: string): Promise<string[]> {
     const list = await this.getRecentlyPlayed();
     const updated = [songId, ...list.filter(id => id !== songId)].slice(0, 30);
     const db = await getDB();
@@ -351,8 +351,8 @@ export const StorageService = {
       const tx = db.transaction('kv_store', 'readwrite');
       const store = tx.objectStore('kv_store');
       store.put(updated, 'recently_played');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => resolve(updated);
+      tx.onerror = () => resolve(updated);
     });
   },
 

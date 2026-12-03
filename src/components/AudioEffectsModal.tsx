@@ -8,10 +8,10 @@ interface AudioEffectsModalProps {
   onClose: () => void;
   effects: AudioEffectsConfig;
   onChange: (effects: AudioEffectsConfig) => void;
-  sleepTimer: SleepTimerState;
-  onStartSleepTimer: (minutes: number) => void;
-  onCancelSleepTimer: () => void;
-  onExtendSleepTimer: (minutes?: number) => void;
+  sleepTimer?: SleepTimerState;
+  onStartSleepTimer?: (minutes: number) => void;
+  onCancelSleepTimer?: () => void;
+  onExtendSleepTimer?: (minutes?: number) => void;
 }
 
 const PRESETS: Record<AudioEffectsConfig['presetName'], Partial<AudioEffectsConfig>> = {
@@ -81,7 +81,7 @@ const PRESETS: Record<AudioEffectsConfig['presetName'], Partial<AudioEffectsConf
   'Custom': {},
 };
 
-export const AudioEffectsModal: React.FC<AudioEffectsModalProps> = ({
+export const AudioEffectsModal: React.FC<AudioEffectsModalProps> = React.memo(({
   isOpen,
   onClose,
   effects,
@@ -119,7 +119,7 @@ export const AudioEffectsModal: React.FC<AudioEffectsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-md animate-in fade-in duration-200 p-0 sm:p-4">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 animate-in fade-in duration-200 p-0 sm:p-4">
       <div 
         className="w-full sm:max-w-md max-h-[92vh] sm:max-h-[85vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#090d1f] border border-cyan-500/25 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
@@ -413,4 +413,4 @@ export const AudioEffectsModal: React.FC<AudioEffectsModalProps> = ({
       </div>
     </div>
   );
-};
+});

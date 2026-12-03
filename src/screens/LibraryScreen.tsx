@@ -1,12 +1,16 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { 
   Music, User, Disc, Heart, ArrowUpDown, Play, MoreVertical, Plus, Upload, Cloud, HardDrive, CheckCircle2 
 } from 'lucide-react';
 import { Song, Playlist } from '../types/music';
 import { PersistentSettingsService } from '../services/persistentSettings';
+import { computeVirtualWindow } from '../utils/virtualWindow';
 
 type LibraryTab = 'all' | 'cloud' | 'local' | 'artists' | 'albums' | 'playlists' | 'favorites' | 'recent';
 type SortField = 'dateAdded' | 'title' | 'artist' | 'album' | 'duration';
+
+// Row height 70px + 8px space-y-2 gap = 78px fixed stride for windowed virtualization
+const LIBRARY_ROW_STRIDE = 78;
 
 interface LibraryScreenProps {
   songs: Song[];
@@ -21,9 +25,118 @@ interface LibraryScreenProps {
   onOpenCloud?: () => void;
   onOpenCreatePlaylist: () => void;
   onSelectPlaylist: (playlist: Playlist) => void;
+  isActive?: boolean;
 }
 
-export const LibraryScreen: React.FC<LibraryScreenProps> = ({
+function formatDuration(seconds: number): string {
+  if (!seconds) return '0:00';
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+interface LibrarySongRowProps {
+  song: Song;
+  isThisPlaying: boolean;
+  onPlayRow: (song: Song) => void;
+  onToggleFavorite: (song: Song) => void;
+  onOpenSongOptions: (song: Song) => void;
+}
+
+const LibrarySongRow: React.FC<LibrarySongRowProps> = React.memo(({
+  song,
+  isThisPlaying,
+  onPlayRow,
+  onToggleFavorite,
+  onOpenSongOptions,
+}) => {
+  return (
+    <div
+      className={`song-row-perf h-[70px] flex items-center gap-3 p-2.5 rounded-2xl border transition-colors group ${
+        isThisPlaying
+          ? 'bg-cyan-500/15 border-cyan-400/50'
+          : 'bg-slate-900/40 border-white/5 hover:border-white/15'
+      }`}
+    >
+      {/* Artwork */}
+      <div
+        onClick={() => onPlayRow(song)}
+        className="relative w-12 h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 bg-slate-950"
+      >
+        <img
+          src={song.artworkUrl || './pwa-192x192.png'}
+          alt={song.title}
+          loading="lazy"
+          decoding="async"
+          className="w-full h-full object-cover"
+        />
+        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+          <Play className="w-4 h-4 text-white" />
+        </div>
+      </div>
+
+      {/* Info */}
+      <div
+        onClick={() => onPlayRow(song)}
+        className="flex-1 min-w-0 cursor-pointer"
+      >
+        <div className="flex items-center gap-2">
+          <h4 className="text-xs font-bold text-white truncate group-hover:text-cyan-300">
+            {song.title}
+          </h4>
+
+          {song.isCloud ? (
+            song.hasStoredBlob ? (
+              <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-semibold font-mono flex items-center gap-0.5" title="Stored in JTEC Cloud & Cached Offline">
+                <Cloud className="w-2.5 h-2.5" />
+                <span>CLOUD</span>
+                <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 ml-0.5" />
+              </span>
+            ) : (
+              <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded-md bg-purple-500/15 border border-purple-500/30 text-purple-300 font-semibold font-mono flex items-center gap-0.5" title="Stored in JTEC Cloud (Streamable)">
+                <Cloud className="w-2.5 h-2.5" />
+                <span>CLOUD</span>
+              </span>
+            )
+          ) : (
+            <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded-md bg-slate-800/80 border border-white/10 text-slate-400 font-semibold font-mono flex items-center gap-0.5" title="Local device storage only">
+              <HardDrive className="w-2.5 h-2.5" />
+              <span>LOCAL</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] text-slate-400 truncate mt-0.5">
+          <span className="truncate">{song.artist}</span>
+          <span>•</span>
+          <span className="font-mono">{formatDuration(song.duration)}</span>
+        </div>
+      </div>
+
+      {/* Favorite */}
+      <button
+        type="button"
+        onClick={() => onToggleFavorite(song)}
+        aria-label="Toggle favorite"
+        className="p-2 text-slate-400 hover:text-pink-500 transition-colors cursor-pointer"
+      >
+        <Heart className={`w-4 h-4 ${song.isFavorite ? 'fill-pink-500 text-pink-500' : ''}`} />
+      </button>
+
+      {/* Options */}
+      <button
+        type="button"
+        onClick={() => onOpenSongOptions(song)}
+        aria-label="Track options"
+        className="p-2 text-slate-400 hover:text-white transition-colors cursor-pointer"
+      >
+        <MoreVertical className="w-4 h-4" />
+      </button>
+    </div>
+  );
+});
+
+export const LibraryScreen: React.FC<LibraryScreenProps> = React.memo(({
   songs,
   playlists,
   recentlyPlayed,
@@ -36,6 +149,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onOpenCloud,
   onOpenCreatePlaylist,
   onSelectPlaylist,
+  isActive = true,
 }) => {
   const [activeTab, setActiveTab] = useState<LibraryTab>(() => {
     const s = PersistentSettingsService.getSortViewSettingsSync();
@@ -52,81 +166,200 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
 
-  const formatDuration = (seconds: number) => {
-    if (!seconds) return '0:00';
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-  };
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const [scrollMetrics, setScrollMetrics] = useState<{ scrollOffset: number; viewportHeight: number }>({
+    scrollOffset: 0,
+    viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 800,
+  });
 
-  // Ensure library strictly shows only songs with confirmed local storage blobs
-  const validSongs = useMemo(() => songs.filter((s) => s.hasStoredBlob), [songs]);
+  // Single-pass aggregation of valid songs, counts, favorites, artists, and albums
+  const libraryData = useMemo(() => {
+    const validSongs: Song[] = [];
+    const cloudSongs: Song[] = [];
+    const localSongs: Song[] = [];
+    const favoriteSongs: Song[] = [];
+    const artistsMap = new Map<string, Song[]>();
+    const albumsMap = new Map<string, { songs: Song[]; artist: string; artworkUrl?: string }>();
 
-  const cloudSongsCount = useMemo(() => validSongs.filter((s) => s.isCloud).length, [validSongs]);
-  const localOnlyCount = useMemo(() => validSongs.filter((s) => !s.isCloud).length, [validSongs]);
-
-  // Grouping for Artists
-  const artistsMap = useMemo(() => {
-    const map = new Map<string, Song[]>();
-    validSongs.forEach((s) => {
-      const list = map.get(s.artist) || [];
-      list.push(s);
-      map.set(s.artist, list);
-    });
-    return map;
-  }, [validSongs]);
-
-  // Grouping for Albums
-  const albumsMap = useMemo(() => {
-    const map = new Map<string, { songs: Song[]; artist: string; artworkUrl?: string }>();
-    validSongs.forEach((s) => {
-      const alb = s.album || 'Unknown Album';
-      const existing = map.get(alb);
-      if (existing) {
-        existing.songs.push(s);
+    for (let i = 0; i < songs.length; i++) {
+      const s = songs[i];
+      if (!s.hasStoredBlob) continue;
+      validSongs.push(s);
+      if (s.isCloud) {
+        cloudSongs.push(s);
       } else {
-        map.set(alb, { songs: [s], artist: s.artist, artworkUrl: s.artworkUrl });
+        localSongs.push(s);
       }
-    });
-    return map;
-  }, [validSongs]);
+      if (s.isFavorite) {
+        favoriteSongs.push(s);
+      }
+
+      const artistList = artistsMap.get(s.artist);
+      if (artistList) {
+        artistList.push(s);
+      } else {
+        artistsMap.set(s.artist, [s]);
+      }
+
+      const alb = s.album || 'Unknown Album';
+      const existingAlb = albumsMap.get(alb);
+      if (existingAlb) {
+        existingAlb.songs.push(s);
+      } else {
+        albumsMap.set(alb, { songs: [s], artist: s.artist, artworkUrl: s.artworkUrl });
+      }
+    }
+
+    return {
+      validSongs,
+      cloudSongs,
+      localSongs,
+      favoriteSongs,
+      artistsMap,
+      albumsMap,
+    };
+  }, [songs]);
+
+  const recentValidSongs = useMemo(
+    () => recentlyPlayed.filter((s) => s.hasStoredBlob),
+    [recentlyPlayed]
+  );
 
   // Filtered & Sorted Songs
   const displayedSongs = useMemo(() => {
-    let list: Song[] = [];
+    let source: Song[] = [];
 
     if (activeTab === 'all') {
-      list = [...validSongs];
+      source = libraryData.validSongs;
     } else if (activeTab === 'cloud') {
-      list = validSongs.filter((s) => s.isCloud);
+      source = libraryData.cloudSongs;
     } else if (activeTab === 'local') {
-      list = validSongs.filter((s) => !s.isCloud);
+      source = libraryData.localSongs;
     } else if (activeTab === 'favorites') {
-      list = validSongs.filter((s) => s.isFavorite);
+      source = libraryData.favoriteSongs;
     } else if (activeTab === 'recent') {
-      list = [...recentlyPlayed].filter((s) => s.hasStoredBlob);
+      source = recentValidSongs;
     } else if (activeTab === 'artists' && selectedArtist) {
-      list = artistsMap.get(selectedArtist) || [];
+      source = libraryData.artistsMap.get(selectedArtist) || [];
     } else if (activeTab === 'albums' && selectedAlbum) {
-      list = albumsMap.get(selectedAlbum)?.songs || [];
+      source = libraryData.albumsMap.get(selectedAlbum)?.songs || [];
     }
 
-    return list.sort((a, b) => {
-      let comparison = 0;
-      if (sortField === 'title') {
-        comparison = a.title.localeCompare(b.title);
-      } else if (sortField === 'artist') {
-        comparison = a.artist.localeCompare(b.artist);
-      } else if (sortField === 'album') {
-        comparison = (a.album || '').localeCompare(b.album || '');
-      } else if (sortField === 'duration') {
-        comparison = a.duration - b.duration;
-      } else {
-        comparison = a.dateAdded - b.dateAdded;
-      }
-      return sortAsc ? comparison : -comparison;
+    if (source.length === 0) return [];
+    const copy = [...source];
+
+    if (sortField === 'title' || sortField === 'artist' || sortField === 'album') {
+      const keyed = copy.map((song) => ({
+        song,
+        key:
+          sortField === 'title'
+            ? song.title
+            : sortField === 'artist'
+            ? song.artist
+            : song.album || '',
+      }));
+      keyed.sort((a, b) => {
+        const cmp = a.key.localeCompare(b.key);
+        return sortAsc ? cmp : -cmp;
+      });
+      return keyed.map((k) => k.song);
+    }
+
+    return copy.sort((a, b) => {
+      const cmp =
+        sortField === 'duration' ? a.duration - b.duration : a.dateAdded - b.dateAdded;
+      return sortAsc ? cmp : -cmp;
     });
-  }, [validSongs, activeTab, sortField, sortAsc, selectedArtist, selectedAlbum, artistsMap, albumsMap, recentlyPlayed]);
+  }, [
+    libraryData,
+    activeTab,
+    sortField,
+    sortAsc,
+    selectedArtist,
+    selectedAlbum,
+    recentValidSongs,
+  ]);
+
+  const displayedSongsRef = useRef(displayedSongs);
+  displayedSongsRef.current = displayedSongs;
+  const onPlaySongRef = useRef(onPlaySong);
+  onPlaySongRef.current = onPlaySong;
+
+  const handlePlayRow = useCallback((song: Song) => {
+    onPlaySongRef.current(song, displayedSongsRef.current);
+  }, []);
+
+  const isSongListVisible =
+    activeTab === 'all' ||
+    activeTab === 'cloud' ||
+    activeTab === 'local' ||
+    activeTab === 'favorites' ||
+    activeTab === 'recent' ||
+    Boolean(selectedArtist) ||
+    Boolean(selectedAlbum);
+
+  // Measure main scroll container passively (rAF-coalesced) when active & list > 60
+  useEffect(() => {
+    if (!isActive || !isSongListVisible || displayedSongs.length <= 60) return;
+
+    const scrollParent = rootRef.current?.closest('main');
+    if (!scrollParent) return;
+
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const listEl = listContainerRef.current;
+      if (!listEl) return;
+      const mainRect = scrollParent.getBoundingClientRect();
+      const listRect = listEl.getBoundingClientRect();
+      const scrollOffset = Math.max(0, mainRect.top - listRect.top);
+      const viewportHeight = scrollParent.clientHeight || window.innerHeight || 800;
+
+      setScrollMetrics((prev) => {
+        if (
+          Math.abs(prev.scrollOffset - scrollOffset) < LIBRARY_ROW_STRIDE &&
+          Math.abs(prev.viewportHeight - viewportHeight) < 32
+        ) {
+          return prev;
+        }
+        return { scrollOffset, viewportHeight };
+      });
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(measure);
+    };
+
+    measure();
+    scrollParent.addEventListener('scroll', scheduleMeasure, { passive: true });
+    window.addEventListener('resize', scheduleMeasure, { passive: true });
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      scrollParent.removeEventListener('scroll', scheduleMeasure);
+      window.removeEventListener('resize', scheduleMeasure);
+    };
+  }, [isActive, isSongListVisible, displayedSongs.length]);
+
+  const virtualRange = useMemo(
+    () =>
+      computeVirtualWindow({
+        itemCount: displayedSongs.length,
+        scrollOffset: scrollMetrics.scrollOffset,
+        viewportHeight: scrollMetrics.viewportHeight,
+        itemStride: LIBRARY_ROW_STRIDE,
+        overscan: 10,
+        virtualizeThreshold: 60,
+      }),
+    [displayedSongs.length, scrollMetrics.scrollOffset, scrollMetrics.viewportHeight]
+  );
+
+  const visibleSongs = useMemo(
+    () => displayedSongs.slice(virtualRange.startIndex, virtualRange.endIndex),
+    [displayedSongs, virtualRange.startIndex, virtualRange.endIndex]
+  );
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -140,19 +373,21 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     }
   };
 
+  const activePlayingSongId = isPlaying ? currentSong?.id : null;
+
   return (
-    <div className="space-y-4 pb-36 px-4 sm:px-6 pt-3 max-w-3xl mx-auto w-full min-w-0">
+    <div ref={rootRef} className="space-y-4 pb-36 px-4 sm:px-6 pt-3 max-w-3xl mx-auto w-full min-w-0">
       {/* Category Tabs */}
       <div className="flex gap-2 overflow-x-auto pb-2 no-scrollbar">
         {[
-          { id: 'all', label: 'All Songs', count: validSongs.length },
-          { id: 'cloud', label: 'Downloaded', count: cloudSongsCount },
-          { id: 'local', label: 'Imported', count: localOnlyCount },
-          { id: 'artists', label: 'Artists', count: artistsMap.size },
-          { id: 'albums', label: 'Albums', count: albumsMap.size },
+          { id: 'all', label: 'All Songs', count: libraryData.validSongs.length },
+          { id: 'cloud', label: 'Downloaded', count: libraryData.cloudSongs.length },
+          { id: 'local', label: 'Imported', count: libraryData.localSongs.length },
+          { id: 'artists', label: 'Artists', count: libraryData.artistsMap.size },
+          { id: 'albums', label: 'Albums', count: libraryData.albumsMap.size },
           { id: 'playlists', label: 'Playlists', count: playlists.length },
-          { id: 'favorites', label: 'Favorites', count: validSongs.filter((s) => s.isFavorite).length },
-          { id: 'recent', label: 'Recently Played', count: recentlyPlayed.filter((s) => s.hasStoredBlob).length },
+          { id: 'favorites', label: 'Favorites', count: libraryData.favoriteSongs.length },
+          { id: 'recent', label: 'Recently Played', count: recentValidSongs.length },
         ].map((tab) => (
           <button
             key={tab.id}
@@ -175,7 +410,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       </div>
 
       {/* Action / Sorting Bar (For Song list views) */}
-      {(activeTab === 'all' || activeTab === 'cloud' || activeTab === 'local' || activeTab === 'favorites' || activeTab === 'recent' || selectedArtist || selectedAlbum) && (
+      {isSongListVisible && (
         <div className="flex items-center justify-between gap-2 p-2.5 rounded-2xl bg-slate-900/40 border border-white/5 text-xs">
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar text-slate-400">
             <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-500 mr-1">
@@ -225,13 +460,13 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       {/* ARTISTS GRID */}
       {activeTab === 'artists' && !selectedArtist && (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-          {Array.from(artistsMap.entries()).map(([artist, artistSongs]) => (
+          {Array.from(libraryData.artistsMap.entries()).map(([artist, artistSongs]) => (
             <div
               key={artist}
               onClick={() => setSelectedArtist(artist)}
-              className="p-4 rounded-2xl bg-slate-900/50 border border-white/5 hover:border-cyan-500/30 cursor-pointer text-center space-y-2 group transition"
+              className="p-4 rounded-2xl bg-slate-900/50 border border-white/5 hover:border-cyan-500/30 cursor-pointer text-center space-y-2 group transition-colors"
             >
-              <div className="w-16 h-16 mx-auto rounded-full bg-gradient-to-tr from-cyan-500/30 to-purple-600/30 border border-cyan-500/40 flex items-center justify-center text-cyan-300 shadow-md group-hover:scale-105 transition">
+              <div className="w-16 h-16 mx-auto rounded-full bg-gradient-to-tr from-cyan-500/30 to-purple-600/30 border border-cyan-500/40 flex items-center justify-center text-cyan-300 shadow-md group-hover:scale-105 transition-transform">
                 <User className="w-8 h-8" />
               </div>
               <div>
@@ -248,17 +483,19 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       {/* ALBUMS GRID */}
       {activeTab === 'albums' && !selectedAlbum && (
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          {Array.from(albumsMap.entries()).map(([album, data]) => (
+          {Array.from(libraryData.albumsMap.entries()).map(([album, data]) => (
             <div
               key={album}
               onClick={() => setSelectedAlbum(album)}
-              className="p-3 rounded-2xl bg-slate-900/50 border border-white/5 hover:border-cyan-500/30 cursor-pointer transition group space-y-2"
+              className="p-3 rounded-2xl bg-slate-900/50 border border-white/5 hover:border-cyan-500/30 cursor-pointer transition-colors group space-y-2"
             >
               <div className="relative aspect-square rounded-xl overflow-hidden bg-slate-950">
                 <img
                   src={data.artworkUrl || './pwa-192x192.png'}
                   alt={album}
-                  className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                 />
               </div>
               <div>
@@ -289,7 +526,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               <div
                 key={pl.id}
                 onClick={() => onSelectPlaylist(pl)}
-                className="flex items-center gap-3 p-3 rounded-2xl bg-slate-900/60 border border-white/5 hover:border-cyan-500/30 cursor-pointer transition"
+                className="flex items-center gap-3 p-3 rounded-2xl bg-slate-900/60 border border-white/5 hover:border-cyan-500/30 cursor-pointer transition-colors"
               >
                 <div className={`w-12 h-12 rounded-xl bg-gradient-to-tr ${pl.coverGradient || 'from-cyan-500 to-purple-600'} flex items-center justify-center text-white shadow-md shrink-0`}>
                   <Disc className="w-6 h-6" />
@@ -304,9 +541,20 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </div>
       )}
 
-      {/* SONGS LIST */}
-      {(activeTab === 'all' || activeTab === 'cloud' || activeTab === 'local' || activeTab === 'favorites' || activeTab === 'recent' || selectedArtist || selectedAlbum) && (
-        <div className="space-y-2">
+      {/* SONGS LIST (Window-virtualized above 60 tracks + memoized rows + lazy async artwork) */}
+      {isSongListVisible && (
+        <div
+          ref={listContainerRef}
+          className="space-y-2"
+          style={
+            displayedSongs.length > 60
+              ? {
+                  paddingTop: `${virtualRange.paddingTop}px`,
+                  paddingBottom: `${virtualRange.paddingBottom}px`,
+                }
+              : undefined
+          }
+        >
           {displayedSongs.length === 0 ? (
             <div className="text-center py-12 space-y-3 text-slate-400">
               <Music className="w-10 h-10 mx-auto text-slate-600" />
@@ -337,92 +585,19 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               </div>
             </div>
           ) : (
-            displayedSongs.map((song) => {
-              const isThisPlaying = currentSong?.id === song.id && isPlaying;
-              return (
-                <div
-                  key={song.id}
-                  className={`flex items-center gap-3 p-2.5 rounded-2xl border transition group ${
-                    isThisPlaying
-                      ? 'bg-cyan-500/15 border-cyan-400/50'
-                      : 'bg-slate-900/40 border-white/5 hover:border-white/15'
-                  }`}
-                >
-                  {/* Artwork */}
-                  <div
-                    onClick={() => onPlaySong(song, displayedSongs)}
-                    className="relative w-12 h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 bg-slate-950"
-                  >
-                    <img
-                      src={song.artworkUrl || './pwa-192x192.png'}
-                      alt={song.title}
-                      className="w-full h-full object-cover"
-                    />
-                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
-                      <Play className="w-4 h-4 text-white" />
-                    </div>
-                  </div>
-
-                  {/* Info */}
-                  <div
-                    onClick={() => onPlaySong(song, displayedSongs)}
-                    className="flex-1 min-w-0 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2">
-                      <h4 className="text-xs font-bold text-white truncate group-hover:text-cyan-300">
-                        {song.title}
-                      </h4>
-
-                      {/* Explicit Distinction: CLOUD MUSIC vs LOCAL MUSIC */}
-                      {song.isCloud ? (
-                        song.hasStoredBlob ? (
-                          <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-semibold font-mono flex items-center gap-0.5" title="Stored in JTEC Cloud & Cached Offline">
-                            <Cloud className="w-2.5 h-2.5" />
-                            <span>CLOUD</span>
-                            <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 ml-0.5" />
-                          </span>
-                        ) : (
-                          <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded-md bg-purple-500/15 border border-purple-500/30 text-purple-300 font-semibold font-mono flex items-center gap-0.5" title="Stored in JTEC Cloud (Streamable)">
-                            <Cloud className="w-2.5 h-2.5" />
-                            <span>CLOUD</span>
-                          </span>
-                        )
-                      ) : (
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.2 rounded-md bg-slate-800/80 border border-white/10 text-slate-400 font-semibold font-mono flex items-center gap-0.5" title="Local device storage only">
-                          <HardDrive className="w-2.5 h-2.5" />
-                          <span>LOCAL</span>
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 text-[11px] text-slate-400 truncate mt-0.5">
-                      <span className="truncate">{song.artist}</span>
-                      <span>•</span>
-                      <span className="font-mono">{formatDuration(song.duration)}</span>
-                    </div>
-                  </div>
-
-                  {/* Favorite */}
-                  <button
-                    onClick={() => onToggleFavorite(song)}
-                    className="p-2 text-slate-400 hover:text-pink-500 transition"
-                  >
-                    <Heart className={`w-4 h-4 ${song.isFavorite ? 'fill-pink-500 text-pink-500' : ''}`} />
-                  </button>
-
-                  {/* Options */}
-                  <button
-                    onClick={() => onOpenSongOptions(song)}
-                    className="p-2 text-slate-400 hover:text-white"
-                  >
-                    <MoreVertical className="w-4 h-4" />
-                  </button>
-                </div>
-              );
-            })
+            visibleSongs.map((song) => (
+              <LibrarySongRow
+                key={song.id}
+                song={song}
+                isThisPlaying={activePlayingSongId === song.id}
+                onPlayRow={handlePlayRow}
+                onToggleFavorite={onToggleFavorite}
+                onOpenSongOptions={onOpenSongOptions}
+              />
+            ))
           )}
         </div>
       )}
     </div>
   );
-};
+});

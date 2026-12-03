@@ -523,7 +523,7 @@ export const JamendoCatalogView: React.FC<JamendoCatalogViewProps> = ({
               <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full border bg-gradient-to-r from-cyan-500/20 to-purple-500/20 text-cyan-300 border-cyan-500/40 shadow-sm">
                 Free & Legal
               </span>
-              <span className="text-[11px] font-semibold text-slate-300 bg-black/40 backdrop-blur-md px-2.5 py-0.5 rounded-full border border-white/10">
+              <span className="text-[11px] font-semibold text-slate-300 bg-slate-950/80 px-2.5 py-0.5 rounded-full border border-white/10">
                 Jamendo v3.0
               </span>
             </div>
@@ -539,7 +539,7 @@ export const JamendoCatalogView: React.FC<JamendoCatalogViewProps> = ({
             href={JAMENDO_WEBSITE_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-xs text-cyan-300 hover:text-white bg-slate-900/80 hover:bg-slate-800 backdrop-blur-md px-3 py-1.5 rounded-xl border border-cyan-500/30 shrink-0 self-start sm:self-end transition hover:scale-105"
+            className="inline-flex items-center gap-1.5 text-xs text-cyan-300 hover:text-white bg-slate-900/90 hover:bg-slate-800 px-3 py-1.5 rounded-xl border border-cyan-500/30 shrink-0 self-start sm:self-end transition hover:scale-105"
           >
             <span>Visit Jamendo</span>
             <ExternalLink className="w-3.5 h-3.5" />
@@ -965,7 +965,7 @@ export const JamendoCatalogView: React.FC<JamendoCatalogViewProps> = ({
       {/* In-Card Mini Preview Player: App palette with cyan gradient seekable progress bar */}
       {previewTrack && (
         <div className="fixed bottom-20 left-4 right-4 max-w-xl mx-auto z-40 animate-in slide-in-from-bottom duration-200">
-          <div className="rounded-2xl bg-[#0c122c]/95 border border-cyan-500/30 p-3 shadow-2xl shadow-black/80 backdrop-blur-md">
+          <div className="rounded-2xl bg-[#0c122c]/95 border border-cyan-500/30 p-3 shadow-2xl shadow-black/80">
             {/* Seekable progress bar in app gradient */}
             <div
               ref={progressBarRef}
@@ -1040,7 +1040,7 @@ export const JamendoCatalogView: React.FC<JamendoCatalogViewProps> = ({
 
       {/* Mobile Data Download Confirmation Prompt */}
       {showMobilePrompt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in">
           <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-cyan-500/30 p-5 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3 text-cyan-400">
               <Wifi className="w-5 h-5" />

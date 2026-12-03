@@ -1,20 +1,116 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useEffect, useCallback, useSyncExternalStore } from 'react';
 import { SleepTimerState } from '../types/music';
 import { audioEngine } from '../services/audioEngine';
 
-export function useSleepTimer(onTimerEnd?: () => void) {
-  const [timerState, setTimerState] = useState<SleepTimerState>({
-    isActive: false,
-    totalDurationMinutes: 0,
-    endTime: null,
-    remainingSeconds: 0,
-    isFading: false,
-  });
+const IDLE_SLEEP_TIMER_STATE: SleepTimerState = {
+  isActive: false,
+  totalDurationMinutes: 0,
+  endTime: null,
+  remainingSeconds: 0,
+  isFading: false,
+};
 
-  const stateRef = useRef(timerState);
-  stateRef.current = timerState;
+type Listener = () => void;
 
-  const startTimer = useCallback((minutes: number) => {
+class SleepTimerStore {
+  private state: SleepTimerState = IDLE_SLEEP_TIMER_STATE;
+  private listeners = new Set<Listener>();
+  private intervalId: ReturnType<typeof setInterval> | null = null;
+  private onEndCallbacks = new Set<() => void>();
+
+  getSnapshot = (): SleepTimerState => {
+    return this.state;
+  };
+
+  subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  registerOnEnd(callback?: () => void): () => void {
+    if (!callback) return () => {};
+    this.onEndCallbacks.add(callback);
+    return () => {
+      this.onEndCallbacks.delete(callback);
+    };
+  }
+
+  private emit() {
+    this.listeners.forEach((listener) => {
+      try {
+        listener();
+      } catch {
+        // ignore listener errors
+      }
+    });
+  }
+
+  private stopTicker() {
+    if (this.intervalId !== null) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+  }
+
+  private ensureTicker() {
+    if (this.intervalId !== null) return;
+    this.intervalId = setInterval(() => {
+      this.tick();
+    }, 1000);
+  }
+
+  tick(now: number = Date.now()) {
+    const currentEnd = this.state.endTime;
+    if (!this.state.isActive || !currentEnd) {
+      this.stopTicker();
+      return;
+    }
+
+    const diffSecs = Math.max(0, Math.round((currentEnd - now) / 1000));
+
+    if (diffSecs === 0) {
+      audioEngine.pause();
+      audioEngine.resetFadeMultiplier();
+      this.stopTicker();
+      this.state = IDLE_SLEEP_TIMER_STATE;
+      this.emit();
+      this.onEndCallbacks.forEach((cb) => {
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      });
+      return;
+    }
+
+    if (diffSecs <= 30) {
+      const fadeRatio = Math.max(0, diffSecs / 30);
+      audioEngine.setFadeMultiplier(fadeRatio);
+      if (this.state.remainingSeconds !== diffSecs || !this.state.isFading) {
+        this.state = {
+          ...this.state,
+          remainingSeconds: diffSecs,
+          isFading: true,
+        };
+        this.emit();
+      }
+      return;
+    }
+
+    if (this.state.remainingSeconds !== diffSecs || this.state.isFading) {
+      this.state = {
+        ...this.state,
+        remainingSeconds: diffSecs,
+        isFading: false,
+      };
+      this.emit();
+    }
+  }
+
+  start = (minutes: number) => {
     if (minutes <= 0) return;
     const now = Date.now();
     const durationMs = minutes * 60 * 1000;
@@ -22,91 +118,84 @@ export function useSleepTimer(onTimerEnd?: () => void) {
     const totalSecs = Math.round(durationMs / 1000);
 
     audioEngine.resetFadeMultiplier();
-
-    setTimerState({
+    this.state = {
       isActive: true,
       totalDurationMinutes: minutes,
       endTime: end,
       remainingSeconds: totalSecs,
       isFading: false,
-    });
+    };
+    this.ensureTicker();
+    this.emit();
+  };
+
+  cancel = () => {
+    audioEngine.resetFadeMultiplier();
+    this.stopTicker();
+    if (!this.state.isActive && this.state.remainingSeconds === 0) return;
+    this.state = IDLE_SLEEP_TIMER_STATE;
+    this.emit();
+  };
+
+  extend = (additionalMinutes = 5) => {
+    if (!this.state.isActive || !this.state.endTime) return;
+    const newEndTime = this.state.endTime + additionalMinutes * 60 * 1000;
+    const remaining = Math.max(0, Math.round((newEndTime - Date.now()) / 1000));
+
+    if (remaining > 30) {
+      audioEngine.resetFadeMultiplier();
+    }
+
+    this.state = {
+      ...this.state,
+      totalDurationMinutes: this.state.totalDurationMinutes + additionalMinutes,
+      endTime: newEndTime,
+      remainingSeconds: remaining,
+      isFading: remaining <= 30,
+    };
+    this.ensureTicker();
+    this.emit();
+  };
+}
+
+export const sleepTimerStore = new SleepTimerStore();
+
+export const startSleepTimer = sleepTimerStore.start;
+export const cancelSleepTimer = sleepTimerStore.cancel;
+export const extendSleepTimer = sleepTimerStore.extend;
+
+export function useSleepTimerState(): SleepTimerState {
+  return useSyncExternalStore(
+    sleepTimerStore.subscribe,
+    sleepTimerStore.getSnapshot,
+    sleepTimerStore.getSnapshot
+  );
+}
+
+/**
+ * Isolated sleep timer hook backed by module-level sleepTimerStore.
+ * Components needing controls without 1Hz re-renders can call
+ * startSleepTimer / cancelSleepTimer / extendSleepTimer directly, while
+ * countdown UI subscribes via useSleepTimerState().
+ */
+export function useSleepTimer(onTimerEnd?: () => void) {
+  const timerState = useSleepTimerState();
+
+  useEffect(() => {
+    return sleepTimerStore.registerOnEnd(onTimerEnd);
+  }, [onTimerEnd]);
+
+  const startTimer = useCallback((minutes: number) => {
+    sleepTimerStore.start(minutes);
   }, []);
 
   const cancelTimer = useCallback(() => {
-    audioEngine.resetFadeMultiplier();
-    setTimerState({
-      isActive: false,
-      totalDurationMinutes: 0,
-      endTime: null,
-      remainingSeconds: 0,
-      isFading: false,
-    });
+    sleepTimerStore.cancel();
   }, []);
 
   const extendTimer = useCallback((additionalMinutes = 5) => {
-    setTimerState((prev) => {
-      if (!prev.isActive || !prev.endTime) return prev;
-      const newEndTime = prev.endTime + additionalMinutes * 60 * 1000;
-      const now = Date.now();
-      const remaining = Math.max(0, Math.round((newEndTime - now) / 1000));
-
-      if (remaining > 30) {
-        audioEngine.resetFadeMultiplier();
-      }
-
-      return {
-        ...prev,
-        totalDurationMinutes: prev.totalDurationMinutes + additionalMinutes,
-        endTime: newEndTime,
-        remainingSeconds: remaining,
-        isFading: remaining <= 30,
-      };
-    });
+    sleepTimerStore.extend(additionalMinutes);
   }, []);
-
-  // Tick interval every second
-  useEffect(() => {
-    if (!timerState.isActive || !timerState.endTime) return;
-
-    const interval = setInterval(() => {
-      const now = Date.now();
-      const currentEnd = stateRef.current.endTime;
-      if (!currentEnd) return;
-
-      const diffSecs = Math.max(0, Math.round((currentEnd - now) / 1000));
-
-      if (diffSecs === 0) {
-        // Timer expired: cleanly pause playback and reset fade multiplier
-        audioEngine.pause();
-        audioEngine.resetFadeMultiplier();
-        setTimerState({
-          isActive: false,
-          totalDurationMinutes: 0,
-          endTime: null,
-          remainingSeconds: 0,
-          isFading: false,
-        });
-        if (onTimerEnd) onTimerEnd();
-      } else if (diffSecs <= 30) {
-        // Last 30 seconds: gentle volume fade-out
-        const fadeRatio = Math.max(0, diffSecs / 30);
-        audioEngine.setFadeMultiplier(fadeRatio);
-        setTimerState((prev) => ({
-          ...prev,
-          remainingSeconds: diffSecs,
-          isFading: true,
-        }));
-      } else {
-        setTimerState((prev) => ({
-          ...prev,
-          remainingSeconds: diffSecs,
-          isFading: false,
-        }));
-      }
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [timerState.isActive, timerState.endTime, onTimerEnd]);
 
   return {
     timerState,

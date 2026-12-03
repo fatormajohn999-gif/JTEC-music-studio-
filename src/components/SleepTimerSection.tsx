@@ -1,24 +1,32 @@
 import React, { useState } from 'react';
 import { Moon, Clock, Plus, X, VolumeX } from 'lucide-react';
 import { SleepTimerState } from '../types/music';
+import {
+  useSleepTimerState,
+  startSleepTimer,
+  cancelSleepTimer,
+  extendSleepTimer,
+} from '../hooks/useSleepTimer';
 
 interface SleepTimerSectionProps {
-  timerState: SleepTimerState;
-  onStart: (minutes: number) => void;
-  onCancel: () => void;
-  onExtend: (minutes?: number) => void;
+  timerState?: SleepTimerState;
+  onStart?: (minutes: number) => void;
+  onCancel?: () => void;
+  onExtend?: (minutes?: number) => void;
   compact?: boolean;
 }
 
 const PRESET_DURATIONS = [15, 30, 45, 60];
 
-export const SleepTimerSection: React.FC<SleepTimerSectionProps> = ({
-  timerState,
-  onStart,
-  onCancel,
-  onExtend,
+export const SleepTimerSection: React.FC<SleepTimerSectionProps> = React.memo(({
+  timerState: propTimerState,
+  onStart = startSleepTimer,
+  onCancel = cancelSleepTimer,
+  onExtend = extendSleepTimer,
   compact = false,
 }) => {
+  const storeTimerState = useSleepTimerState();
+  const timerState = propTimerState ?? storeTimerState;
   const [showCustomInput, setShowCustomInput] = useState(false);
   const [customMinutes, setCustomMinutes] = useState('20');
 
@@ -46,7 +54,7 @@ export const SleepTimerSection: React.FC<SleepTimerSectionProps> = ({
   const progressPercent = Math.max(0, Math.min(100, (1 - timerState.remainingSeconds / totalSeconds) * 100));
 
   return (
-    <div className={`rounded-2xl border bg-slate-900/60 border-white/10 transition-all ${compact ? 'p-3.5 space-y-3' : 'p-4 sm:p-5 space-y-3.5'}`}>
+    <div className={`rounded-2xl border bg-slate-900/60 border-white/10 transition-colors ${compact ? 'p-3.5 space-y-3' : 'p-4 sm:p-5 space-y-3.5'}`}>
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2.5">
@@ -74,7 +82,7 @@ export const SleepTimerSection: React.FC<SleepTimerSectionProps> = ({
           {/* Progress Bar */}
           <div className="w-full bg-slate-950/60 rounded-full h-1.5 overflow-hidden border border-white/5">
             <div
-              className={`h-full transition-all duration-500 ${
+              className={`h-full transition-[width] duration-500 ${
                 timerState.isFading
                   ? 'bg-gradient-to-r from-amber-400 to-rose-400'
                   : 'bg-gradient-to-r from-cyan-400 via-purple-500 to-pink-500'
@@ -176,4 +184,4 @@ export const SleepTimerSection: React.FC<SleepTimerSectionProps> = ({
       )}
     </div>
   );
-};
+});

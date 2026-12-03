@@ -18,7 +18,7 @@ export const PWAUpdateBanner: React.FC<PWAUpdateBannerProps> = ({
         hasMiniPlayer ? 'bottom-32 sm:bottom-36' : 'bottom-20 sm:bottom-24'
       } left-0 right-0 z-40 px-3 max-w-sm mx-auto pointer-events-none transition-all duration-300 animate-in fade-in slide-in-from-bottom-4`}
     >
-      <div className="pointer-events-auto flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl bg-slate-900/95 border border-cyan-500/50 shadow-2xl shadow-cyan-950/90 backdrop-blur-xl">
+      <div className="pointer-events-auto flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl bg-slate-900/95 border border-cyan-500/50 shadow-2xl shadow-cyan-950/90">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="relative flex h-2 w-2 shrink-0">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75"></span>

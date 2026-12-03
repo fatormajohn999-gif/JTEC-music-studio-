@@ -28,7 +28,7 @@ export const SongDetailsModal: React.FC<SongDetailsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in duration-200">
       <div 
         className="w-full max-w-sm rounded-3xl bg-[#090d22] border border-cyan-500/30 p-6 shadow-2xl relative overflow-hidden"
         onClick={(e) => e.stopPropagation()}

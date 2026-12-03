@@ -8,7 +8,7 @@ interface NavbarProps {
   onSelectTab: (tab: NavTab) => void;
 }
 
-export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
+export const Navbar: React.FC<NavbarProps> = React.memo(({ currentTab, onSelectTab }) => {
   const tabs: { id: NavTab; label: string; icon: React.FC<{ className?: string }> }[] = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'library', label: 'Library', icon: Library },
@@ -19,7 +19,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
 
   return (
     <nav
-      className="fixed bottom-0 left-0 right-0 z-30 glass-panel bg-[#060810]/95 backdrop-blur-xl border-t border-white/10 px-4 py-2"
+      className="fixed bottom-0 left-0 right-0 z-30 glass-panel bg-[#060810]/[0.97] border-t border-white/10 px-4 py-2"
       style={{
         paddingLeft: 'max(1rem, env(safe-area-inset-left, 0px))',
         paddingRight: 'max(1rem, env(safe-area-inset-right, 0px))',
@@ -56,4 +56,4 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
       </div>
     </nav>
   );
-};
+});

@@ -8,7 +8,7 @@ interface PartyBannerProps {
   onOpenPartyScreen: () => void;
 }
 
-export const PartyBanner: React.FC<PartyBannerProps> = ({ partyState, onOpenPartyScreen }) => {
+export const PartyBanner: React.FC<PartyBannerProps> = React.memo(({ partyState, onOpenPartyScreen }) => {
   if (!partyState.roomCode) return null;
 
   const handleClick = () => {
@@ -17,7 +17,7 @@ export const PartyBanner: React.FC<PartyBannerProps> = ({ partyState, onOpenPart
   };
 
   return (
-    <div className="w-full h-12 bg-slate-950/95 border-b border-cyan-500/30 px-3.5 flex items-center justify-between shadow-md backdrop-blur-md z-30 shrink-0">
+    <div className="w-full h-12 bg-slate-950/[0.97] border-b border-cyan-500/30 px-3.5 flex items-center justify-between shadow-md z-30 shrink-0">
       <button
         type="button"
         onClick={handleClick}
@@ -40,4 +40,4 @@ export const PartyBanner: React.FC<PartyBannerProps> = ({ partyState, onOpenPart
       </button>
     </div>
   );
-};
+});

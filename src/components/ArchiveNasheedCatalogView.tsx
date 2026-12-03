@@ -1061,7 +1061,7 @@ export const ArchiveNasheedCatalogView: React.FC<ArchiveNasheedCatalogViewProps>
           ITEM TRACKS MODAL / SHEET (For Multi-File Items)
          ========================================================================= */}
       {activeDetailItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-5 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-5 animate-in fade-in">
           <div className="w-full max-w-2xl max-h-[85vh] rounded-3xl bg-slate-900 border border-cyan-500/30 flex flex-col shadow-2xl overflow-hidden">
             {/* Modal Header */}
             <div className="p-4 sm:p-5 border-b border-white/10 flex items-start justify-between gap-3 bg-gradient-to-r from-cyan-950/30 via-slate-900 to-purple-950/20">
@@ -1245,7 +1245,7 @@ export const ArchiveNasheedCatalogView: React.FC<ArchiveNasheedCatalogViewProps>
          ========================================================================= */}
       {previewTrack && (
         <div className="fixed bottom-20 left-4 right-4 z-40 max-w-xl mx-auto animate-in slide-in-from-bottom-3 duration-200">
-          <div className="p-3 sm:p-3.5 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-cyan-500/40 shadow-2xl shadow-black/60 space-y-2">
+          <div className="p-3 sm:p-3.5 rounded-2xl bg-slate-900/95 border border-cyan-500/40 shadow-2xl shadow-black/60 space-y-2">
             {/* Seekable Progress Bar */}
             <div
               ref={progressBarRef}
@@ -1313,7 +1313,7 @@ export const ArchiveNasheedCatalogView: React.FC<ArchiveNasheedCatalogViewProps>
           LARGE FILE SIZE CONFIRMATION MODAL (> 40 MB)
          ========================================================================= */}
       {sizeConfirmData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in">
           <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-amber-500/40 p-5 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3 text-amber-400">
               <AlertTriangle className="w-5 h-5 shrink-0" />
@@ -1352,7 +1352,7 @@ export const ArchiveNasheedCatalogView: React.FC<ArchiveNasheedCatalogViewProps>
           FILE EXCEEDED 150 MB NOTICE
          ========================================================================= */}
       {sizeExceededMessage && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in">
           <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-rose-500/40 p-5 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3 text-rose-400">
               <AlertCircle className="w-5 h-5 shrink-0" />
@@ -1376,7 +1376,7 @@ export const ArchiveNasheedCatalogView: React.FC<ArchiveNasheedCatalogViewProps>
           MOBILE DATA PROMPT
          ========================================================================= */}
       {showMobilePrompt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in">
           <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-cyan-500/30 p-5 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3 text-cyan-400">
               <Wifi className="w-5 h-5" />

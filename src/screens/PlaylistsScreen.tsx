@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Disc, Plus, Play, Trash2, Edit2, Music, MoreVertical, Heart, X, Check, ArrowUp, ArrowDown 
 } from 'lucide-react';
@@ -25,7 +25,7 @@ interface PlaylistsScreenProps {
   onOpenSongOptions: (song: Song) => void;
 }
 
-export const PlaylistsScreen: React.FC<PlaylistsScreenProps> = ({
+export const PlaylistsScreen: React.FC<PlaylistsScreenProps> = React.memo(({
   playlists,
   songs,
   currentSong,
@@ -70,13 +70,28 @@ export const PlaylistsScreen: React.FC<PlaylistsScreenProps> = ({
     }
   }, [selectedPlaylistId]);
 
-  const selectedPlaylist = playlists.find((p) => p.id === selectedPlaylistId);
+  const songById = useMemo(() => {
+    const map = new Map<string, Song>();
+    for (let i = 0; i < songs.length; i++) {
+      map.set(songs[i].id, songs[i]);
+    }
+    return map;
+  }, [songs]);
 
-  const playlistSongs = selectedPlaylist
-    ? selectedPlaylist.songIds
-        .map((id) => songs.find((s) => s.id === id))
-        .filter((s): s is Song => Boolean(s))
-    : [];
+  const selectedPlaylist = useMemo(
+    () => playlists.find((p) => p.id === selectedPlaylistId),
+    [playlists, selectedPlaylistId]
+  );
+
+  const playlistSongs = useMemo(() => {
+    if (!selectedPlaylist) return [];
+    const list: Song[] = [];
+    for (const id of selectedPlaylist.songIds) {
+      const s = songById.get(id);
+      if (s) list.push(s);
+    }
+    return list;
+  }, [selectedPlaylist, songById]);
 
   const handleStartRename = (pl: Playlist) => {
     setEditingPlaylistId(pl.id);
@@ -147,7 +162,7 @@ export const PlaylistsScreen: React.FC<PlaylistsScreenProps> = ({
                 return (
                   <div
                     key={`${song.id}-${index}`}
-                    className={`flex items-center gap-3 p-2.5 rounded-2xl border transition group ${
+                    className={`song-row-perf flex items-center gap-3 p-2.5 rounded-2xl border transition-colors group ${
                       isThisPlaying
                         ? 'bg-cyan-500/15 border-cyan-400/50'
                         : 'bg-slate-900/40 border-white/5 hover:border-white/15'
@@ -180,6 +195,8 @@ export const PlaylistsScreen: React.FC<PlaylistsScreenProps> = ({
                       <img
                         src={song.artworkUrl || './pwa-192x192.png'}
                         alt={song.title}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
                       />
                       <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
@@ -304,4 +321,4 @@ export const PlaylistsScreen: React.FC<PlaylistsScreenProps> = ({
       )}
     </div>
   );
-};
+});

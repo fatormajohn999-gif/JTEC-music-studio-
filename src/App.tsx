@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { 
   Song, Playlist, AudioEffectsConfig, VisualizerMode, PerformanceMode, RepeatMode, AppSettings, 
   ArtworkPalette, CinematicScene, CloudSong, PlaybackSessionState 
@@ -63,7 +63,6 @@ import { CloudScreen } from './screens/CloudScreen';
 import { PartyBanner, PartyInviteBanner, usePartyPlayer } from './party';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { useSleepTimer } from './hooks/useSleepTimer';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import { 
   initializeGlobalNavigation, 
@@ -97,6 +96,8 @@ export default function App() {
     }
     return false;
   });
+  const [visitedTabs, setVisitedTabs] = useState<Set<NavTab>>(() => new Set([currentTab]));
+  const [visitedSettings, setVisitedSettings] = useState<boolean>(isSettingsView);
   const [showStartup, setShowStartup] = useState(true);
 
   // Native Android Update Controller (only runs on native Android)
@@ -482,14 +483,6 @@ export default function App() {
     NativeUpdateService.dismissForLater();
   }, []);
 
-  // Sleep Timer Controller
-  const {
-    timerState: sleepTimer,
-    startTimer: handleStartSleepTimer,
-    cancelTimer: handleCancelSleepTimer,
-    extendTimer: handleExtendSleepTimer,
-  } = useSleepTimer();
-
   // Music & Library State
   const [songs, setSongs] = useState<Song[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
@@ -590,6 +583,7 @@ export default function App() {
   // Settings & Tab Scroll Navigation
   const handleOpenSettings = useCallback(() => {
     setSettingsSubView('main');
+    setVisitedSettings(true);
     if (mainContainerRef.current) {
       saveScrollPosition('tab:' + currentTab, mainContainerRef.current.scrollTop);
     }
@@ -601,6 +595,7 @@ export default function App() {
 
   const handleOpenPartyScreen = useCallback(() => {
     setSettingsSubView('party');
+    setVisitedSettings(true);
     if (mainContainerRef.current) {
       saveScrollPosition('tab:' + currentTab, mainContainerRef.current.scrollTop);
     }
@@ -620,6 +615,12 @@ export default function App() {
   }, [currentTab]);
 
   const handleSelectTab = useCallback((targetTab: NavTab) => {
+    setVisitedTabs((prev) => {
+      if (prev.has(targetTab)) return prev;
+      const next = new Set(prev);
+      next.add(targetTab);
+      return next;
+    });
     if (targetTab === 'home' && isNativeAndroid()) {
       runNativeUpdateCheck(false);
     }
@@ -771,16 +772,20 @@ export default function App() {
   const precacheTokenRef = useRef(0);
   const notifDeniedNoticeShownRef = useRef(false);
   const consecutiveErrorCountRef = useRef(0);
+  const paletteCacheRef = useRef<Map<string, ArtworkPalette>>(new Map());
+  const lastSavedSessionSigRef = useRef<string>('');
   const handleNextTrackRef = useRef<(isAutoAdvance?: boolean) => void>(() => {});
   const handleTogglePlayRef = useRef<() => Promise<void> | void>(() => {});
   const handleSeekRef = useRef<(seconds: number) => void>(() => {});
   const handleToggleFavoriteRef = useRef<(song: Song) => Promise<void> | void>(() => {});
+  const playSongRef = useRef<(song: Song, contextQueue?: Song[], startPosition?: number) => Promise<void>>(async () => {});
 
   // Synchronize cloud songs with local state & IndexedDB cache
   const syncCloudWithLocalSongs = async (cloudList: CloudSong[]) => {
     setCloudSongs(cloudList);
     const localList = await StorageService.getAllSongs();
     const updatedSongs = [...localList];
+    const toPersist: { song: Song }[] = [];
 
     for (const cs of cloudList) {
       const existing = updatedSongs.find(
@@ -796,7 +801,7 @@ export default function App() {
         if (!existing.artworkUrl && cs.cover_url) {
           existing.artworkUrl = cs.cover_url;
         }
-        await StorageService.saveSong(existing);
+        toPersist.push({ song: existing });
       } else {
         const streamableSong: Song = {
           id: `cloud_${cs.id}`,
@@ -816,8 +821,12 @@ export default function App() {
           fileHash: cs.file_hash,
         };
         updatedSongs.push(streamableSong);
-        await StorageService.saveSong(streamableSong);
+        toPersist.push({ song: streamableSong });
       }
+    }
+
+    if (toPersist.length > 0) {
+      await StorageService.saveMultipleSongs(toPersist);
     }
 
     setSongs(updatedSongs);
@@ -940,6 +949,11 @@ export default function App() {
         }
         storedSongs = offlineOnly;
 
+        for (const s of storedSongs) {
+          if (s.palette) {
+            paletteCacheRef.current.set(s.id, s.palette);
+          }
+        }
         setSongs(storedSongs);
         setPlaylists(storedPlaylists);
         setRecentlyPlayedIds(storedRecents);
@@ -1205,10 +1219,15 @@ export default function App() {
       }
     }
     if (!blob && song.fileHash) {
-      const allSongs = await StorageService.getAllSongs();
-      const offlineMatch = allSongs.find((s) => s.hasStoredBlob && s.fileHash === song.fileHash);
-      if (offlineMatch) {
-        blob = await StorageService.getSongBlob(offlineMatch.id);
+      const inMemoryMatch = songsRef.current.find((s) => s.hasStoredBlob && s.fileHash === song.fileHash);
+      if (inMemoryMatch) {
+        blob = await StorageService.getSongBlob(inMemoryMatch.id);
+      } else {
+        const allSongs = await StorageService.getAllSongs();
+        const offlineMatch = allSongs.find((s) => s.hasStoredBlob && s.fileHash === song.fileHash);
+        if (offlineMatch) {
+          blob = await StorageService.getSongBlob(offlineMatch.id);
+        }
       }
     }
     return blob && blob.size > 0 ? blob : null;
@@ -1362,27 +1381,32 @@ export default function App() {
       }
     });
 
-    const unsubNativeTrackChange = audioEngine.onNativeTrackChange(async ({ songId, index, reason }) => {
+    const unsubNativeTrackChange = audioEngine.onNativeTrackChange(({ songId, index, reason }) => {
       const q = queueRef.current.length > 0 ? queueRef.current : songsRef.current;
       const matched = q.find((s) => s.id === songId) || songsRef.current.find((s) => s.id === songId);
       if (!matched) return;
 
       const isSameSong = currentSongRef.current?.id === matched.id;
-      if (isSameSong && reason === 'playlist') {
+      if (isSameSong && (reason === 'playlist' || reason === 'resume' || reason === 'sync')) {
         return;
       }
 
       setCurrentSong(matched);
       currentSongRef.current = matched;
-      currentTimeRef.current = 0;
-      audioEngine.currentTime = 0;
+      const isLiveSync = reason === 'resume' || reason === 'sync';
+      if (!isLiveSync) {
+        currentTimeRef.current = 0;
+        audioEngine.currentTime = 0;
+      }
       const nextDur = matched.duration || 0;
       durationRef.current = nextDur;
-      audioEngine.duration = nextDur;
+      if (!isLiveSync) {
+        audioEngine.duration = nextDur;
+      }
 
       MediaSessionManager.publishNowPlaying(matched, {
         playing: audioEngine.isPlaying,
-        position: 0,
+        position: isLiveSync ? currentTimeRef.current : 0,
         duration: nextDur,
         playbackRate: effectsRef.current.playbackRate || 1.0,
       });
@@ -1392,15 +1416,17 @@ export default function App() {
       }
 
       if (matched.artworkUrl) {
-        if (matched.palette) {
-          setCurrentPalette({ ...matched.palette, hasCover: true });
+        const cachedPalette = matched.palette || paletteCacheRef.current.get(matched.id);
+        if (cachedPalette) {
+          setCurrentPalette({ ...cachedPalette, hasCover: true });
         } else {
           extractPaletteFromImage(matched.artworkUrl).then((pal) => {
+            paletteCacheRef.current.set(matched.id, pal);
+            matched.palette = pal;
             if (currentSongRef.current?.id === matched.id) {
               setCurrentPalette(pal);
             }
             StorageService.updateSongPalette(matched.id, pal);
-            setSongs((prev) => prev.map((s) => (s.id === matched.id ? { ...s, palette: pal } : s)));
           });
         }
       } else {
@@ -1415,13 +1441,9 @@ export default function App() {
         });
       }
 
-      try {
-        await StorageService.addRecentlyPlayed(matched.id);
-        const updatedRecents = await StorageService.getRecentlyPlayed();
-        setRecentlyPlayedIds(updatedRecents);
-      } catch {
-        // ignore
-      }
+      StorageService.addRecentlyPlayed(matched.id)
+        .then((updatedRecents) => setRecentlyPlayedIds(updatedRecents))
+        .catch(() => {});
 
       const activeIdx = index >= 0 ? index : q.findIndex((s) => s.id === matched.id);
       if (activeIdx >= 0) {
@@ -1500,10 +1522,27 @@ export default function App() {
   const persistSessionNow = useCallback(() => {
     const cur = currentSongRef.current;
     if (!cur) return;
+    const pos = Math.round(currentTimeRef.current || 0);
+    const q = queueRef.current;
+    let qHash = 2166136261;
+    const queueSongIds: string[] = new Array(q.length);
+    for (let i = 0; i < q.length; i++) {
+      const id = q[i].id;
+      queueSongIds[i] = id;
+      for (let c = 0; c < id.length; c++) {
+        qHash ^= id.charCodeAt(c);
+        qHash = Math.imul(qHash, 16777619);
+      }
+    }
+    const sig = `${cur.id}|${pos}|${q.length}|${qHash >>> 0}|${isShuffleRef.current}|${repeatModeRef.current}|${settingsRef.current.visualizerMode}`;
+    if (sig === lastSavedSessionSigRef.current) {
+      return;
+    }
+    lastSavedSessionSigRef.current = sig;
     const session: PlaybackSessionState = {
       songId: cur.id,
-      position: Math.round(currentTimeRef.current || 0),
-      queueSongIds: queueRef.current.map((s) => s.id),
+      position: pos,
+      queueSongIds,
       isShuffle: isShuffleRef.current,
       repeatMode: repeatModeRef.current,
       visualizerTheme: settingsRef.current.visualizerMode,
@@ -1556,15 +1595,19 @@ export default function App() {
         playbackRate: effectsRef.current.playbackRate || 1.0,
       });
 
-      // Cover-based color extraction: check cache first, or extract once and save to IndexedDB
+      // Cover-based color extraction: check memory/song cache first, or extract once and save to IndexedDB
       if (song.artworkUrl) {
-        if (song.palette) {
-          setCurrentPalette({ ...song.palette, hasCover: true });
+        const cachedPalette = song.palette || paletteCacheRef.current.get(song.id);
+        if (cachedPalette) {
+          setCurrentPalette({ ...cachedPalette, hasCover: true });
         } else {
           extractPaletteFromImage(song.artworkUrl).then((pal) => {
-            setCurrentPalette(pal);
+            paletteCacheRef.current.set(song.id, pal);
+            song.palette = pal;
+            if (currentSongRef.current?.id === song.id) {
+              setCurrentPalette(pal);
+            }
             StorageService.updateSongPalette(song.id, pal);
-            setSongs((prev) => prev.map((s) => (s.id === song.id ? { ...s, palette: pal } : s)));
           });
         }
       } else {
@@ -1640,19 +1683,28 @@ export default function App() {
 
         const effectiveQueue = resolvedQueue.length > 0 ? resolvedQueue : [song];
         const activeIdx = Math.max(0, effectiveQueue.findIndex((s) => s.id === song.id));
-        const fallbackCover = await buildFallbackCover512Jpeg().catch(() => undefined);
-
-        await audioEngine.syncNativeQueue(effectiveQueue, {
-          activeSongId: song.id,
-          activeIndex: activeIdx,
+        const fastSkipped = await audioEngine.skipToNativeQueueIndex(effectiveQueue, activeIdx, {
           startPosition: startPosition || 0,
           autoPlay: false,
-          preservePlaying: false,
           repeatMode: repeatModeRef.current,
           autoplayNext: settingsRef.current.autoplayNext ?? true,
-          fallbackArtworkDataUrl: fallbackCover,
-          resolvedUris: { [song.id]: activeNativeUri },
+          resolvedActiveUri: activeNativeUri,
         });
+
+        if (!fastSkipped) {
+          const fallbackCover = await buildFallbackCover512Jpeg().catch(() => undefined);
+          await audioEngine.syncNativeQueue(effectiveQueue, {
+            activeSongId: song.id,
+            activeIndex: activeIdx,
+            startPosition: startPosition || 0,
+            autoPlay: false,
+            preservePlaying: false,
+            repeatMode: repeatModeRef.current,
+            autoplayNext: settingsRef.current.autoplayNext ?? true,
+            fallbackArtworkDataUrl: fallbackCover,
+            resolvedUris: { [song.id]: activeNativeUri },
+          });
+        }
 
         audioEngine.applyEffects(effectsRef.current);
         await audioEngine.play();
@@ -1706,10 +1758,10 @@ export default function App() {
 
       checkNotificationPermissionOnPlay();
 
-      // Record in Recently Played
-      await StorageService.addRecentlyPlayed(song.id);
-      const updatedRecents = await StorageService.getRecentlyPlayed();
-      setRecentlyPlayedIds(updatedRecents);
+      // Record in Recently Played non-blocking
+      StorageService.addRecentlyPlayed(song.id)
+        .then((updatedRecents) => setRecentlyPlayedIds(updatedRecents))
+        .catch(() => {});
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
@@ -2434,16 +2486,72 @@ export default function App() {
     }));
   };
 
-  // Derived recently played songs
-  const recentlyPlayedSongs = recentlyPlayedIds
-    .map((id) => songs.find((s) => s.id === id))
-    .filter((s): s is Song => Boolean(s));
+  playSongRef.current = playSong;
+
+  // Derived memoized lists and stable UI callbacks (preserve React.memo boundaries)
+  const offlineSongs = useMemo(() => songs.filter((s) => s.hasStoredBlob), [songs]);
+
+  const recentlyPlayedSongs = useMemo(() => {
+    const byId = new Map<string, Song>();
+    for (const s of songs) {
+      byId.set(s.id, s);
+    }
+    return recentlyPlayedIds
+      .map((id) => byId.get(id))
+      .filter((s): s is Song => Boolean(s));
+  }, [recentlyPlayedIds, songs]);
+
+  const handleOpenSearch = useCallback(() => handleSelectTab('search'), [handleSelectTab]);
+  const handleOpenCloudTab = useCallback(() => handleSelectTab('cloud'), [handleSelectTab]);
+  const handleLogoClick = useCallback(() => handleSelectTab('home'), [handleSelectTab]);
+  const handleOpenPlaylistsTab = useCallback(() => handleSelectTab('playlists'), [handleSelectTab]);
+  const handleOpenEffectsModal = useCallback(() => setIsEffectsModalOpen(true), []);
+  const handleCloseEffectsModal = useCallback(() => setIsEffectsModalOpen(false), []);
+  const handleOpenFullPlayer = useCallback(() => setIsFullPlayerOpen(true), []);
+  const handleCloseFullPlayer = useCallback(() => setIsFullPlayerOpen(false), []);
+  const handleOpenQueueDrawer = useCallback(() => setIsQueueOpen(true), []);
+  const handleCloseQueueDrawer = useCallback(() => setIsQueueOpen(false), []);
+  const handleOpenImportModal = useCallback(() => setIsImportOpen(true), []);
+  const handleOpenCreatePlaylist = useCallback(() => {
+    setSongToAddPlaylist(null);
+    setIsPlaylistModalOpen(true);
+  }, []);
+  const handleOpenSongOptions = useCallback((song: Song) => setOptionsMenuSong(song), []);
+  const handleOpenAddToPlaylist = useCallback((song: Song) => {
+    setSongToAddPlaylist(song);
+    setIsPlaylistModalOpen(true);
+  }, []);
+  const handlePlayFromList = useCallback((song: Song, contextQueue?: Song[]) => {
+    playSongRef.current(song, contextQueue || songsRef.current);
+  }, []);
+  const handlePlayDirect = useCallback((song: Song, contextQueue?: Song[]) => {
+    playSongRef.current(song, contextQueue);
+  }, []);
+  const handleSelectQueueSong = useCallback((song: Song) => {
+    playSongRef.current(song);
+  }, []);
+  const handlePauseMainPlayer = useCallback(() => audioEngine.pause(), []);
+  const handleTogglePlayStable = useCallback(() => handleTogglePlayRef.current(), []);
+  const handleSeekStable = useCallback((seconds: number) => handleSeekRef.current(seconds), []);
+  const handleToggleFavoriteStable = useCallback((song: Song) => handleToggleFavoriteRef.current(song), []);
+  const handleCycleRepeat = useCallback(() => {
+    setRepeatMode((prev) => {
+      const next = prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off';
+      repeatModeRef.current = next;
+      persistSessionNow();
+      PersistentSettingsService.savePlaybackSettings({ repeatMode: next });
+      return next;
+    });
+  }, [persistSessionNow]);
+  const handleToggleAutoplayNext = useCallback(() => {
+    handleUpdateSettings({ ...settingsRef.current, autoplayNext: !settingsRef.current.autoplayNext });
+  }, []);
 
   return (
     <div className="h-[100dvh] min-h-[100dvh] w-full overflow-hidden bg-[#060810] text-slate-100 flex flex-col font-sans relative selection:bg-cyan-500/30">
       {/* Toast Error Alert */}
       {globalError && (
-        <div className="fixed top-16 left-4 right-4 z-50 max-w-md mx-auto p-3.5 rounded-2xl bg-rose-950/90 border border-rose-500/40 text-rose-200 text-xs shadow-2xl backdrop-blur-md animate-in slide-in-from-top-4 flex items-center justify-between">
+        <div className="fixed top-16 left-4 right-4 z-50 max-w-md mx-auto p-3.5 rounded-2xl bg-rose-950/95 border border-rose-500/40 text-rose-200 text-xs shadow-2xl animate-in slide-in-from-top-4 flex items-center justify-between">
           <span>{globalError}</span>
           <button onClick={() => setGlobalError(null)} className="ml-2 font-bold text-rose-400">✕</button>
         </div>
@@ -2451,11 +2559,11 @@ export default function App() {
 
       {/* Header */}
       <Header
-        onOpenSearch={() => handleSelectTab('search')}
+        onOpenSearch={handleOpenSearch}
         onOpenSettings={handleOpenSettings}
-        onOpenEffects={() => setIsEffectsModalOpen(true)}
-        onOpenCloud={() => handleSelectTab('cloud')}
-        onLogoClick={() => handleSelectTab('home')}
+        onOpenEffects={handleOpenEffectsModal}
+        onOpenCloud={handleOpenCloudTab}
+        onLogoClick={handleLogoClick}
         isSettingsView={isSettingsView}
         onBackFromSettings={handleBackFromSettings}
       />
@@ -2469,130 +2577,136 @@ export default function App() {
         onOpenPartyScreen={handleOpenPartyScreen}
       />
 
-      {/* Main Body Content Router (screens stay mounted and hidden with display:none) */}
+      {/* Main Body Content Router (lazy-mounted on first visit, then preserved with display:none) */}
       <main ref={mainContainerRef} className="flex-1 w-full overflow-y-auto overflow-x-hidden min-h-0">
-        <div style={{ display: isSettingsView ? 'block' : 'none' }}>
-          <SettingsScreen
-            settings={settings}
-            storageStats={storageStats}
-            songs={songs}
-            onDeleteSong={handleDeleteDownloadedSong}
-            onDeleteMultipleSongs={handleDeleteMultipleDownloadedSongs}
-            onUpdateSettings={handleUpdateSettings}
-            onResetSoundAndVisual={handleResetSoundAndVisualSettings}
-            onClearLibrary={handleClearEntireLibrary}
-            sleepTimer={sleepTimer}
-            onStartSleepTimer={handleStartSleepTimer}
-            onCancelSleepTimer={handleCancelSleepTimer}
-            onExtendSleepTimer={handleExtendSleepTimer}
-            onNavigateToCloud={() => handleSelectTab('cloud')}
-            initialSubView={settingsSubView}
-            onSubViewChange={setSettingsSubView}
-          />
-        </div>
+        {visitedSettings && (
+          <div style={{ display: isSettingsView ? 'block' : 'none' }}>
+            <SettingsScreen
+              settings={settings}
+              storageStats={storageStats}
+              songs={songs}
+              onDeleteSong={handleDeleteDownloadedSong}
+              onDeleteMultipleSongs={handleDeleteMultipleDownloadedSongs}
+              onUpdateSettings={handleUpdateSettings}
+              onResetSoundAndVisual={handleResetSoundAndVisualSettings}
+              onClearLibrary={handleClearEntireLibrary}
+              onNavigateToCloud={handleOpenCloudTab}
+              initialSubView={settingsSubView}
+              onSubViewChange={setSettingsSubView}
+              isActive={isSettingsView}
+            />
+          </div>
+        )}
 
-        <div style={{ display: (!isSettingsView && currentTab === 'home') ? 'block' : 'none' }}>
-          <HomeScreen
-            songs={songs}
-            playlists={playlists}
-            recentlyPlayed={recentlyPlayedSongs}
-            currentSong={currentSong}
-            isPlaying={isPlaying}
-            onPlaySong={(song, contextQueue) => playSong(song, contextQueue || songs)}
-            onTogglePlay={handleTogglePlay}
-            onOpenFullPlayer={() => setIsFullPlayerOpen(true)}
-            onOpenImport={() => setIsImportOpen(true)}
-            onOpenPlaylists={() => handleSelectTab('playlists')}
-            onSelectPlaylist={handlePlayPlaylist}
-            onOpenSongOptions={(song) => setOptionsMenuSong(song)}
-            onToggleFavorite={handleToggleFavorite}
-            onOpenCloud={() => handleSelectTab('cloud')}
-            onOpenParty={handleOpenPartyScreen}
-            partyRoomCode={partyState.roomCode}
-            partyMemberCount={partyState.members.length}
-            nativeUpdateInfo={isNativeAndroid() ? nativeUpdateInfo : null}
-            isDownloadingUpdate={isDownloadingNativeUpdate}
-            updateDownloadProgress={nativeDownloadProgress}
-            isUpdateDownloaded={isNativeUpdateDownloaded}
-            updateDownloadError={nativeDownloadError}
-            onTriggerUpdate={() => {
-              handleTriggerNativeUpdate();
-            }}
-            onOpenBrowserDownload={() => {
-              NativeUpdateService.openBrowserDownload();
-            }}
-            isPWAUpdateAvailable={!isNativeAndroid() && updateAvailable}
-            isPWAUpdating={isPWAUpdating}
-            onReloadPWA={handleUpdateApp}
-          />
-        </div>
+        {visitedTabs.has('home') && (
+          <div style={{ display: (!isSettingsView && currentTab === 'home') ? 'block' : 'none' }}>
+            <HomeScreen
+              songs={songs}
+              playlists={playlists}
+              recentlyPlayed={recentlyPlayedSongs}
+              currentSong={currentSong}
+              isPlaying={isPlaying}
+              onPlaySong={handlePlayFromList}
+              onTogglePlay={handleTogglePlayStable}
+              onOpenFullPlayer={handleOpenFullPlayer}
+              onOpenImport={handleOpenImportModal}
+              onOpenPlaylists={handleOpenPlaylistsTab}
+              onSelectPlaylist={handlePlayPlaylist}
+              onOpenSongOptions={handleOpenSongOptions}
+              onToggleFavorite={handleToggleFavoriteStable}
+              onOpenCloud={handleOpenCloudTab}
+              onOpenParty={handleOpenPartyScreen}
+              partyRoomCode={partyState.roomCode}
+              partyMemberCount={partyState.members.length}
+              nativeUpdateInfo={isNativeAndroid() ? nativeUpdateInfo : null}
+              isDownloadingUpdate={isDownloadingNativeUpdate}
+              updateDownloadProgress={nativeDownloadProgress}
+              isUpdateDownloaded={isNativeUpdateDownloaded}
+              updateDownloadError={nativeDownloadError}
+              onTriggerUpdate={() => {
+                handleTriggerNativeUpdate();
+              }}
+              onOpenBrowserDownload={() => {
+                NativeUpdateService.openBrowserDownload();
+              }}
+              isPWAUpdateAvailable={!isNativeAndroid() && updateAvailable}
+              isPWAUpdating={isPWAUpdating}
+              onReloadPWA={handleUpdateApp}
+            />
+          </div>
+        )}
 
-        <div style={{ display: (!isSettingsView && currentTab === 'library') ? 'block' : 'none' }}>
-          <LibraryScreen
-            songs={songs}
-            playlists={playlists}
-            recentlyPlayed={recentlyPlayedSongs}
-            currentSong={currentSong}
-            isPlaying={isPlaying}
-            onPlaySong={(song, contextQueue) => playSong(song, contextQueue || songs)}
-            onOpenSongOptions={(song) => setOptionsMenuSong(song)}
-            onToggleFavorite={handleToggleFavorite}
-            onOpenImport={() => setIsImportOpen(true)}
-            onOpenCloud={() => handleSelectTab('cloud')}
-            onOpenCreatePlaylist={() => {
-              setSongToAddPlaylist(null);
-              setIsPlaylistModalOpen(true);
-            }}
-            onSelectPlaylist={handlePlayPlaylist}
-          />
-        </div>
+        {visitedTabs.has('library') && (
+          <div style={{ display: (!isSettingsView && currentTab === 'library') ? 'block' : 'none' }}>
+            <LibraryScreen
+              songs={songs}
+              playlists={playlists}
+              recentlyPlayed={recentlyPlayedSongs}
+              currentSong={currentSong}
+              isPlaying={isPlaying}
+              onPlaySong={handlePlayFromList}
+              onOpenSongOptions={handleOpenSongOptions}
+              onToggleFavorite={handleToggleFavoriteStable}
+              onOpenImport={handleOpenImportModal}
+              onOpenCloud={handleOpenCloudTab}
+              onOpenCreatePlaylist={handleOpenCreatePlaylist}
+              onSelectPlaylist={handlePlayPlaylist}
+              isActive={!isSettingsView && currentTab === 'library'}
+            />
+          </div>
+        )}
 
-        <div style={{ display: (!isSettingsView && currentTab === 'cloud') ? 'block' : 'none' }}>
-          <CloudScreen
-            offlineSongs={songs.filter((s) => s.hasStoredBlob)}
-            currentSong={currentSong}
-            isPlaying={isPlaying}
-            onPlaySong={playSong}
-            onPlayCloudSong={handlePlayCloudSong}
-            onDownloadSong={handleDownloadCloudSong}
-            downloadOnWifiOnly={settings.downloadOnWifiOnly}
-            onPauseMainPlayer={() => audioEngine.pause()}
-            onSaveDownloadedSong={handleSaveDownloadedSong}
-          />
-        </div>
+        {visitedTabs.has('cloud') && (
+          <div style={{ display: (!isSettingsView && currentTab === 'cloud') ? 'block' : 'none' }}>
+            <CloudScreen
+              offlineSongs={offlineSongs}
+              currentSong={currentSong}
+              isPlaying={isPlaying}
+              onPlaySong={handlePlayDirect}
+              onPlayCloudSong={handlePlayCloudSong}
+              onDownloadSong={handleDownloadCloudSong}
+              downloadOnWifiOnly={settings.downloadOnWifiOnly}
+              onPauseMainPlayer={handlePauseMainPlayer}
+              onSaveDownloadedSong={handleSaveDownloadedSong}
+              isActive={!isSettingsView && currentTab === 'cloud'}
+            />
+          </div>
+        )}
 
-        <div style={{ display: (!isSettingsView && currentTab === 'playlists') ? 'block' : 'none' }}>
-          <PlaylistsScreen
-            playlists={playlists}
-            songs={songs}
-            currentSong={currentSong}
-            isPlaying={isPlaying}
-            onPlaySong={playSong}
-            onPlayPlaylist={handlePlayPlaylist}
-            onOpenCreatePlaylist={() => {
-              setSongToAddPlaylist(null);
-              setIsPlaylistModalOpen(true);
-            }}
-            onRenamePlaylist={handleRenamePlaylist}
-            onDeletePlaylist={handleDeletePlaylist}
-            onRemoveSongFromPlaylist={handleRemoveSongFromPlaylist}
-            onReorderPlaylistSongs={handleReorderPlaylistSongs}
-            onOpenSongOptions={(song) => setOptionsMenuSong(song)}
-          />
-        </div>
+        {visitedTabs.has('playlists') && (
+          <div style={{ display: (!isSettingsView && currentTab === 'playlists') ? 'block' : 'none' }}>
+            <PlaylistsScreen
+              playlists={playlists}
+              songs={songs}
+              currentSong={currentSong}
+              isPlaying={isPlaying}
+              onPlaySong={handlePlayDirect}
+              onPlayPlaylist={handlePlayPlaylist}
+              onOpenCreatePlaylist={handleOpenCreatePlaylist}
+              onRenamePlaylist={handleRenamePlaylist}
+              onDeletePlaylist={handleDeletePlaylist}
+              onRemoveSongFromPlaylist={handleRemoveSongFromPlaylist}
+              onReorderPlaylistSongs={handleReorderPlaylistSongs}
+              onOpenSongOptions={handleOpenSongOptions}
+            />
+          </div>
+        )}
 
-        <div style={{ display: (!isSettingsView && currentTab === 'search') ? 'block' : 'none' }}>
-          <SearchScreen
-            songs={songs}
-            playlists={playlists}
-            currentSong={currentSong}
-            isPlaying={isPlaying}
-            onPlaySong={(song, contextQueue) => playSong(song, contextQueue || songs)}
-            onSelectPlaylist={handlePlayPlaylist}
-            onOpenSongOptions={(song) => setOptionsMenuSong(song)}
-            onToggleFavorite={handleToggleFavorite}
-          />
-        </div>
+        {visitedTabs.has('search') && (
+          <div style={{ display: (!isSettingsView && currentTab === 'search') ? 'block' : 'none' }}>
+            <SearchScreen
+              songs={songs}
+              playlists={playlists}
+              currentSong={currentSong}
+              isPlaying={isPlaying}
+              onPlaySong={handlePlayFromList}
+              onSelectPlaylist={handlePlayPlaylist}
+              onOpenSongOptions={handleOpenSongOptions}
+              onToggleFavorite={handleToggleFavoriteStable}
+              isActive={!isSettingsView && currentTab === 'search'}
+            />
+          </div>
+        )}
       </main>
 
       {/* Bottom dimming gradient backdrop so content smoothly fades behind mini-player & navbar */}
@@ -2603,10 +2717,10 @@ export default function App() {
         currentSong={currentSong}
         isPlaying={isPlaying}
         effects={effects}
-        onTogglePlay={handleTogglePlay}
+        onTogglePlay={handleTogglePlayStable}
         onNext={handleNextTrack}
-        onOpenFullPlayer={() => setIsFullPlayerOpen(true)}
-        onOpenEffects={() => setIsEffectsModalOpen(true)}
+        onOpenFullPlayer={handleOpenFullPlayer}
+        onOpenEffects={handleOpenEffectsModal}
       />
 
       {/* Bottom Navigation */}
@@ -2618,7 +2732,7 @@ export default function App() {
       {/* FULL PLAYER MODAL */}
       <FullPlayer
         isOpen={isFullPlayerOpen}
-        onClose={() => setIsFullPlayerOpen(false)}
+        onClose={handleCloseFullPlayer}
         currentSong={currentSong}
         isPlaying={isPlaying}
         effects={effects}
@@ -2626,55 +2740,36 @@ export default function App() {
         repeatMode={repeatMode}
         isShuffle={isShuffle}
         palette={currentPalette}
-        sleepTimer={sleepTimer}
-        onSeek={handleSeek}
-        onTogglePlay={handleTogglePlay}
+        onSeek={handleSeekStable}
+        onTogglePlay={handleTogglePlayStable}
         onPrevious={handlePreviousTrack}
         onNext={handleNextTrack}
-        onToggleFavorite={handleToggleFavorite}
+        onToggleFavorite={handleToggleFavoriteStable}
         onToggleShuffle={handleToggleShuffle}
-        onCycleRepeat={() => {
-          setRepeatMode((prev) => {
-            const next = prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off';
-            repeatModeRef.current = next;
-            persistSessionNow();
-            PersistentSettingsService.savePlaybackSettings({ repeatMode: next });
-            return next;
-          });
-        }}
-        onOpenEffects={() => setIsEffectsModalOpen(true)}
-        onOpenQueue={() => setIsQueueOpen(true)}
-        onOpenSongOptions={(song) => setOptionsMenuSong(song)}
-        onAddToPlaylist={(song) => {
-          setSongToAddPlaylist(song);
-          setIsPlaylistModalOpen(true);
-        }}
-        onStartSleepTimer={handleStartSleepTimer}
-        onCancelSleepTimer={handleCancelSleepTimer}
-        onExtendSleepTimer={handleExtendSleepTimer}
+        onCycleRepeat={handleCycleRepeat}
+        onOpenEffects={handleOpenEffectsModal}
+        onOpenQueue={handleOpenQueueDrawer}
+        onOpenSongOptions={handleOpenSongOptions}
+        onAddToPlaylist={handleOpenAddToPlaylist}
       />
 
       {/* SLOW + REVERB AUDIO EFFECTS MODAL */}
       <AudioEffectsModal
         isOpen={isEffectsModalOpen}
-        onClose={() => setIsEffectsModalOpen(false)}
+        onClose={handleCloseEffectsModal}
         effects={effects}
         onChange={handleEffectsChange}
-        sleepTimer={sleepTimer}
-        onStartSleepTimer={handleStartSleepTimer}
-        onCancelSleepTimer={handleCancelSleepTimer}
-        onExtendSleepTimer={handleExtendSleepTimer}
       />
 
       {/* QUEUE DRAWER */}
       <QueueDrawer
         isOpen={isQueueOpen}
-        onClose={() => setIsQueueOpen(false)}
+        onClose={handleCloseQueueDrawer}
         queue={queue}
         currentSong={currentSong}
         autoplayNext={settings.autoplayNext}
-        onToggleAutoplayNext={() => handleUpdateSettings({ ...settings, autoplayNext: !settings.autoplayNext })}
-        onSelectSong={(song) => playSong(song)}
+        onToggleAutoplayNext={handleToggleAutoplayNext}
+        onSelectSong={handleSelectQueueSong}
         onRemoveFromQueue={handleRemoveFromQueue}
         onClearQueue={handleClearQueue}
         onMoveQueueItem={handleMoveQueueItem}

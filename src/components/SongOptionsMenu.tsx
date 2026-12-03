@@ -88,7 +88,7 @@ export const SongOptionsMenu: React.FC<SongOptionsMenuProps> = ({
 
   return (
     <div 
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150 p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 animate-in fade-in duration-150 p-0 sm:p-4"
       onClick={onClose}
     >
       <div 
@@ -109,6 +109,7 @@ export const SongOptionsMenu: React.FC<SongOptionsMenuProps> = ({
           <img
             src={song.artworkUrl || './pwa-192x192.png'}
             alt={song.title}
+            decoding="async"
             className="w-12 h-12 rounded-xl object-cover border border-cyan-500/30"
           />
           <div className="flex-1 min-w-0">

@@ -501,6 +501,11 @@ public class JtecMediaService extends MediaSessionService {
     }
 
     @Nullable
+    public static MediaItem getAuthoritativeActiveMediaItem() {
+        return getAuthoritativeCurrentMediaItem();
+    }
+
+    @Nullable
     public static Bitmap getCachedArtworkBitmap(@Nullable Uri artUri) {
         if (artUri == null) {
             return null;

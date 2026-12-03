@@ -39,9 +39,10 @@ interface CloudScreenProps {
   downloadOnWifiOnly?: boolean;
   onPauseMainPlayer?: () => void;
   onSaveDownloadedSong?: (song: Song, blob: Blob) => Promise<void>;
+  isActive?: boolean;
 }
 
-export const CloudScreen: React.FC<CloudScreenProps> = ({
+export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
   offlineSongs,
   currentSong,
   isPlaying,
@@ -51,6 +52,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
   downloadOnWifiOnly = false,
   onPauseMainPlayer,
   onSaveDownloadedSong,
+  isActive = true,
 }) => {
   // Navigation state: null = Cloud Home, string = Category Page
   const [selectedCategory, setSelectedCategory] = useState<CloudViewCategory | null>(null);
@@ -140,10 +142,14 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
     setIsCheckingStatus(false);
   }, []);
 
-  // Initial connection check on mount
+  const hasActivatedRef = useRef(false);
+
+  // Initial connection check only when Cloud tab is opened
   useEffect(() => {
+    if (!isActive || hasActivatedRef.current) return;
+    hasActivatedRef.current = true;
     checkAllConnections();
-  }, [checkAllConnections]);
+  }, [isActive, checkAllConnections]);
 
   // Track download states
   const [downloadProgress, setDownloadProgress] = useState<Map<string, number>>(new Map());
@@ -198,16 +204,51 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
     return undefined;
   }, [fileSizes]);
 
-  // Pre-fetch file sizes for songs in category that lack file_size
+  const probedSizeIdsRef = useRef<Set<string>>(new Set());
+
+  // Pre-fetch file sizes in batched waves when an active cloud category opens
   useEffect(() => {
-    if (!selectedCategory || selectedCategory === 'jamendo' || selectedCategory === 'archive_nasheed') return;
-    const tracks = categorySongs[selectedCategory] || [];
-    tracks.forEach((track) => {
-      if (!track.file_size && !fileSizes[track.id]) {
-        fetchSongSize(track);
+    if (!isActive || !selectedCategory || selectedCategory === 'jamendo' || selectedCategory === 'archive_nasheed') return;
+    const tracks = (categorySongs[selectedCategory] || []).filter(
+      (track) => !track.file_size && !fileSizes[track.id] && !probedSizeIdsRef.current.has(track.id)
+    );
+    if (tracks.length === 0) return;
+
+    let cancelled = false;
+    tracks.forEach((t) => probedSizeIdsRef.current.add(t.id));
+
+    (async () => {
+      const BATCH_SIZE = 5;
+      for (let i = 0; i < tracks.length; i += BATCH_SIZE) {
+        if (cancelled) return;
+        const batch = tracks.slice(i, i + BATCH_SIZE);
+        const updates: Record<string, number> = {};
+        await Promise.all(
+          batch.map(async (track) => {
+            try {
+              const res = await fetch(track.audio_url, { method: 'HEAD' });
+              const cl = res.headers.get('content-length');
+              if (cl) {
+                const bytes = parseInt(cl, 10);
+                if (!isNaN(bytes) && bytes > 0) {
+                  updates[track.id] = bytes;
+                }
+              }
+            } catch {
+              // ignore
+            }
+          })
+        );
+        if (!cancelled && Object.keys(updates).length > 0) {
+          setFileSizes((prev) => ({ ...prev, ...updates }));
+        }
       }
-    });
-  }, [selectedCategory, categorySongs, fetchSongSize, fileSizes]);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, selectedCategory, categorySongs, fileSizes]);
 
   // Fetch songs for a specific category
   const loadCategorySongs = useCallback(async (catKey: CloudCategoryKey, force = false) => {
@@ -252,8 +293,12 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
     }
   }, [selectedCategory, loadCategorySongs]);
 
-  // Pre-load track counts for configured categories on mount
+  const hasPreloadedRef = useRef(false);
+
+  // Pre-load track counts for configured categories once Cloud tab becomes active
   useEffect(() => {
+    if (!isActive || hasPreloadedRef.current) return;
+    hasPreloadedRef.current = true;
     CLOUD_CATEGORIES.forEach((cat) => {
       const config = SupabaseService.getCategoryConfig(cat.key);
       if (config.isConfigured && categorySongs[cat.key].length === 0) {
@@ -266,7 +311,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
           });
       }
     });
-  }, []);
+  }, [isActive, categorySongs]);
 
   // Register back button handler when a category is open
   useEffect(() => {
@@ -638,7 +683,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
                       {cat.badge}
                     </span>
 
-                    <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/10 text-[11px] font-semibold text-slate-200">
+                    <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/85 border border-white/10 text-[11px] font-semibold text-slate-200">
                       <span
                         className="w-2 h-2 rounded-full"
                         style={{
@@ -762,7 +807,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
                     <span className={`text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full border shadow-sm ${getBadgeStyle(activeCategoryMeta.key)}`}>
                       {activeCategoryMeta.badge}
                     </span>
-                    <span className="text-[11px] font-semibold text-slate-300 bg-black/50 backdrop-blur-md px-2.5 py-0.5 rounded-full border border-white/10">
+                    <span className="text-[11px] font-semibold text-slate-300 bg-slate-950/85 px-2.5 py-0.5 rounded-full border border-white/10">
                       Cloud Vault
                     </span>
                   </div>
@@ -776,7 +821,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3 text-xs bg-black/60 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/10 shrink-0 self-start sm:self-end">
+                <div className="flex items-center gap-3 text-xs bg-slate-950/85 px-3.5 py-2 rounded-2xl border border-white/10 shrink-0 self-start sm:self-end">
                   <div className="flex items-center gap-1.5">
                     <span className="text-white font-black text-sm">
                       {categorySongs[selectedCategory]?.length || 0}
@@ -1175,7 +1220,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
 
       {/* Confirmation Modal: Cellular / Mobile Data Download Warning */}
       {showMobileDataPrompt && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4 animate-in fade-in">
           <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-cyan-500/40 p-6 space-y-4 shadow-2xl text-center">
             <div className="w-12 h-12 rounded-2xl bg-cyan-500/20 text-cyan-400 mx-auto flex items-center justify-center">
               <Wifi className="w-6 h-6" />
@@ -1215,4 +1260,4 @@ export const CloudScreen: React.FC<CloudScreenProps> = ({
       )}
     </div>
   );
-};
+});

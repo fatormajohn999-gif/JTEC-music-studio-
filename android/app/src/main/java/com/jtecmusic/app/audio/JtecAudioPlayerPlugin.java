@@ -87,6 +87,8 @@ public class JtecAudioPlayerPlugin extends Plugin {
 
     private long lastEmittedTimeMs = -1L;
     private long lastEmittedDurationMs = -1L;
+    private String lastEmittedMediaId = null;
+    private boolean lastEmittedIsPlaying = false;
 
     // All state below is accessed strictly on Looper.getMainLooper().
     private ExoPlayer player;
@@ -116,6 +118,7 @@ public class JtecAudioPlayerPlugin extends Plugin {
             }
             lastEmittedTimeMs = -1L;
             lastEmittedDurationMs = -1L;
+            lastEmittedMediaId = null;
 
             if (!"playlist".equals(reason) || !songId.equals(lastNotifiedMediaId)) {
                 lastNotifiedMediaId = songId;
@@ -290,9 +293,30 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     return;
                 }
                 ExoPlayer activePlayer = player;
+                if (activePlayer == null && JtecMediaService.isServiceRunning()) {
+                    activePlayer = ensurePlayerReadyOnMain();
+                }
                 if (activePlayer != null) {
+                    MediaItem authItem = JtecMediaService.getAuthoritativeActiveMediaItem();
+                    if (authItem == null) {
+                        authItem = activePlayer.getCurrentMediaItem();
+                    }
+                    int managedIdx = JtecMediaService.getActiveQueueIndex();
+                    int reportedIdx = managedIdx >= 0 ? managedIdx : activePlayer.getCurrentMediaItemIndex();
+                    if (authItem != null && authItem.mediaId != null && !authItem.mediaId.isEmpty()) {
+                        lastNotifiedMediaId = authItem.mediaId;
+                        JSObject change = new JSObject();
+                        change.put("songId", authItem.mediaId);
+                        change.put("index", reportedIdx);
+                        change.put("reason", "resume");
+                        notifyListeners("trackChange", change);
+                    }
+                    boolean playing = activePlayer.isPlaying();
+                    JSObject state = new JSObject();
+                    state.put("isPlaying", playing);
+                    notifyListeners("playStateChange", state);
                     emitTimeUpdateOnMain();
-                    if (activePlayer.isPlaying()) {
+                    if (playing) {
                         startProgressTickerOnMain();
                     }
                 }
@@ -422,16 +446,35 @@ public class JtecAudioPlayerPlugin extends Plugin {
         long currentMs = Math.max(0L, activePlayer.getCurrentPosition());
         long rawDurationMs = activePlayer.getDuration();
         long durationMs = (rawDurationMs == C.TIME_UNSET || rawDurationMs < 0L) ? 0L : rawDurationMs;
+        boolean playing = activePlayer.isPlaying();
+        MediaItem authItem = JtecMediaService.getAuthoritativeActiveMediaItem();
+        if (authItem == null) {
+            authItem = activePlayer.getCurrentMediaItem();
+        }
+        String activeSongId = (authItem != null && authItem.mediaId != null) ? authItem.mediaId : "";
+        int managedIdx = JtecMediaService.getActiveQueueIndex();
+        int reportedIdx = managedIdx >= 0 ? managedIdx : activePlayer.getCurrentMediaItemIndex();
 
-        if (!activePlayer.isPlaying() && currentMs == lastEmittedTimeMs && durationMs == lastEmittedDurationMs) {
+        if (!playing
+                && currentMs == lastEmittedTimeMs
+                && durationMs == lastEmittedDurationMs
+                && playing == lastEmittedIsPlaying
+                && activeSongId.equals(lastEmittedMediaId != null ? lastEmittedMediaId : "")) {
             return;
         }
         lastEmittedTimeMs = currentMs;
         lastEmittedDurationMs = durationMs;
+        lastEmittedMediaId = activeSongId;
+        lastEmittedIsPlaying = playing;
 
         JSObject ret = new JSObject();
         ret.put("currentTime", currentMs / 1000.0);
         ret.put("duration", durationMs / 1000.0);
+        ret.put("isPlaying", playing);
+        if (!activeSongId.isEmpty()) {
+            ret.put("songId", activeSongId);
+            ret.put("index", reportedIdx);
+        }
         notifyListeners("timeUpdate", ret);
     }
 
@@ -1515,6 +1558,72 @@ public class JtecAudioPlayerPlugin extends Plugin {
                     return;
                 }
                 JtecMediaService.applyPlaybackModeOnMain(activePlayer, repeatModeStr, autoplayNext);
+                call.resolve();
+            }
+        });
+    }
+
+    @PluginMethod
+    public void skipToIndex(final PluginCall call) {
+        final Integer indexObj = call.getInt("index");
+        if (indexObj == null || indexObj < 0) {
+            call.reject("Valid index is required");
+            return;
+        }
+        final int targetIdx = indexObj;
+        final String expectedSongId = call.getString("songId");
+        final Double startPosObj = call.getDouble("startPosition", 0.0);
+        final double startPosSec = (startPosObj != null && !Double.isNaN(startPosObj) && !Double.isInfinite(startPosObj))
+                ? Math.max(0.0, startPosObj)
+                : 0.0;
+        final boolean autoPlay = Boolean.TRUE.equals(call.getBoolean("autoPlay", false));
+        final String repeatModeStr = call.getString("repeatMode");
+        final Boolean autoplayNext = call.getBoolean("autoplayNext");
+
+        runOnMainThread(call, new Runnable() {
+            @Override
+            public void run() {
+                ExoPlayer activePlayer = ensurePlayerReadyOnMain();
+                if (activePlayer == null) {
+                    call.reject("Player not initialized");
+                    return;
+                }
+                int managedCount = JtecMediaService.getManagedQueueSize();
+                if (!JtecMediaService.isPlaylistManaged() || managedCount <= 0 || targetIdx >= managedCount) {
+                    call.reject("Managed queue not loaded for fast skip");
+                    return;
+                }
+                MediaItem targetItem = JtecMediaService.getManagedQueueItem(targetIdx);
+                if (targetItem == null) {
+                    call.reject("Target queue item unavailable");
+                    return;
+                }
+                if (expectedSongId != null && !expectedSongId.isEmpty() && !expectedSongId.equals(targetItem.mediaId)) {
+                    call.reject("Queue songId mismatch");
+                    return;
+                }
+                if (repeatModeStr != null || autoplayNext != null) {
+                    JtecMediaService.applyPlaybackModeOnMain(activePlayer, repeatModeStr, autoplayNext);
+                }
+                long startPosMs = Math.round(startPosSec * 1000.0);
+                lastNotifiedMediaId = targetItem.mediaId;
+                cleanupActiveTempFileOnMain();
+
+                if (isPendingMediaItem(targetItem)) {
+                    JtecMediaService.skipToQueueIndexOnMain(activePlayer, targetIdx, startPosMs, autoPlay, "seek");
+                    call.resolve();
+                    return;
+                }
+                if (autoPlay) {
+                    ensureMediaServiceStartedOnMain(resolveContext(), true);
+                }
+                JtecMediaService.skipToQueueIndexOnMain(activePlayer, targetIdx, startPosMs, autoPlay, "seek");
+                if (hasAppliedEffects) {
+                    applyStoredEffectsOnMain(activePlayer);
+                }
+                if (autoPlay) {
+                    activePlayer.play();
+                }
                 call.resolve();
             }
         });

@@ -31,6 +31,12 @@ import {
 } from '../types/music';
 import { SleepTimerSection } from './SleepTimerSection';
 import { audioEngine } from '../services/audioEngine';
+import {
+  useSleepTimerState,
+  startSleepTimer as storeStartSleepTimer,
+  cancelSleepTimer as storeCancelSleepTimer,
+  extendSleepTimer as storeExtendSleepTimer,
+} from '../hooks/useSleepTimer';
 
 interface FullPlayerProps {
   isOpen: boolean;
@@ -237,7 +243,43 @@ const FullPlayerProgressSection: React.FC<FullPlayerProgressSectionProps> = Reac
   );
 });
 
-export const FullPlayer: React.FC<FullPlayerProps> = ({
+interface FullPlayerSleepTimerButtonProps {
+  propSleepTimer?: SleepTimerState;
+  onOpenSheet: () => void;
+}
+
+const FullPlayerSleepTimerButton: React.FC<FullPlayerSleepTimerButtonProps> = React.memo(({
+  propSleepTimer,
+  onOpenSheet,
+}) => {
+  const storeSleepTimer = useSleepTimerState();
+  const sleepTimer = propSleepTimer ?? storeSleepTimer;
+
+  return (
+    <button
+      type="button"
+      onClick={onOpenSheet}
+      className={`relative min-w-[44px] min-h-[44px] flex flex-col items-center justify-center rounded-full hover:bg-white/10 active:scale-90 transition cursor-pointer ${
+        sleepTimer.isActive ? 'text-cyan-300' : 'text-white/85 hover:text-white'
+      }`}
+      title={
+        sleepTimer.isActive
+          ? `Sleep Timer: ${formatCompactTimer(sleepTimer.remainingSeconds)}`
+          : 'Sleep Timer'
+      }
+      aria-label="Sleep Timer"
+    >
+      <AlarmClock className="w-6 h-6" />
+      {sleepTimer.isActive && (
+        <span className="text-[9px] font-mono tabular-nums text-cyan-300 leading-none mt-0.5">
+          {formatCompactTimer(sleepTimer.remainingSeconds)}
+        </span>
+      )}
+    </button>
+  );
+});
+
+export const FullPlayer: React.FC<FullPlayerProps> = React.memo(({
   isOpen,
   onClose,
   currentSong,
@@ -279,6 +321,7 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
   });
 
   useEffect(() => {
+    if (!isOpen) return;
     setBgLayers((state) => {
       if (state.current === nextBg) return state;
       return {
@@ -291,7 +334,7 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
       setBgLayers((state) => (state.fadeIn ? state : { ...state, fadeIn: true }));
     });
     return () => cancelAnimationFrame(raf);
-  }, [nextBg]);
+  }, [isOpen, nextBg]);
 
   useEffect(() => {
     setFailedArtUrl(null);
@@ -317,13 +360,9 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
       failedArtUrl !== currentSong.artworkUrl
   );
 
-  const handleSleepTimerAction = () => {
-    if (onStartSleepTimer && onCancelSleepTimer && onExtendSleepTimer && sleepTimer) {
-      setShowSleepTimerSheet(true);
-    } else {
-      onOpenEffects();
-    }
-  };
+  const handleSleepTimerAction = useCallback(() => {
+    setShowSleepTimerSheet(true);
+  }, []);
 
   return (
     <div className="fixed inset-0 z-40 bg-[#050811] flex flex-col justify-between overflow-hidden select-none animate-in fade-in duration-200">
@@ -486,27 +525,11 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
             <Plus className="w-6 h-6" />
           </button>
 
-          {/* 3. Sleep Timer */}
-          <button
-            type="button"
-            onClick={handleSleepTimerAction}
-            className={`relative min-w-[44px] min-h-[44px] flex flex-col items-center justify-center rounded-full hover:bg-white/10 active:scale-90 transition cursor-pointer ${
-              sleepTimer?.isActive ? 'text-cyan-300' : 'text-white/85 hover:text-white'
-            }`}
-            title={
-              sleepTimer?.isActive
-                ? `Sleep Timer: ${formatCompactTimer(sleepTimer.remainingSeconds)}`
-                : 'Sleep Timer'
-            }
-            aria-label="Sleep Timer"
-          >
-            <AlarmClock className="w-6 h-6" />
-            {sleepTimer?.isActive && (
-              <span className="text-[9px] font-mono tabular-nums text-cyan-300 leading-none mt-0.5">
-                {formatCompactTimer(sleepTimer.remainingSeconds)}
-              </span>
-            )}
-          </button>
+          {/* 3. Sleep Timer (isolated 1Hz subscription inside FullPlayerSleepTimerButton) */}
+          <FullPlayerSleepTimerButton
+            propSleepTimer={sleepTimer}
+            onOpenSheet={handleSleepTimerAction}
+          />
 
           {/* 4. Slow + Reverb / Audio Effects */}
           <button
@@ -628,40 +651,36 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({
       </div>
 
       {/* 6. LIGHTWEIGHT SLEEP TIMER SHEET (Opened from Sleep Timer Icon) */}
-      {showSleepTimerSheet &&
-        sleepTimer &&
-        onStartSleepTimer &&
-        onCancelSleepTimer &&
-        onExtendSleepTimer && (
+      {showSleepTimerSheet && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4 animate-in fade-in duration-150"
+          onClick={() => setShowSleepTimerSheet(false)}
+        >
           <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4 animate-in fade-in duration-150"
-            onClick={() => setShowSleepTimerSheet(false)}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#090d1f] border border-white/10 p-5 pb-safe shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
           >
-            <div
-              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#090d1f] border border-white/10 p-5 pb-safe shadow-2xl space-y-4"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-white">Sleep Timer</h3>
-                <button
-                  type="button"
-                  onClick={() => setShowSleepTimerSheet(false)}
-                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full text-slate-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
-                  aria-label="Close Sleep Timer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <SleepTimerSection
-                timerState={sleepTimer}
-                onStart={onStartSleepTimer}
-                onCancel={onCancelSleepTimer}
-                onExtend={onExtendSleepTimer}
-                compact={true}
-              />
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white">Sleep Timer</h3>
+              <button
+                type="button"
+                onClick={() => setShowSleepTimerSheet(false)}
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full text-slate-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                aria-label="Close Sleep Timer"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
+            <SleepTimerSection
+              timerState={sleepTimer}
+              onStart={onStartSleepTimer || storeStartSleepTimer}
+              onCancel={onCancelSleepTimer || storeCancelSleepTimer}
+              onExtend={onExtendSleepTimer || storeExtendSleepTimer}
+              compact={true}
+            />
           </div>
-        )}
+        </div>
+      )}
     </div>
   );
-};
+});

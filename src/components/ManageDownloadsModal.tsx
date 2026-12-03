@@ -134,7 +134,7 @@ export const ManageDownloadsModal: React.FC<ManageDownloadsModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Manage Downloads"
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-md animate-in fade-in"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 animate-in fade-in"
     >
       <div className="relative w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-3xl bg-[#090d1c] border border-cyan-500/30 shadow-2xl overflow-hidden">
         {/* Top Header */}
@@ -315,7 +315,7 @@ export const ManageDownloadsModal: React.FC<ManageDownloadsModalProps> = ({
 
         {/* Confirmation Modal Overlay */}
         {confirmDeleteTarget && (
-          <div className="absolute inset-0 z-20 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="absolute inset-0 z-20 bg-black/90 flex items-center justify-center p-4 animate-in fade-in">
             <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-rose-500/40 p-5 space-y-4 shadow-2xl text-center">
               <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 mx-auto flex items-center justify-center">
                 <AlertTriangle className="w-6 h-6" />

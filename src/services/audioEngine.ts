@@ -68,6 +68,14 @@ export interface JtecAudioPlayerPluginInterface {
     clearArtwork?: boolean;
   }): Promise<void>;
   updatePlaybackMode(options: { repeatMode?: RepeatMode; autoplayNext?: boolean }): Promise<void>;
+  skipToIndex?(options: {
+    index: number;
+    songId?: string;
+    startPosition?: number;
+    autoPlay?: boolean;
+    repeatMode?: RepeatMode;
+    autoplayNext?: boolean;
+  }): Promise<void>;
   next(): Promise<void>;
   previous(): Promise<void>;
   play(): Promise<void>;
@@ -169,6 +177,10 @@ class AudioEngine {
     JtecAudioPlayerPluginInterface,
     { fallbackSig: string; artSigs: Map<string, string> }
   >();
+  private nativeQueueStateCache = new WeakMap<
+    JtecAudioPlayerPluginInterface,
+    { songIds: string[] }
+  >();
   private nativePluginOverride: JtecAudioPlayerPluginInterface | null = null;
 
   constructor() {
@@ -194,9 +206,33 @@ class AudioEngine {
       try {
         const plugin = this.getNativePlugin();
 
-        plugin.addListener('timeUpdate', (data: { currentTime?: number; duration?: number }) => {
+        plugin.addListener('timeUpdate', (data: {
+          currentTime?: number;
+          duration?: number;
+          songId?: string;
+          index?: number;
+          isPlaying?: boolean;
+        }) => {
           if (typeof data.currentTime === 'number') this.currentTime = data.currentTime;
           if (typeof data.duration === 'number') this.duration = data.duration;
+          if (typeof data.isPlaying === 'boolean' && data.isPlaying !== this.isPlaying) {
+            this.isPlaying = data.isPlaying;
+            this.playStateCallbacks.forEach((cb) => cb(this.isPlaying));
+          }
+          if (
+            this.nativePlaylistActive &&
+            typeof data.songId === 'string' &&
+            data.songId.length > 0 &&
+            data.songId !== this.currentSource
+          ) {
+            this.currentSource = data.songId;
+            const event: NativeQueueTrackEvent = {
+              songId: data.songId,
+              index: typeof data.index === 'number' ? data.index : -1,
+              reason: 'sync',
+            };
+            this.nativeTrackChangeCallbacks.forEach((cb) => cb(event));
+          }
           this.timeUpdateCallbacks.forEach((cb) => cb(this.currentTime, this.duration));
         }).catch((e) => this.reportNativeWarning('listener_timeUpdate', e));
 
@@ -568,6 +604,7 @@ class AudioEngine {
 
     if (this.isNativeAndroid()) {
       this.nativePlaylistActive = false;
+      this.nativeQueueStateCache.delete(this.getNativePlugin());
       let base64Data = '';
       if (blobOrUrl instanceof Blob) {
         base64Data = await readAudioBlobAsDataUrl(blobOrUrl);
@@ -813,6 +850,10 @@ class AudioEngine {
       fallbackArtworkDataUrl: fallbackArtworkToSend,
     });
 
+    this.nativeQueueStateCache.set(plugin, {
+      songIds: songs.map((s) => s.id),
+    });
+
     if (fallbackArtworkToSend && nextFallbackSig) {
       artCache.fallbackSig = nextFallbackSig;
     }
@@ -827,6 +868,67 @@ class AudioEngine {
           artCache.artSigs.delete(oldestKey);
         }
       }
+    }
+  }
+
+  public canFastSkipNativeQueue(songs: Song[]): boolean {
+    if (!this.isNativeAndroid() || !this.nativePlaylistActive || songs.length === 0) {
+      return false;
+    }
+    const plugin = this.getNativePlugin();
+    if (typeof plugin.skipToIndex !== 'function') {
+      return false;
+    }
+    const cached = this.nativeQueueStateCache.get(plugin);
+    if (!cached || cached.songIds.length !== songs.length) {
+      return false;
+    }
+    for (let i = 0; i < songs.length; i++) {
+      if (cached.songIds[i] !== songs[i].id) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public async skipToNativeQueueIndex(
+    songs: Song[],
+    activeIndex: number,
+    options: {
+      startPosition?: number;
+      autoPlay?: boolean;
+      repeatMode?: RepeatMode;
+      autoplayNext?: boolean;
+      resolvedActiveUri?: string;
+    } = {}
+  ): Promise<boolean> {
+    if (!this.canFastSkipNativeQueue(songs) || activeIndex < 0 || activeIndex >= songs.length) {
+      return false;
+    }
+    const plugin = this.getNativePlugin();
+    const targetSong = songs[activeIndex];
+    try {
+      if (
+        options.resolvedActiveUri &&
+        !options.resolvedActiveUri.startsWith('blob:') &&
+        this.nativeTrackUriCache.get(targetSong.id) !== options.resolvedActiveUri &&
+        targetSong.audioUrl !== options.resolvedActiveUri
+      ) {
+        await this.updateNativeQueueItemUri(targetSong.id, options.resolvedActiveUri, false);
+      }
+      await plugin.skipToIndex!({
+        index: activeIndex,
+        songId: targetSong.id,
+        startPosition: options.startPosition ?? 0,
+        autoPlay: options.autoPlay ?? false,
+        repeatMode: options.repeatMode,
+        autoplayNext: options.autoplayNext,
+      });
+      this.currentSource = targetSong.id;
+      return true;
+    } catch (e) {
+      this.reportNativeWarning('skipToIndex', e);
+      return false;
     }
   }
 

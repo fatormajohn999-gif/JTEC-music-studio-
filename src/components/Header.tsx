@@ -11,7 +11,7 @@ interface HeaderProps {
   onBackFromSettings?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({
+export const Header: React.FC<HeaderProps> = React.memo(({
   onOpenSearch,
   onOpenSettings,
   onOpenEffects,
@@ -31,7 +31,7 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header
       role="banner"
-      className="sticky top-0 z-40 w-full shrink-0 bg-[#060810]/95 backdrop-blur-2xl border-b border-white/10 transition-colors"
+      className="sticky top-0 z-40 w-full shrink-0 bg-[#060810]/[0.97] border-b border-white/10 transition-colors"
       style={{
         paddingTop: 'max(0.625rem, env(safe-area-inset-top, 0px))',
         paddingLeft: 'max(1rem, env(safe-area-inset-left, 0px))',
@@ -153,4 +153,4 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
     </header>
   );
-};
+});

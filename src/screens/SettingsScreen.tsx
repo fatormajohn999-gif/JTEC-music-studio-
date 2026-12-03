@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Settings as SettingsIcon, Eye, HardDrive, 
   Trash2, ShieldCheck, Check, RefreshCw, Cloud,
@@ -51,19 +51,20 @@ interface SettingsScreenProps {
   onDeleteMultipleSongs?: (songIds: string[]) => Promise<void>;
   onUpdateSettings: (newSettings: AppSettings) => void;
   onClearLibrary: () => void;
-  sleepTimer: SleepTimerState;
-  onStartSleepTimer: (minutes: number) => void;
-  onCancelSleepTimer: () => void;
-  onExtendSleepTimer: (minutes?: number) => void;
+  sleepTimer?: SleepTimerState;
+  onStartSleepTimer?: (minutes: number) => void;
+  onCancelSleepTimer?: () => void;
+  onExtendSleepTimer?: (minutes?: number) => void;
   onResetSoundAndVisual?: () => Promise<void> | void;
   onNavigateToCloud?: () => void;
   initialSubView?: SettingsSubView;
   onSubViewChange?: (subView: SettingsSubView) => void;
+  isActive?: boolean;
 }
 
 type SettingsGroup = 'playback' | 'appearance' | 'storage' | 'notifications' | 'about';
 
-export const SettingsScreen: React.FC<SettingsScreenProps> = ({
+export const SettingsScreen: React.FC<SettingsScreenProps> = React.memo(({
   settings,
   storageStats,
   songs = [],
@@ -79,6 +80,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onNavigateToCloud,
   initialSubView,
   onSubViewChange,
+  isActive = true,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastScrollTopRef = useRef<number>(0);
@@ -164,7 +166,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [showManageDownloads, setShowManageDownloads] = useState(false);
   const [widgetPinFeedback, setWidgetPinFeedback] = useState<'idle' | 'requested' | 'unsupported'>('idle');
   const [isRequestingWidgetPin, setIsRequestingWidgetPin] = useState(false);
-  const downloadedSongs = (songs || []).filter((s) => s.hasStoredBlob);
+  const downloadedSongs = useMemo(
+    () => (songs || []).filter((s) => s.hasStoredBlob),
+    [songs]
+  );
 
   // Wi-Fi only download setting (default off)
   const wifiOnly = settings.downloadOnWifiOnly ?? false;
@@ -187,20 +192,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   // Restore scroll position on initial mount if saved
   useEffect(() => {
+    if (!isActive) return;
     const scrollParent = containerRef.current?.closest('main');
     const saved = getSavedScrollPosition('settings:main');
     if (saved > 0) {
       restoreScroll(scrollParent, saved);
     }
-  }, []);
+  }, [isActive]);
 
-  // Sync persistent storage status
+  // Sync persistent storage status only when Settings is active
   useEffect(() => {
+    if (!isActive) return;
     StorageService.isStoragePersisted().then((p) => setPersistedStatus(p));
-  }, [storageStats.isPersisted]);
+  }, [isActive, storageStats.isPersisted]);
 
-  // Sync notification status on focus and visibility
+  // Sync notification status on focus and visibility only while Settings is active
   useEffect(() => {
+    if (!isActive) return;
     let mounted = true;
     const checkNotification = () => {
       NotificationPermissionManager.getPermissionStatus().then((status) => {
@@ -218,7 +226,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       window.removeEventListener('focus', checkNotification);
       document.removeEventListener('visibilitychange', checkNotification);
     };
-  }, []);
+  }, [isActive]);
 
   const handleRequestPersist = async () => {
     const granted = await StorageService.requestPersistentStorage();
@@ -312,7 +320,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
       {/* HOW TO ENABLE NOTIFICATIONS MODAL */}
       {showHowToModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 animate-in fade-in">
           <div className="bg-slate-900 border border-white/10 rounded-3xl p-6 max-w-md w-full space-y-4 shadow-2xl relative">
             <button
               onClick={() => setShowHowToModal(false)}
@@ -1063,7 +1071,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
       {/* Confirmation Modal for Resetting Sound & Visual Settings */}
       {showResetSoundVisualConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 animate-in fade-in duration-200">
           <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-white/10 p-6 space-y-4 shadow-2xl animate-in zoom-in-95 duration-200">
             <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-400 flex items-center justify-center mx-auto">
               <RefreshCw className="w-6 h-6" />
@@ -1126,4 +1134,4 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       )}
     </>
   );
-};
+});

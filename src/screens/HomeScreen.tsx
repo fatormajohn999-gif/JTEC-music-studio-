@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   Upload,
   Play,
@@ -54,7 +54,7 @@ interface HomeScreenProps {
   onReloadPWA?: () => void;
 }
 
-export const HomeScreen: React.FC<HomeScreenProps> = ({
+export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
   songs,
   playlists,
   recentlyPlayed,
@@ -80,10 +80,21 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   isPWAUpdating = false,
   onReloadPWA,
 }) => {
-  const favoriteSongs = songs.filter((s) => s.isFavorite);
-  const recentlyAdded = [...songs]
-    .sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0))
-    .slice(0, 6);
+  const favoriteSongs = useMemo(() => songs.filter((s) => s.isFavorite), [songs]);
+  const recentlyAdded = useMemo(() => {
+    if (songs.length === 0) return [];
+    const top: Song[] = [];
+    for (let i = 0; i < songs.length; i++) {
+      const s = songs[i];
+      const ts = s.dateAdded || 0;
+      if (top.length < 6 || ts > (top[top.length - 1].dateAdded || 0)) {
+        top.push(s);
+        top.sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
+        if (top.length > 6) top.pop();
+      }
+    }
+    return top;
+  }, [songs]);
 
   const hasNativeUpdate = isNativeAndroid() && Boolean(nativeUpdateInfo?.hasUpdate);
   const showWebUpdateBanner = !isNativeAndroid() && Boolean(isPWAUpdateAvailable);
@@ -364,6 +375,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <img
                       src={song.artworkUrl || './pwa-192x192.png'}
                       alt={song.title}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
                     />
                     <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
@@ -440,6 +453,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <img
                       src={song.artworkUrl || './pwa-192x192.png'}
                       alt={song.title}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                     <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
@@ -511,6 +526,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <img
                       src={song.artworkUrl || './pwa-192x192.png'}
                       alt={song.title}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                     <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
@@ -553,4 +570,4 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       )}
     </div>
   );
-};
+});
