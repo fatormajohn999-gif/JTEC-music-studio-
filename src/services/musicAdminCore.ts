@@ -15,6 +15,11 @@ export function isAllowedMusicProject(value: unknown): value is ManagedMusicCate
   );
 }
 
+export const SUPABASE_TUS_CHUNK_SIZE = 6 * 1024 * 1024; // Required 6 MB chunk size for Supabase Storage TUS
+export const SUPABASE_TUS_RETRY_DELAYS = [0, 3000, 5000, 10000, 20000] as const;
+
+let uniquePathCounter = 0;
+
 export function sanitizeStorageFileName(fileName: string, fallback = 'file'): string {
   const base = String(fileName || fallback)
     .split(/[\\/]/)
@@ -30,6 +35,51 @@ export function buildSafeStoragePath(prefix: 'tracks' | 'covers', rawName: strin
     throw new Error('Invalid storage path.');
   }
   return candidate;
+}
+
+export function buildUniqueStoragePath(
+  prefix: 'tracks' | 'covers',
+  rawName: string,
+  uniqueToken?: string
+): string {
+  const safeName = sanitizeStorageFileName(rawName, prefix === 'tracks' ? 'track.mp3' : 'cover.jpg');
+  uniquePathCounter = (uniquePathCounter + 1) % 100000;
+  const entropy =
+    uniqueToken?.replace(/[^a-zA-Z0-9_-]/g, '') ||
+    (typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().slice(0, 8)
+      : `${Math.random().toString(36).slice(2, 8)}${uniquePathCounter.toString(36)}`);
+  const stamp = `${Date.now()}_${entropy}`;
+  const candidate = `${prefix}/${stamp}_${safeName}`;
+  if (candidate.includes('..')) {
+    throw new Error('Invalid storage path.');
+  }
+  return candidate;
+}
+
+export function deriveDirectStorageTusEndpoint(supabaseUrl: string): string {
+  const trimmed = String(supabaseUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    throw new Error('Supabase URL is required for resumable upload.');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname;
+    if (host.endsWith('.supabase.co') && !host.endsWith('.storage.supabase.co')) {
+      const ref = host.slice(0, -'.supabase.co'.length);
+      return `${parsed.protocol}//${ref}.storage.supabase.co/storage/v1/upload/resumable`;
+    }
+    return `${parsed.origin}/storage/v1/upload/resumable`;
+  } catch {
+    return `${trimmed}/storage/v1/upload/resumable`;
+  }
+}
+
+export function isDeterministicContentHash(rawHash: string): boolean {
+  const h = String(rawHash || '').trim();
+  if (!h) return false;
+  if (/^sha256_\d{10,16}$/i.test(h)) return false;
+  return h.length >= 16;
 }
 
 export function validateStorageObjectPath(rawPath: string, expectedBucket: 'music' | 'artwork'): string {

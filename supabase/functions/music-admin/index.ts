@@ -28,6 +28,9 @@ interface ProjectServerConfig {
   artworkBucket: string;
   tableName: string;
   isConfigured: boolean;
+  hasUrl: boolean;
+  hasAdminKey: boolean;
+  missingEnvHints: string[];
 }
 
 interface VerifiedOwnerContext {
@@ -37,6 +40,7 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
+const EDGE_FUNCTION_VERSION = '2026-12-03-tus-bulk-v2';
 
 function isOriginAllowed(origin: string | null): boolean {
   if (!origin) return false;
@@ -54,7 +58,8 @@ function isOriginAllowed(origin: string | null): boolean {
     /^http:\/\/127\.0\.0\.1:\d+$/.test(origin) ||
     /^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin) ||
     /^https:\/\/[a-z0-9-]+\.aistudio\.google\.com$/i.test(origin) ||
-    /^https:\/\/[a-z0-9-]+\.usercontent\.goog$/i.test(origin)
+    /^https:\/\/[a-z0-9-]+\.usercontent\.goog$/i.test(origin) ||
+    /^https:\/\/ais-(?:dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)?\.run\.app$/i.test(origin)
   );
 }
 
@@ -62,10 +67,27 @@ function buildCorsHeaders(origin: string | null): Record<string, string> {
   const allowedOrigin = isOriginAllowed(origin) ? origin! : 'https://localhost';
   return {
     'Access-Control-Allow-Origin': allowedOrigin,
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-upsert',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
   };
+}
+
+function deriveDirectStorageTusEndpoint(supabaseUrl: string): string {
+  const trimmed = String(supabaseUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname;
+    if (host.endsWith('.supabase.co') && !host.endsWith('.storage.supabase.co')) {
+      const ref = host.slice(0, -'.supabase.co'.length);
+      return `${parsed.protocol}//${ref}.storage.supabase.co/storage/v1/upload/resumable`;
+    }
+    return `${parsed.origin}/storage/v1/upload/resumable`;
+  } catch {
+    return `${trimmed}/storage/v1/upload/resumable`;
+  }
 }
 
 function jsonResponse(
@@ -95,6 +117,9 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
     const main = getMainServerAuthConfig();
     const musicBucket = (Deno.env.get('MUSIC_ADMIN_MAIN_BUCKET') || 'music').trim();
     const tableName = (Deno.env.get('MUSIC_ADMIN_MAIN_TABLE') || 'songs').trim();
+    const missingEnvHints: string[] = [];
+    if (!main.url) missingEnvHints.push('MUSIC_ADMIN_MAIN_URL');
+    if (!main.adminKey) missingEnvHints.push('MUSIC_ADMIN_MAIN_KEY');
     return {
       key: 'jtec_main',
       label: 'JTEC MUSIC',
@@ -104,6 +129,9 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
       artworkBucket: 'artwork',
       tableName,
       isConfigured: Boolean(main.url && main.adminKey),
+      hasUrl: Boolean(main.url),
+      hasAdminKey: Boolean(main.adminKey),
+      missingEnvHints,
     };
   }
 
@@ -121,6 +149,9 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
     ).trim();
     const musicBucket = (Deno.env.get('MUSIC_ADMIN_NASHEED_BUCKET') || 'music').trim();
     const tableName = (Deno.env.get('MUSIC_ADMIN_NASHEED_TABLE') || 'songs').trim();
+    const missingEnvHints: string[] = [];
+    if (!url) missingEnvHints.push('MUSIC_ADMIN_NASHEED_URL');
+    if (!adminKey) missingEnvHints.push('MUSIC_ADMIN_NASHEED_KEY');
     return {
       key: 'nasheed',
       label: 'NASHEED',
@@ -130,6 +161,9 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
       artworkBucket: 'artwork',
       tableName,
       isConfigured: Boolean(url && adminKey),
+      hasUrl: Boolean(url),
+      hasAdminKey: Boolean(adminKey),
+      missingEnvHints,
     };
   }
 
@@ -146,6 +180,9 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
   ).trim();
   const musicBucket = (Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_BUCKET') || 'music').trim();
   const tableName = (Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_TABLE') || 'songs').trim();
+  const missingEnvHints: string[] = [];
+  if (!url) missingEnvHints.push('MUSIC_ADMIN_LOVE_CHILL_URL');
+  if (!adminKey) missingEnvHints.push('MUSIC_ADMIN_LOVE_CHILL_KEY');
   return {
     key: 'love_chill',
     label: 'LOVE & CHILL',
@@ -155,6 +192,9 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
     artworkBucket: 'artwork',
     tableName,
     isConfigured: Boolean(url && adminKey),
+    hasUrl: Boolean(url),
+    hasAdminKey: Boolean(adminKey),
+    missingEnvHints,
   };
 }
 
@@ -501,6 +541,152 @@ async function writeAuditLogBestEffort(
   }
 }
 
+function isDeterministicContentHash(rawHash: string): boolean {
+  const h = String(rawHash || '').trim();
+  if (!h) return false;
+  // Synthetic fallback hashes are strictly numeric timestamps like sha256_1733200000000
+  if (/^sha256_\d{10,16}$/i.test(h)) return false;
+  return h.length >= 16;
+}
+
+async function findExistingSongByPathOrHash(
+  client: SupabaseClient,
+  tableName: string,
+  filePath: string,
+  fileHash: string
+): Promise<Record<string, any> | null> {
+  if (filePath) {
+    const byFilePath = await client
+      .from(tableName)
+      .select('*')
+      .eq('file_path', filePath)
+      .limit(1)
+      .maybeSingle();
+    if (!byFilePath.error && byFilePath.data) {
+      return byFilePath.data;
+    }
+
+    const byStoragePath = await client
+      .from(tableName)
+      .select('*')
+      .eq('storage_path', filePath)
+      .limit(1)
+      .maybeSingle();
+    if (!byStoragePath.error && byStoragePath.data) {
+      return byStoragePath.data;
+    }
+  }
+
+  if (isDeterministicContentHash(fileHash)) {
+    const byHash = await client
+      .from(tableName)
+      .select('*')
+      .eq('file_hash', fileHash)
+      .limit(1)
+      .maybeSingle();
+    if (!byHash.error && byHash.data) {
+      return byHash.data;
+    }
+  }
+
+  return null;
+}
+
+async function isAudioPathReferencedInTable(
+  client: SupabaseClient,
+  tableName: string,
+  audioPath: string
+): Promise<boolean> {
+  const byFilePath = await client
+    .from(tableName)
+    .select('id')
+    .eq('file_path', audioPath)
+    .limit(1)
+    .maybeSingle();
+  if (!byFilePath.error && byFilePath.data) return true;
+
+  const byStoragePath = await client
+    .from(tableName)
+    .select('id')
+    .eq('storage_path', audioPath)
+    .limit(1)
+    .maybeSingle();
+  if (!byStoragePath.error && byStoragePath.data) return true;
+
+  return false;
+}
+
+async function isCoverPathReferencedInTable(
+  client: SupabaseClient,
+  tableName: string,
+  coverPath: string
+): Promise<boolean> {
+  const pattern = `%/${coverPath}%`;
+  const byCoverUrl = await client
+    .from(tableName)
+    .select('id')
+    .ilike('cover_url', pattern)
+    .limit(1)
+    .maybeSingle();
+  if (!byCoverUrl.error && byCoverUrl.data) return true;
+
+  const byArtworkUrl = await client
+    .from(tableName)
+    .select('id')
+    .ilike('artwork_url', pattern)
+    .limit(1)
+    .maybeSingle();
+  if (!byArtworkUrl.error && byArtworkUrl.data) return true;
+
+  return false;
+}
+
+async function probeProjectStatus(cfg: ProjectServerConfig): Promise<Record<string, unknown>> {
+  const base: Record<string, unknown> = {
+    configured: cfg.isConfigured,
+    label: cfg.label,
+    musicBucket: cfg.musicBucket,
+    artworkBucket: cfg.artworkBucket,
+    tableName: cfg.tableName,
+    hasUrl: cfg.hasUrl,
+    hasAdminKey: cfg.hasAdminKey,
+    missingEnvHints: cfg.missingEnvHints,
+    dbReachable: false,
+    musicBucketReady: false,
+    artworkBucketReady: false,
+    diagnosticsError: cfg.isConfigured ? null : `Missing server secrets: ${cfg.missingEnvHints.join(', ')}`,
+  };
+
+  if (!cfg.isConfigured) {
+    return base;
+  }
+
+  try {
+    const client = makeTargetClient(cfg);
+    const [dbRes, musicRes, artRes] = await Promise.all([
+      client.from(cfg.tableName).select('id').limit(1),
+      client.storage.from(cfg.musicBucket).list('', { limit: 1 }),
+      client.storage.from(cfg.artworkBucket).list('', { limit: 1 }),
+    ]);
+
+    base.dbReachable = !dbRes.error;
+    base.musicBucketReady = !musicRes.error;
+    base.artworkBucketReady = !artRes.error;
+
+    const errors: string[] = [];
+    if (dbRes.error) errors.push(`DB: ${dbRes.error.message}`);
+    if (musicRes.error) errors.push(`Music bucket: ${musicRes.error.message}`);
+    if (artRes.error) errors.push(`Artwork bucket: ${artRes.error.message}`);
+    if (errors.length > 0) {
+      base.diagnosticsError = errors.join(' | ');
+    }
+  } catch (err: any) {
+    base.diagnosticsError = err?.message || 'Status probe failed.';
+  }
+
+  return base;
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('Origin');
   const corsHeaders = buildCorsHeaders(origin);
@@ -532,21 +718,21 @@ Deno.serve(async (req: Request) => {
 
   // 1. Server status across the 3 music projects (never touches JTEC Party)
   if (action === 'status') {
+    const [mainStatus, nasheedStatus, loveChillStatus] = await Promise.all([
+      probeProjectStatus(getTargetProjectConfig('jtec_main')),
+      probeProjectStatus(getTargetProjectConfig('nasheed')),
+      probeProjectStatus(getTargetProjectConfig('love_chill')),
+    ]);
     const projects: Record<TargetProject, Record<string, unknown>> = {
-      jtec_main: (() => {
-        const c = getTargetProjectConfig('jtec_main');
-        return { configured: c.isConfigured, label: c.label, musicBucket: c.musicBucket, artworkBucket: c.artworkBucket, tableName: c.tableName };
-      })(),
-      nasheed: (() => {
-        const c = getTargetProjectConfig('nasheed');
-        return { configured: c.isConfigured, label: c.label, musicBucket: c.musicBucket, artworkBucket: c.artworkBucket, tableName: c.tableName };
-      })(),
-      love_chill: (() => {
-        const c = getTargetProjectConfig('love_chill');
-        return { configured: c.isConfigured, label: c.label, musicBucket: c.musicBucket, artworkBucket: c.artworkBucket, tableName: c.tableName };
-      })(),
+      jtec_main: mainStatus,
+      nasheed: nasheedStatus,
+      love_chill: loveChillStatus,
     };
-    return jsonResponse(200, { ok: true, ownerEmail: auth.owner.email, projects }, corsHeaders);
+    return jsonResponse(
+      200,
+      { ok: true, version: EDGE_FUNCTION_VERSION, ownerEmail: auth.owner.email, projects },
+      corsHeaders
+    );
   }
 
   // 2. Privileged recursive Storage Monitor stats across the 3 music projects
@@ -646,6 +832,7 @@ Deno.serve(async (req: Request) => {
       {
         error: `Server credentials for ${cfg.label} (${targetProject}) are not configured in Edge Function secrets.`,
         code: 'PROJECT_NOT_CONFIGURED',
+        missingEnvHints: cfg.missingEnvHints,
       },
       corsHeaders
     );
@@ -673,8 +860,11 @@ Deno.serve(async (req: Request) => {
       const bucketKind = body?.bucket === 'artwork' ? 'artwork' : 'music';
       const bucketName = bucketKind === 'artwork' ? cfg.artworkBucket : cfg.musicBucket;
       const safePath = validateSafeObjectPath(String(body?.path || ''), bucketKind);
+      const upsert = Boolean(body?.upsert);
 
-      const { data, error } = await targetClient.storage.from(bucketName).createSignedUploadUrl(safePath);
+      const { data, error } = await targetClient.storage
+        .from(bucketName)
+        .createSignedUploadUrl(safePath, { upsert });
       if (error || !data?.signedUrl || !data?.token) {
         return jsonResponse(400, { error: error?.message || 'Could not create signed upload URL.' }, corsHeaders);
       }
@@ -689,9 +879,37 @@ Deno.serve(async (req: Request) => {
           path: safePath,
           bucket: bucketName,
           publicUrl: pubData?.publicUrl || '',
+          tusEndpoint: deriveDirectStorageTusEndpoint(cfg.url),
         },
         corsHeaders
       );
+    }
+
+    if (action === 'cleanup-upload') {
+      const removedAudio: string[] = [];
+      const removedCovers: string[] = [];
+
+      const rawAudioPath = body?.audioPath ? String(body.audioPath).trim() : '';
+      if (rawAudioPath) {
+        const safeAudioPath = validateSafeObjectPath(rawAudioPath, 'music');
+        const referenced = await isAudioPathReferencedInTable(targetClient, cfg.tableName, safeAudioPath);
+        if (!referenced) {
+          const { error: rmErr } = await targetClient.storage.from(cfg.musicBucket).remove([safeAudioPath]);
+          if (!rmErr) removedAudio.push(safeAudioPath);
+        }
+      }
+
+      const rawCoverPath = body?.coverPath ? String(body.coverPath).trim() : '';
+      if (rawCoverPath) {
+        const safeCoverPath = validateSafeObjectPath(rawCoverPath, 'artwork');
+        const referenced = await isCoverPathReferencedInTable(targetClient, cfg.tableName, safeCoverPath);
+        if (!referenced) {
+          const { error: rmErr } = await targetClient.storage.from(cfg.artworkBucket).remove([safeCoverPath]);
+          if (!rmErr) removedCovers.push(safeCoverPath);
+        }
+      }
+
+      return jsonResponse(200, { ok: true, removedAudio, removedCovers }, corsHeaders);
     }
 
     if (action === 'insert-song') {
@@ -700,9 +918,26 @@ Deno.serve(async (req: Request) => {
         return jsonResponse(400, { error: 'Song title is required.' }, corsHeaders);
       }
 
-      const filePath = String(song.storage_path || song.file_path || '').trim();
+      const filePath = validateSafeObjectPath(String(song.storage_path || song.file_path || '').trim(), 'music');
       const audioUrl = String(song.public_url || song.audio_url || '').trim();
       const coverUrl = String(song.artwork_url || song.cover_url || '').trim();
+      const fileHash = String(song.file_hash || `sha256_${Date.now()}`).trim();
+      const uploadedCoverPath = body?.uploadedCoverPath
+        ? validateSafeObjectPath(String(body.uploadedCoverPath), 'artwork')
+        : null;
+
+      // Idempotent duplicate check before inserting so retried interrupted uploads never create duplicate DB rows
+      const existingRow = await findExistingSongByPathOrHash(targetClient, cfg.tableName, filePath, fileHash);
+      if (existingRow) {
+        const existingPath = String(existingRow.storage_path || existingRow.file_path || '').trim();
+        if (existingPath && existingPath !== filePath) {
+          await targetClient.storage.from(cfg.musicBucket).remove([filePath]).catch(() => {});
+          if (uploadedCoverPath) {
+            await targetClient.storage.from(cfg.artworkBucket).remove([uploadedCoverPath]).catch(() => {});
+          }
+        }
+        return jsonResponse(200, { ok: true, row: existingRow, deduplicated: true }, corsHeaders);
+      }
 
       const insertPayload = {
         title: song.title.trim().slice(0, 250),
@@ -719,7 +954,7 @@ Deno.serve(async (req: Request) => {
         public_url: audioUrl,
         cover_url: coverUrl,
         artwork_url: coverUrl,
-        file_hash: String(song.file_hash || `sha256_${Date.now()}`),
+        file_hash: fileHash,
       };
 
       const { data: inserted, error: insertErr } = await executeAdaptiveDbOp(insertPayload, (candidate) =>
@@ -728,12 +963,15 @@ Deno.serve(async (req: Request) => {
 
       if (insertErr) {
         // Safe cleanup of newly uploaded objects if database insert failed
-        if (filePath) {
+        const referencedAudio = await isAudioPathReferencedInTable(targetClient, cfg.tableName, filePath);
+        if (filePath && !referencedAudio) {
           await targetClient.storage.from(cfg.musicBucket).remove([filePath]).catch(() => {});
         }
-        const uploadedCoverPath = body?.uploadedCoverPath ? String(body.uploadedCoverPath) : null;
         if (uploadedCoverPath) {
-          await targetClient.storage.from(cfg.artworkBucket).remove([uploadedCoverPath]).catch(() => {});
+          const referencedCover = await isCoverPathReferencedInTable(targetClient, cfg.tableName, uploadedCoverPath);
+          if (!referencedCover) {
+            await targetClient.storage.from(cfg.artworkBucket).remove([uploadedCoverPath]).catch(() => {});
+          }
         }
         return jsonResponse(400, { error: `Database insert failed: ${insertErr.message}` }, corsHeaders);
       }

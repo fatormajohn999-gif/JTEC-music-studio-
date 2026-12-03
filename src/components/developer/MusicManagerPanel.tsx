@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Music, Upload, Trash2, Edit2, RefreshCw, AlertCircle,
   CheckCircle2, Search, Image as ImageIcon, FileAudio,
-  X, Check, HardDrive, Server
+  X, Check, HardDrive, Server, RotateCcw, Copy, Lock
 } from 'lucide-react';
 import { SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -18,7 +18,6 @@ import {
   checkMusicAdminServerStatus,
   listProjectSongsAdmin,
   fetchAllStorageStatsAdmin,
-  uploadSongAdmin,
   updateSongMetadataAdmin,
   replaceSongAudioAdmin,
   replaceSongCoverAdmin,
@@ -26,8 +25,15 @@ import {
   getMaskedCategoryHost,
 } from '../../services/musicAdminApi';
 import {
+  BulkUploadItem,
+  BulkBatchSummary,
+  createInitialBulkQueueItems,
+  analyzeBulkUploadItems,
+  runBulkUploadBatch,
+} from '../../services/bulkUploadManager';
+import {
   extractAudioMetadata,
-  ExtractedMetadata
+  generateProceduralArtwork,
 } from '../../services/id3Parser';
 import {
   resizeImageToJpegDataUrl
@@ -78,19 +84,17 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [isRefreshingStorage, setIsRefreshingStorage] = useState(false);
 
-  // Upload Modal State
+  // Bulk & Single Upload Modal State
   const [showUploadModal, setShowUploadModal] = useState(false);
-  const [audioFileToUpload, setAudioFileToUpload] = useState<File | null>(null);
-  const [coverFileToUpload, setCoverFileToUpload] = useState<File | null>(null);
-  const [uploadTitle, setUploadTitle] = useState('');
-  const [uploadArtist, setUploadArtist] = useState('');
-  const [uploadAlbum, setUploadAlbum] = useState('');
-  const [uploadGenre, setUploadGenre] = useState('');
-  const [uploadDuration, setUploadDuration] = useState(0);
-  const [previewCoverUrl, setPreviewCoverUrl] = useState<string>('');
-  const [isAnalyzingAudio, setIsAnalyzingAudio] = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgressText, setUploadProgressText] = useState('');
+  const [uploadTargetCategory, setUploadTargetCategory] = useState<CloudCategoryKey>('jtec_main');
+  const [bulkQueue, setBulkQueue] = useState<BulkUploadItem[]>([]);
+  const bulkQueueRef = useRef<BulkUploadItem[]>([]);
+  const [isAnalyzingBatch, setIsAnalyzingBatch] = useState(false);
+  const [isBatchUploading, setIsBatchUploading] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<BulkBatchSummary | null>(null);
+  const uploadAbortControllerRef = useRef<AbortController | null>(null);
+  const analysisAbortedRef = useRef(false);
+  const coverTargetItemIdRef = useRef<string | null>(null);
 
   // Edit Metadata Modal State
   const [editingSong, setEditingSong] = useState<CloudSong | null>(null);
@@ -116,6 +120,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
 
   const categoryConfig = SupabaseService.getCategoryConfig(activeCategory);
   const activeMeta = CLOUD_CATEGORIES.find((c) => c.key === activeCategory);
+  const uploadTargetMeta = CLOUD_CATEGORIES.find((c) => c.key === uploadTargetCategory);
 
   const handleMusicAdminFailure = useCallback((err: unknown, fallbackMessage: string) => {
     if (err instanceof MusicAdminError && err.code === 'unauthorized') {
@@ -211,94 +216,151 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
     }
   }, [activeTab, loadAllStorageStats]);
 
-  // Handle Audio File Selection & ID3 Extraction for Upload
-  const handleAudioFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const setQueueSynchronized = useCallback((updater: (prev: BulkUploadItem[]) => BulkUploadItem[]) => {
+    const next = updater(bulkQueueRef.current);
+    bulkQueueRef.current = next;
+    setBulkQueue(next);
+  }, []);
 
-    setAudioFileToUpload(file);
-    setIsAnalyzingAudio(true);
+  const updateBulkQueueItem = useCallback((id: string, patch: Partial<BulkUploadItem>) => {
+    setQueueSynchronized((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+    );
+  }, [setQueueSynchronized]);
+
+  const handleOpenUploadModal = () => {
+    analysisAbortedRef.current = false;
+    setUploadTargetCategory(activeCategory);
+    bulkQueueRef.current = [];
+    setBulkQueue([]);
+    setBatchSummary(null);
+    setShowUploadModal(true);
+  };
+
+  const handleCloseUploadModal = () => {
+    if (isBatchUploading) return;
+    analysisAbortedRef.current = true;
+    bulkQueueRef.current = [];
+    setBulkQueue([]);
+    setBatchSummary(null);
+    setShowUploadModal(false);
+  };
+
+  // Handle Multiple Audio File Selection & Concurrent-Bounded ID3 Extraction
+  const handleAudioFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files: File[] = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0 || isBatchUploading) return;
+
+    analysisAbortedRef.current = false;
+    setBatchSummary(null);
     setErrorMsg(null);
 
+    const newItems = createInitialBulkQueueItems(files, uploadTargetCategory);
+    setQueueSynchronized((prev) => [...prev, ...newItems]);
+    setIsAnalyzingBatch(true);
+
     try {
-      const meta: ExtractedMetadata = await extractAudioMetadata(file);
-      setUploadTitle(meta.title || file.name.replace(/\.[^/.]+$/, ''));
-      setUploadArtist(meta.artist || 'Unknown Artist');
-      setUploadAlbum(meta.album || 'Single');
-      setUploadDuration(meta.duration || 0);
-      setUploadGenre(activeCategory === 'nasheed' ? 'Nasheed' : activeCategory === 'love_chill' ? 'Chill' : 'Super Bass');
-      if (meta.artworkUrl) {
-        setPreviewCoverUrl(meta.artworkUrl);
-      }
-    } catch (err: any) {
-      setErrorMsg('Could not parse audio metadata. You can enter details manually.');
-      setUploadTitle(file.name.replace(/\.[^/.]+$/, ''));
-      setUploadArtist('Unknown Artist');
-      setUploadAlbum('Single');
-      setUploadDuration(0);
+      await analyzeBulkUploadItems(newItems, uploadTargetCategory, updateBulkQueueItem, {
+        isAborted: () => analysisAbortedRef.current,
+      });
     } finally {
-      setIsAnalyzingAudio(false);
+      setIsAnalyzingBatch(false);
     }
   };
 
-  // Handle Cover Image Selection for Upload
-  const handleCoverFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle Custom Cover Image Selection for a Specific Queue Item
+  const handleItemCoverFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    setCoverFileToUpload(file);
+    e.target.value = '';
+    const targetId = coverTargetItemIdRef.current;
+    coverTargetItemIdRef.current = null;
+    if (!file || !targetId) return;
+
     try {
       const dataUrl = await resizeImageToJpegDataUrl(file, 512, 0.85);
-      setPreviewCoverUrl(dataUrl);
-    } catch (err) {
-      setErrorMsg('Could not process cover image.');
+      updateBulkQueueItem(targetId, {
+        coverFile: file,
+        previewCoverUrl: dataUrl,
+      });
+    } catch {
+      setErrorMsg('Could not process selected cover image.');
     }
   };
 
-  // Execute Upload using verified JTEC Main AAL2 session & server-side gateway (or direct jtec_main AAL2)
-  const handleExecuteUpload = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!audioFileToUpload || !uploadTitle.trim()) {
-      setErrorMsg('Please select an audio file and enter a song title.');
-      return;
-    }
+  const handleApplyCoverToPending = (sourceItem: BulkUploadItem) => {
+    if (isBatchUploading) return;
+    setQueueSynchronized((prev) =>
+      prev.map((item) => {
+        if (item.id === sourceItem.id || item.status === 'completed' || item.status === 'uploading') {
+          return item;
+        }
+        return {
+          ...item,
+          coverFile: sourceItem.coverFile,
+          previewCoverUrl: sourceItem.previewCoverUrl,
+        };
+      })
+    );
+  };
 
-    setIsUploading(true);
+  const handleResetItemCover = (item: BulkUploadItem) => {
+    if (isBatchUploading) return;
+    updateBulkQueueItem(item.id, {
+      coverFile: null,
+      previewCoverUrl: generateProceduralArtwork(item.title, item.artist),
+    });
+  };
+
+  const handleRemoveQueueItem = (id: string) => {
+    if (isBatchUploading) return;
+    setQueueSynchronized((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  // Execute Sequential Resumable Batch Upload (Locked to uploadTargetCategory)
+  const handleRunBulkBatch = async () => {
+    if (isBatchUploading || isAnalyzingBatch || bulkQueueRef.current.length === 0) return;
+
+    const controller = new AbortController();
+    uploadAbortControllerRef.current = controller;
+    setIsBatchUploading(true);
+    setBatchSummary(null);
     setErrorMsg(null);
     setSuccessMsg(null);
-    setUploadProgressText('Verifying owner AAL2 session...');
 
     try {
-      await uploadSongAdmin(
+      const summary = await runBulkUploadBatch({
         adminClient,
-        activeCategory,
-        {
-          audioFile: audioFileToUpload,
-          coverFile: coverFileToUpload,
-          previewCoverDataUrl: previewCoverUrl,
-          title: uploadTitle.trim(),
-          artist: uploadArtist.trim() || 'Unknown Artist',
-          album: uploadAlbum.trim() || 'Single',
-          genre: uploadGenre.trim() || 'Music',
-          duration: uploadDuration || 0,
-        },
-        (progressText) => setUploadProgressText(progressText)
-      );
+        targetCategory: uploadTargetCategory,
+        items: bulkQueueRef.current,
+        signal: controller.signal,
+        onItemUpdate: updateBulkQueueItem,
+      });
 
-      setSuccessMsg(`Successfully uploaded "${uploadTitle}" to ${activeMeta?.title || activeCategory}!`);
-      setShowUploadModal(false);
-      setAudioFileToUpload(null);
-      setCoverFileToUpload(null);
-      setUploadTitle('');
-      setUploadArtist('');
-      setUploadAlbum('');
-      setPreviewCoverUrl('');
-      loadCatalogSongs();
+      setBatchSummary(summary);
+      if (summary.succeeded > 0 && uploadTargetCategory === activeCategory) {
+        loadCatalogSongs();
+      }
+      if (summary.unauthorized) {
+        onUnauthorized();
+        setErrorMsg('Owner session authorization expired. Please sign in and verify TOTP again.');
+      } else if (summary.succeeded > 0 && summary.failed === 0 && summary.cancelled === 0) {
+        setSuccessMsg(
+          `Uploaded ${summary.succeeded} track${summary.succeeded === 1 ? '' : 's'} to ${
+            uploadTargetMeta?.title || uploadTargetCategory
+          }.`
+        );
+      }
     } catch (err: unknown) {
-      handleMusicAdminFailure(err, 'Upload failed.');
+      handleMusicAdminFailure(err, 'Bulk upload failed.');
     } finally {
-      setIsUploading(false);
-      setUploadProgressText('');
+      uploadAbortControllerRef.current = null;
+      setIsBatchUploading(false);
     }
+  };
+
+  const handleCancelBatch = () => {
+    uploadAbortControllerRef.current?.abort();
   };
 
   // Save Edit Metadata using verified JTEC Main AAL2 session
@@ -462,18 +524,31 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
         </div>
       </div>
 
-      {/* Cross-project server gateway notice for Nasheed / Love & Chill when Edge Function is not yet deployed */}
-      {serverStatus.checked && activeCategory !== 'jtec_main' && (!serverStatus.available || serverStatus.projects[activeCategory]?.configured === false) && (
+      {/* Cross-project / server gateway notice when Edge Function is undeployed or target secrets are missing */}
+      {serverStatus.checked && (
+        (!serverStatus.available && activeCategory !== 'jtec_main') ||
+        (serverStatus.available && (
+          serverStatus.projects[activeCategory]?.configured === false ||
+          Boolean(serverStatus.projects[activeCategory]?.diagnosticsError)
+        ))
+      ) && (
         <div className="p-4 rounded-xl bg-amber-950/50 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-3">
           <Server className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <p className="font-bold">
               {!serverStatus.available
-                ? `Server gateway (music-admin Edge Function) is not deployed on jtec_main yet`
-                : `Server credentials for ${activeMeta?.title || activeCategory} are not set on music-admin`}
+                ? 'Server gateway (music-admin Edge Function) is not deployed on jtec_main yet'
+                : serverStatus.projects[activeCategory]?.configured === false
+                ? `Server credentials for ${activeMeta?.title || activeCategory} are not set on music-admin`
+                : `Server diagnostics alert for ${activeMeta?.title || activeCategory}`}
             </p>
             <p className="text-amber-200/80 leading-relaxed">
-              Your JTEC Main owner session stays active without re-login. Deploy <code className="font-mono text-amber-100">supabase/functions/music-admin</code> on <code className="font-mono text-amber-100">jtec_main</code> with server-only credentials to upload, edit, replace, or delete tracks in {activeMeta?.title || activeCategory}.
+              Your JTEC Main owner session stays active without re-login.{' '}
+              {!serverStatus.available
+                ? `Deploy supabase/functions/music-admin on jtec_main with server-only secrets to manage ${activeMeta?.title || activeCategory}.`
+                : serverStatus.projects[activeCategory]?.missingEnvHints?.length
+                ? `Missing server secrets: ${serverStatus.projects[activeCategory]!.missingEnvHints!.join(', ')}.`
+                : serverStatus.projects[activeCategory]?.diagnosticsError}
             </p>
           </div>
         </div>
@@ -551,19 +626,11 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  setShowUploadModal(true);
-                  setAudioFileToUpload(null);
-                  setCoverFileToUpload(null);
-                  setUploadTitle('');
-                  setUploadArtist('');
-                  setUploadAlbum('');
-                  setPreviewCoverUrl('');
-                }}
+                onClick={handleOpenUploadModal}
                 className="min-h-[44px] px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 transition cursor-pointer shadow-lg shadow-cyan-500/20 whitespace-nowrap"
               >
                 <Upload className="w-4 h-4 shrink-0" />
-                <span>Upload New Song</span>
+                <span>Upload / Bulk Add</span>
               </button>
 
               <button
@@ -886,162 +953,387 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
         }}
       />
 
-      {/* UPLOAD MODAL */}
-      {showUploadModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-xl p-6 space-y-6 shadow-2xl my-auto">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-800">
-              <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
-                <Upload className="w-5 h-5 text-cyan-400" />
-                <span>Upload to {activeMeta?.title || activeCategory}</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowUploadModal(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {/* BULK & SINGLE UPLOAD MODAL */}
+      {showUploadModal && (() => {
+        const totalCount = bulkQueue.length;
+        const completedCount = bulkQueue.filter((i) => i.status === 'completed').length;
+        const failedCount = bulkQueue.filter((i) => i.status === 'failed').length;
+        const cancelledCount = bulkQueue.filter((i) => i.status === 'cancelled').length;
+        const retryableCount = failedCount + cancelledCount;
+        const pendingCount = bulkQueue.filter((i) => i.status === 'pending').length;
+        const runnableCount = bulkQueue.filter((i) => i.status !== 'completed' && i.status !== 'analyzing').length;
+        const overallPercent =
+          totalCount > 0
+            ? Math.round(bulkQueue.reduce((acc, item) => acc + (item.status === 'completed' ? 100 : item.progressPercent), 0) / totalCount)
+            : 0;
 
-            <form onSubmit={handleExecuteUpload} className="space-y-4">
-              {/* Audio File Picker */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-300 block">Audio File (MP3, FLAC, WAV, AAC)</label>
-                <div 
-                  onClick={() => audioFileInputRef.current?.click()}
-                  className="border-2 border-dashed border-slate-700 hover:border-cyan-400 p-4 sm:p-5 rounded-xl text-center cursor-pointer bg-slate-950/50 transition space-y-1.5"
-                >
-                  <FileAudio className="w-8 h-8 text-cyan-400 mx-auto" />
-                  <p className="text-xs sm:text-sm font-semibold text-white">
-                    {audioFileToUpload ? audioFileToUpload.name : 'Click to select audio file'}
-                  </p>
-                  <p className="text-[11px] text-slate-400">
-                    {isAnalyzingAudio ? 'Extracting ID3 tags and duration...' : 'ID3 metadata & cover art auto-extracted'}
-                  </p>
-                </div>
-                <input
-                  type="file"
-                  ref={audioFileInputRef}
-                  accept="audio/*"
-                  className="hidden"
-                  onChange={handleAudioFileSelected}
-                />
-              </div>
-
-              {/* Song Metadata Fields */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-300">Song Title *</label>
-                  <input
-                    type="text"
-                    required
-                    value={uploadTitle}
-                    onChange={(e) => setUploadTitle(e.target.value)}
-                    placeholder="Song title"
-                    className="w-full min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm focus:border-cyan-400 focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-300">Artist *</label>
-                  <input
-                    type="text"
-                    required
-                    value={uploadArtist}
-                    onChange={(e) => setUploadArtist(e.target.value)}
-                    placeholder="Artist name"
-                    className="w-full min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm focus:border-cyan-400 focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-300">Album</label>
-                  <input
-                    type="text"
-                    value={uploadAlbum}
-                    onChange={(e) => setUploadAlbum(e.target.value)}
-                    placeholder="Album name"
-                    className="w-full min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm focus:border-cyan-400 focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-300">Genre</label>
-                  <input
-                    type="text"
-                    value={uploadGenre}
-                    onChange={(e) => setUploadGenre(e.target.value)}
-                    placeholder="Genre"
-                    className="w-full min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm focus:border-cyan-400 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {/* Cover Artwork Section */}
-              <div className="space-y-2 pt-1">
-                <label className="text-xs font-semibold text-slate-300 block">Cover Artwork (Embedded or Custom)</label>
-                <div className="flex items-center gap-4">
-                  <img
-                    src={previewCoverUrl || './images/cloud/jtec_main.jpg'}
-                    alt="Cover Preview"
-                    className="w-16 h-16 rounded-xl object-cover border border-slate-700 bg-slate-950 shrink-0"
-                  />
-                  <div className="flex-1 space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => coverFileInputRef.current?.click()}
-                      className="min-h-[38px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5" />
-                      <span>Choose Custom Cover Image</span>
-                    </button>
-                    <p className="text-[11px] text-slate-400">
-                      {previewCoverUrl.startsWith('data:image/svg+xml') ? 'Using procedural neon artwork (or extracted ID3 cover).' : 'Cover ready.'}
-                    </p>
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl my-auto">
+              {/* Modal Header */}
+              <div className="flex items-center justify-between gap-3 p-4 sm:p-6 border-b border-slate-800 shrink-0">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold uppercase tracking-wider">
+                      <Lock className="w-3 h-3" />
+                      <span>Target Locked: {uploadTargetMeta?.title || uploadTargetCategory}</span>
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400">
+                      6 MB TUS Resumable · Sequential
+                    </span>
                   </div>
+                  <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                    <Upload className="w-5 h-5 text-cyan-400 shrink-0" />
+                    <span>Upload Music to {uploadTargetMeta?.title || uploadTargetCategory}</span>
+                  </h3>
                 </div>
-                <input
-                  type="file"
-                  ref={coverFileInputRef}
-                  accept="image/*"
-                  className="hidden"
-                  onChange={handleCoverFileSelected}
-                />
-              </div>
 
-              {/* Upload Progress & Action */}
-              <div className="pt-4 border-t border-slate-800 flex items-center justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setShowUploadModal(false)}
-                  className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold transition cursor-pointer"
+                  disabled={isBatchUploading}
+                  onClick={handleCloseUploadModal}
+                  className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                  title={isBatchUploading ? 'Cancel active upload batch before closing' : 'Close'}
                 >
-                  Cancel
-                </button>
-
-                <button
-                  type="submit"
-                  disabled={isUploading || !audioFileToUpload || !uploadTitle.trim()}
-                  className="min-h-[40px] px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition cursor-pointer flex items-center gap-2 disabled:opacity-50"
-                >
-                  {isUploading ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      <span>{uploadProgressText || 'Uploading...'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="w-4 h-4" />
-                      <span>Upload &amp; Save Song</span>
-                    </>
-                  )}
+                  <X className="w-5 h-5" />
                 </button>
               </div>
-            </form>
+
+              {/* Scrollable Queue Body */}
+              <div className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1">
+                {/* Multi-file Audio Dropzone / Picker */}
+                <div className="space-y-2">
+                  <div
+                    onClick={() => {
+                      if (!isBatchUploading) audioFileInputRef.current?.click();
+                    }}
+                    className={`border-2 border-dashed rounded-xl p-4 sm:p-5 text-center transition space-y-1.5 ${
+                      isBatchUploading
+                        ? 'border-slate-800 bg-slate-950/30 opacity-60 cursor-not-allowed'
+                        : 'border-slate-700 hover:border-cyan-400 bg-slate-950/50 cursor-pointer'
+                    }`}
+                  >
+                    <FileAudio className="w-8 h-8 text-cyan-400 mx-auto" />
+                    <p className="text-xs sm:text-sm font-semibold text-white">
+                      {totalCount === 0
+                        ? 'Select one or multiple audio files (MP3, FLAC, WAV, AAC, M4A)'
+                        : `${totalCount} file${totalCount === 1 ? '' : 's'} in queue — click to add more tracks`}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      {isAnalyzingBatch
+                        ? 'Extracting title, artist, album, genre, duration & embedded artwork...'
+                        : 'Metadata & cover art are extracted per file and editable before upload.'}
+                    </p>
+                  </div>
+                  <input
+                    type="file"
+                    ref={audioFileInputRef}
+                    accept="audio/*"
+                    multiple
+                    className="hidden"
+                    onChange={handleAudioFilesSelected}
+                  />
+                  <input
+                    type="file"
+                    ref={coverFileInputRef}
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleItemCoverFileSelected}
+                  />
+                </div>
+
+                {/* Overall Batch Progress Bar */}
+                {totalCount > 0 && (
+                  <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-200">
+                        Batch Progress: {completedCount} / {totalCount} completed
+                        {failedCount > 0 ? ` · ${failedCount} failed` : ''}
+                        {cancelledCount > 0 ? ` · ${cancelledCount} cancelled` : ''}
+                      </span>
+                      <span className="font-mono text-cyan-300 font-bold">{overallPercent}%</span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-cyan-400 transition-all duration-300"
+                        style={{ width: `${overallPercent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Final Batch Summary Banner */}
+                {batchSummary && (
+                  <div
+                    className={`p-4 rounded-xl border text-xs space-y-1.5 ${
+                      batchSummary.failed === 0 && batchSummary.cancelled === 0
+                        ? 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
+                        : 'bg-amber-950/50 border-amber-500/35 text-amber-200'
+                    }`}
+                  >
+                    <p className="font-bold text-sm">
+                      Batch Summary ({uploadTargetMeta?.title || batchSummary.targetCategory})
+                    </p>
+                    <p>
+                      Succeeded: <strong>{batchSummary.succeeded}</strong> · Failed:{' '}
+                      <strong>{batchSummary.failed}</strong> · Cancelled:{' '}
+                      <strong>{batchSummary.cancelled}</strong>
+                      {batchSummary.skippedCompleted > 0
+                        ? ` · Previously completed skipped: ${batchSummary.skippedCompleted}`
+                        : ''}
+                      {batchSummary.deduplicated > 0
+                        ? ` · Deduplicated: ${batchSummary.deduplicated}`
+                        : ''}
+                    </p>
+                    {batchSummary.failed + batchSummary.cancelled > 0 && (
+                      <p className="text-[11px] opacity-90">
+                        Completed tracks are preserved. Click &quot;Retry Failed&quot; below to resume without re-uploading finished songs.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Editable Per-Song Queue List */}
+                {totalCount > 0 && (
+                  <div className="space-y-3">
+                    {bulkQueue.map((item, idx) => {
+                      const isLocked = item.status === 'uploading' || item.status === 'completed';
+                      const durationMins = Math.floor((item.duration || 0) / 60);
+                      const durationSecs = Math.floor((item.duration || 0) % 60).toString().padStart(2, '0');
+                      const sizeMb = (item.file.size / (1024 * 1024)).toFixed(2);
+
+                      return (
+                        <div
+                          key={item.id}
+                          className={`p-3.5 sm:p-4 rounded-xl border space-y-3 ${
+                            item.status === 'completed'
+                              ? 'bg-emerald-950/20 border-emerald-500/30'
+                              : item.status === 'failed'
+                              ? 'bg-rose-950/25 border-rose-500/35'
+                              : item.status === 'uploading'
+                              ? 'bg-cyan-950/20 border-cyan-500/45'
+                              : 'bg-slate-950/60 border-slate-800'
+                          }`}
+                        >
+                          {/* Top Row: Cover Preview + File Meta + Status & Remove */}
+                          <div className="flex items-start gap-3">
+                            <img
+                              src={item.previewCoverUrl || './images/cloud/jtec_main.jpg'}
+                              alt={item.title}
+                              className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl object-cover border border-slate-700 bg-slate-950 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-mono text-slate-400 truncate max-w-[260px]" title={item.file.name}>
+                                  #{idx + 1} · {item.file.name}
+                                </span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
+                                      item.status === 'completed'
+                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                        : item.status === 'failed'
+                                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                                        : item.status === 'cancelled'
+                                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                        : item.status === 'uploading'
+                                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                                        : 'bg-slate-800 text-slate-300 border border-slate-700'
+                                    }`}
+                                  >
+                                    {item.status === 'uploading'
+                                      ? `Uploading ${item.progressPercent}%`
+                                      : item.status === 'completed'
+                                      ? item.deduplicated
+                                        ? 'Deduplicated'
+                                        : 'Completed'
+                                      : item.status}
+                                  </span>
+                                  {!isBatchUploading && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveQueueItem(item.id)}
+                                      className="p-1 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-slate-800 cursor-pointer"
+                                      title="Remove from queue"
+                                    >
+                                      <X className="w-4 h-4" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              <p className="text-[11px] text-slate-400 font-mono">
+                                {sizeMb} MB · {item.duration > 0 ? `${durationMins}:${durationSecs}` : 'Duration auto'} · {item.stageText}
+                              </p>
+
+                              {/* Per-file Cover Quick Actions */}
+                              {!isLocked && !isBatchUploading && (
+                                <div className="flex flex-wrap items-center gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      coverTargetItemIdRef.current = item.id;
+                                      coverFileInputRef.current?.click();
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <ImageIcon className="w-3 h-3" />
+                                    <span>Custom Cover</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResetItemCover(item)}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-[11px] text-slate-300 inline-flex items-center gap-1 cursor-pointer"
+                                    title="Use generated procedural artwork"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Procedural</span>
+                                  </button>
+                                  {totalCount > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleApplyCoverToPending(item)}
+                                      className="px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-[11px] text-cyan-300 inline-flex items-center gap-1 cursor-pointer"
+                                      title="Apply this cover to all pending songs in this batch"
+                                    >
+                                      <Copy className="w-3 h-3" />
+                                      <span>Apply to Pending</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Editable Metadata Grid */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                            <input
+                              type="text"
+                              disabled={isLocked || isBatchUploading}
+                              value={item.title}
+                              onChange={(e) => updateBulkQueueItem(item.id, { title: e.target.value })}
+                              placeholder="Title *"
+                              aria-label={`Title for track ${idx + 1}`}
+                              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-white text-xs focus:border-cyan-400 focus:outline-none disabled:opacity-65"
+                            />
+                            <input
+                              type="text"
+                              disabled={isLocked || isBatchUploading}
+                              value={item.artist}
+                              onChange={(e) => updateBulkQueueItem(item.id, { artist: e.target.value })}
+                              placeholder="Artist"
+                              aria-label={`Artist for track ${idx + 1}`}
+                              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-white text-xs focus:border-cyan-400 focus:outline-none disabled:opacity-65"
+                            />
+                            <input
+                              type="text"
+                              disabled={isLocked || isBatchUploading}
+                              value={item.album}
+                              onChange={(e) => updateBulkQueueItem(item.id, { album: e.target.value })}
+                              placeholder="Album"
+                              aria-label={`Album for track ${idx + 1}`}
+                              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-white text-xs focus:border-cyan-400 focus:outline-none disabled:opacity-65"
+                            />
+                            <input
+                              type="text"
+                              disabled={isLocked || isBatchUploading}
+                              value={item.genre}
+                              onChange={(e) => updateBulkQueueItem(item.id, { genre: e.target.value })}
+                              placeholder="Genre"
+                              aria-label={`Genre for track ${idx + 1}`}
+                              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-white text-xs focus:border-cyan-400 focus:outline-none disabled:opacity-65"
+                            />
+                          </div>
+
+                          {/* Per-File Progress Bar */}
+                          {(item.status === 'uploading' || item.status === 'completed' || item.progressPercent > 0) && (
+                            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className={`h-full transition-all duration-200 ${
+                                  item.status === 'completed'
+                                    ? 'bg-emerald-400'
+                                    : item.status === 'failed'
+                                    ? 'bg-rose-400'
+                                    : 'bg-cyan-400'
+                                }`}
+                                style={{ width: `${item.progressPercent}%` }}
+                              />
+                            </div>
+                          )}
+
+                          {item.errorMsg && (
+                            <p className="text-[11px] text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                              {item.errorMsg}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Modal Footer Controls */}
+              <div className="p-4 sm:p-6 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="text-xs text-slate-400">
+                  {totalCount === 0
+                    ? 'Select files above to build your upload queue.'
+                    : `${pendingCount} ready · ${completedCount} done · ${retryableCount} retryable`}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2.5">
+                  {isBatchUploading ? (
+                    <button
+                      type="button"
+                      onClick={handleCancelBatch}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition cursor-pointer flex items-center gap-1.5"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>Cancel Batch</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleCloseUploadModal}
+                        className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-200 hover:text-white text-xs font-semibold transition cursor-pointer"
+                      >
+                        {completedCount > 0 && runnableCount === 0 ? 'Done' : 'Close'}
+                      </button>
+
+                      {retryableCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={isAnalyzingBatch}
+                          onClick={handleRunBulkBatch}
+                          className="min-h-[40px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                          <span>Retry Failed ({retryableCount})</span>
+                        </button>
+                      )}
+
+                      {pendingCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={isAnalyzingBatch || runnableCount === 0}
+                          onClick={handleRunBulkBatch}
+                          className="min-h-[40px] px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition cursor-pointer flex items-center gap-2 disabled:opacity-50"
+                        >
+                          <Upload className="w-4 h-4" />
+                          <span>
+                            {runnableCount === 1 ? 'Upload & Save Song' : `Upload Queue (${runnableCount})`}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* EDIT METADATA MODAL */}
       {editingSong && (

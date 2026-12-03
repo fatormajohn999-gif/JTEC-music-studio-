@@ -1,0 +1,8 @@
+# Supabase CLI configuration for JTEC Music Edge Functions
+# Deploy `music-admin` to JTEC Main (`jtec_main`) only:
+#   supabase functions deploy music-admin --project-ref <JTEC_MAIN_PROJECT_REF>
+
+[functions.music-admin]
+# `music-admin` handles CORS preflight (OPTIONS -> 204) directly and performs strict
+# cryptographic JWT + AAL2 + TOTP + owner DB verification inside Deno.serve().
+verify_jwt = false

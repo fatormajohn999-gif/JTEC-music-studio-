@@ -1,5 +1,10 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
+  Upload as TusUpload,
+  type UploadOptions as TusUploadOptions,
+  type PreviousUpload as TusPreviousUpload,
+} from 'tus-js-client';
+import {
   SupabaseService,
   CloudCategoryKey,
   CLOUD_CATEGORIES,
@@ -16,7 +21,12 @@ import {
 import {
   isAllowedMusicProject,
   ManagedMusicCategory,
+  SUPABASE_TUS_CHUNK_SIZE,
+  SUPABASE_TUS_RETRY_DELAYS,
   buildSafeStoragePath,
+  buildUniqueStoragePath,
+  deriveDirectStorageTusEndpoint,
+  isDeterministicContentHash,
   buildSongInsertPayload,
   buildAudioUpdatePayload,
   buildCoverUpdatePayload,
@@ -31,7 +41,8 @@ export type MusicAdminErrorCode =
   | 'unauthorized'
   | 'edge_unavailable'
   | 'project_unconfigured'
-  | 'request_failed';
+  | 'request_failed'
+  | 'cancelled';
 
 export class MusicAdminError extends Error {
   readonly code: MusicAdminErrorCode;
@@ -64,6 +75,13 @@ export interface ServerProjectStatus {
   musicBucket: string;
   artworkBucket: string;
   tableName: string;
+  hasUrl?: boolean;
+  hasAdminKey?: boolean;
+  missingEnvHints?: string[];
+  dbReachable?: boolean;
+  musicBucketReady?: boolean;
+  artworkBucketReady?: boolean;
+  diagnosticsError?: string | null;
 }
 
 export interface AdminCatalogListResult {
@@ -73,8 +91,196 @@ export interface AdminCatalogListResult {
   source: 'server' | 'direct_admin' | 'direct_public';
 }
 
+export interface TusUploadLike {
+  start(): void;
+  abort(shouldTerminate?: boolean): Promise<void>;
+  findPreviousUploads(): Promise<TusPreviousUpload[]>;
+  resumeFromPreviousUpload(previousUpload: TusPreviousUpload): void;
+}
+
 export interface MusicAdminApiOptions {
   fetchImpl?: typeof fetch;
+  tusUploadFactory?: (file: File | Blob, options: TusUploadOptions) => TusUploadLike;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new MusicAdminError('cancelled', 'Upload cancelled by user.');
+  }
+}
+
+/**
+ * Computes a deterministic content fingerprint for duplicate prevention and resumable retries.
+ * Hashes full content for <= 25 MB files and deterministic head/mid/tail slices + size for larger files.
+ */
+export async function computeStableFileHash(file: Blob | File): Promise<string> {
+  const size = Number(file.size) || 0;
+  const maxFullHashBytes = 25 * 1024 * 1024;
+  let bytes: Uint8Array;
+
+  if (size <= maxFullHashBytes) {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } else {
+    const sampleSize = 1024 * 1024; // 1 MB head + middle + tail
+    const head = new Uint8Array(await file.slice(0, sampleSize).arrayBuffer());
+    const midOffset = Math.max(0, Math.floor(size / 2) - Math.floor(sampleSize / 2));
+    const mid = new Uint8Array(await file.slice(midOffset, midOffset + sampleSize).arrayBuffer());
+    const tailOffset = Math.max(0, size - sampleSize);
+    const tail = new Uint8Array(await file.slice(tailOffset, size).arrayBuffer());
+    const sizeBytes = new TextEncoder().encode(`|len:${size}`);
+    bytes = new Uint8Array(head.length + mid.length + tail.length + sizeBytes.length);
+    bytes.set(head, 0);
+    bytes.set(mid, head.length);
+    bytes.set(tail, head.length + mid.length);
+    bytes.set(sizeBytes, head.length + mid.length + tail.length);
+  }
+
+  try {
+    if (globalThis.crypto?.subtle?.digest) {
+      const digestInput = new Uint8Array(bytes.byteLength);
+      digestInput.set(bytes);
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', digestInput.buffer);
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `sha256_${hex}`;
+    }
+  } catch {
+    // Fall through to deterministic FNV-1a fingerprint if WebCrypto is unavailable
+  }
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= bytes[i] ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `sha256_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}_${size}`;
+}
+
+async function uploadFileResumableTus(params: {
+  file: File | Blob;
+  tusEndpoint: string;
+  apikey: string;
+  bucketName: string;
+  objectName: string;
+  contentType: string;
+  signature?: string;
+  authorization?: string;
+  upsert?: boolean;
+  signal?: AbortSignal;
+  onByteProgress?: (uploaded: number, total: number, percent: number) => void;
+  options?: MusicAdminApiOptions;
+}): Promise<void> {
+  throwIfAborted(params.signal);
+
+  const headers: Record<string, string> = {
+    apikey: params.apikey,
+    'x-upsert': params.upsert === false ? 'false' : 'true',
+  };
+  if (params.signature) {
+    headers['x-signature'] = params.signature;
+  }
+  if (params.authorization) {
+    headers['authorization'] = params.authorization;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let uploadInstance: TusUploadLike;
+
+    const finishError = (err: MusicAdminError) => {
+      if (settled) return;
+      settled = true;
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onAbort);
+      }
+      reject(err);
+    };
+
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    };
+
+    const tusOptions: TusUploadOptions = {
+      endpoint: params.tusEndpoint,
+      retryDelays: [...SUPABASE_TUS_RETRY_DELAYS],
+      headers,
+      uploadDataDuringCreation: true,
+      removeFingerprintOnSuccess: true,
+      chunkSize: SUPABASE_TUS_CHUNK_SIZE,
+      metadata: {
+        bucketName: params.bucketName,
+        objectName: params.objectName,
+        contentType: params.contentType || 'audio/mpeg',
+        cacheControl: '3600',
+      },
+      onError: (err) => {
+        if (params.signal?.aborted) {
+          finishError(new MusicAdminError('cancelled', 'Upload cancelled by user.'));
+          return;
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err || 'Resumable upload failed.');
+        finishError(
+          new MusicAdminError(
+            'request_failed',
+            sanitizeSecretText(`Resumable audio upload failed: ${rawMsg}`, [params.apikey, params.signature || '', params.authorization || ''])
+          )
+        );
+      },
+      onProgress: (bytesUploaded, bytesTotal) => {
+        const total = bytesTotal > 0 ? bytesTotal : params.file.size;
+        const percent = total > 0 ? Math.min(100, Math.round((bytesUploaded / total) * 100)) : 0;
+        params.onByteProgress?.(bytesUploaded, total, percent);
+      },
+      onSuccess: () => {
+        params.onByteProgress?.(params.file.size, params.file.size, 100);
+        finishSuccess();
+      },
+    };
+
+    uploadInstance = params.options?.tusUploadFactory
+      ? params.options.tusUploadFactory(params.file, tusOptions)
+      : new TusUpload(params.file, tusOptions);
+
+    const onAbort = () => {
+      // Abort transport without terminating server upload state so retry resumes smoothly
+      void Promise.resolve(uploadInstance.abort(false)).catch(() => {});
+      finishError(new MusicAdminError('cancelled', 'Upload cancelled by user.'));
+    };
+
+    if (params.signal) {
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    Promise.resolve(uploadInstance.findPreviousUploads())
+      .then((previousUploads) => {
+        if (settled) return;
+        if (params.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (Array.isArray(previousUploads) && previousUploads.length > 0) {
+          uploadInstance.resumeFromPreviousUpload(previousUploads[0]);
+        }
+        uploadInstance.start();
+      })
+      .catch(() => {
+        if (settled) return;
+        if (params.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        uploadInstance.start();
+      });
+  });
 }
 
 function makeUnauthenticatedClient(category: ManagedMusicCategory): SupabaseClient {
@@ -208,6 +414,70 @@ async function invokeMusicAdminEdge<T = any>(
   }
 
   return payload as T;
+}
+
+async function cleanupOrphanedEdgeUploadBestEffort(
+  adminClient: SupabaseClient,
+  category: ManagedMusicCategory,
+  paths: { audioPath?: string | null; coverPath?: string | null },
+  options: MusicAdminApiOptions = {}
+): Promise<void> {
+  if (!paths.audioPath && !paths.coverPath) return;
+  try {
+    await invokeMusicAdminEdge(
+      adminClient,
+      {
+        action: 'cleanup-upload',
+        targetProject: category,
+        audioPath: paths.audioPath || undefined,
+        coverPath: paths.coverPath || undefined,
+      },
+      options
+    );
+  } catch {
+    // Non-blocking orphan cleanup
+  }
+}
+
+async function findDirectExistingSongByPathOrHash(
+  client: SupabaseClient,
+  tableName: string,
+  filePath: string,
+  fileHash: string
+): Promise<Record<string, any> | null> {
+  try {
+    if (filePath) {
+      const byFilePath = await client
+        .from(tableName)
+        .select('*')
+        .eq('file_path', filePath)
+        .limit(1)
+        .maybeSingle();
+      if (!byFilePath.error && byFilePath.data) return byFilePath.data;
+
+      const byStoragePath = await client
+        .from(tableName)
+        .select('*')
+        .eq('storage_path', filePath)
+        .limit(1)
+        .maybeSingle();
+      if (!byStoragePath.error && byStoragePath.data) return byStoragePath.data;
+    }
+
+    if (isDeterministicContentHash(fileHash)) {
+      const byHash = await client
+        .from(tableName)
+        .select('*')
+        .eq('file_hash', fileHash)
+        .limit(1)
+        .maybeSingle();
+      if (!byHash.error && byHash.data) return byHash.data;
+    }
+  } catch {
+    // Table probe may fail on stripped test mocks; continue to insert
+  }
+
+  return null;
 }
 
 /**
@@ -566,9 +836,11 @@ export async function fetchAllStorageStatsAdmin(
 
 /**
  * Uploads a new track (audio + custom or embedded cover artwork) into the target project.
+ * - Uses official Supabase 6 MB TUS resumable uploads to `<ref>.storage.supabase.co`.
  * - Reuses the owner's persisted JTEC Main AAL2 session (never asks for TOTP again).
  * - Uses `music-admin` Edge Function for `nasheed` and `love_chill` (and `jtec_main` when deployed).
  * - Falls back to `adminClient` ONLY for `jtec_main` if `music-admin` is not deployed yet.
+ * - Propagates artwork/DB failures cleanly and removes orphaned storage objects.
  */
 export async function uploadSongAdmin(
   adminClient: SupabaseClient | null,
@@ -582,18 +854,33 @@ export async function uploadSongAdmin(
     album: string;
     genre: string;
     duration: number;
+    fixedAudioPath?: string;
+    fixedCoverPath?: string | null;
+    fileHash?: string;
   },
   onProgress?: (statusText: string) => void,
-  options: MusicAdminApiOptions = {}
+  options: MusicAdminApiOptions & {
+    signal?: AbortSignal;
+    onByteProgress?: (uploaded: number, total: number, percent: number) => void;
+    onResolvedPaths?: (resolved: { audioPath: string; coverPath: string | null; fileHash: string }) => void;
+    onDeduplicated?: (existingSong: CloudSong) => void;
+  } = {}
 ): Promise<CloudSong | null> {
   if (!isAllowedMusicProject(category)) {
     throw new MusicAdminError('request_failed', 'Protected or invalid music target project.');
   }
 
-  const { client: verifiedAdminClient } = await requireOwnerAal2AccessToken(adminClient);
+  throwIfAborted(options.signal);
+
+  const { accessToken, client: verifiedAdminClient } = await requireOwnerAal2AccessToken(adminClient);
   const cfg = SupabaseService.getCategoryConfig(category);
-  const timestamp = Date.now();
-  const audioPath = buildSafeStoragePath('tracks', `${timestamp}_${params.audioFile.name}`);
+  if (!cfg.isConfigured || !cfg.url || !cfg.anonKey) {
+    throw new MusicAdminError('project_unconfigured', `${category} project URL or anon key is not configured.`);
+  }
+
+  const audioPath = params.fixedAudioPath || buildUniqueStoragePath('tracks', params.audioFile.name);
+  const fileHash = params.fileHash || (await computeStableFileHash(params.audioFile));
+  throwIfAborted(options.signal);
 
   // Prepare cover blob if custom file chosen OR embedded ID3 bitmap extracted (not inline SVG placeholder)
   let coverUploadBody: Blob | File | null = params.coverFile;
@@ -613,11 +900,15 @@ export async function uploadSongAdmin(
     if (extMatch) coverExt = extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1];
   }
 
-  const coverPath = coverUploadBody ? buildSafeStoragePath('covers', `${timestamp}_cover.${coverExt}`) : null;
+  const coverPath = coverUploadBody
+    ? (params.fixedCoverPath || buildUniqueStoragePath('covers', `cover.${coverExt}`))
+    : null;
+
+  options.onResolvedPaths?.({ audioPath, coverPath, fileHash });
 
   // Try server-side Edge Function first
   try {
-    onProgress?.('Requesting authorized server upload URL...');
+    onProgress?.('Authorizing resumable server upload...');
     const audioTicket = await invokeMusicAdminEdge<{
       ok: true;
       signedUrl: string;
@@ -625,6 +916,7 @@ export async function uploadSongAdmin(
       path: string;
       bucket: string;
       publicUrl: string;
+      tusEndpoint?: string;
     }>(
       verifiedAdminClient,
       {
@@ -632,47 +924,66 @@ export async function uploadSongAdmin(
         targetProject: category,
         bucket: 'music',
         path: audioPath,
+        upsert: true,
       },
       options
     );
 
-    const targetPublicClient = makeUnauthenticatedClient(category);
-
-    onProgress?.('Uploading audio file to storage...');
-    const { error: audioPutErr } = await targetPublicClient.storage
-      .from(audioTicket.bucket || cfg.bucket || BUCKET_MUSIC)
-      .uploadToSignedUrl(audioTicket.path, audioTicket.token, params.audioFile, {
-        contentType: params.audioFile.type || 'audio/mpeg',
-        upsert: false,
-      });
-
-    if (audioPutErr) {
-      throw new MusicAdminError('request_failed', `Audio upload failed: ${audioPutErr.message}`);
-    }
+    const tusEndpoint = audioTicket.tusEndpoint || deriveDirectStorageTusEndpoint(cfg.url);
+    onProgress?.('Uploading audio (resumable 6 MB chunks)...');
+    await uploadFileResumableTus({
+      file: params.audioFile,
+      tusEndpoint,
+      apikey: cfg.anonKey,
+      bucketName: audioTicket.bucket || cfg.bucket || BUCKET_MUSIC,
+      objectName: audioTicket.path,
+      contentType: params.audioFile.type || 'audio/mpeg',
+      signature: audioTicket.token,
+      upsert: true,
+      signal: options.signal,
+      onByteProgress: options.onByteProgress,
+      options,
+    });
 
     let finalCoverUrl = params.previewCoverDataUrl || '';
     let uploadedCoverPath: string | null = null;
 
     if (coverUploadBody && coverPath) {
-      onProgress?.('Uploading cover artwork to storage...');
-      const coverTicket = await invokeMusicAdminEdge<{
+      throwIfAborted(options.signal);
+      onProgress?.('Uploading cover artwork...');
+      let coverTicket: {
         ok: true;
         signedUrl: string;
         token: string;
         path: string;
         bucket: string;
         publicUrl: string;
-      }>(
-        verifiedAdminClient,
-        {
-          action: 'create-upload-url',
-          targetProject: category,
-          bucket: 'artwork',
-          path: coverPath,
-        },
-        options
-      );
+      };
+      try {
+        coverTicket = await invokeMusicAdminEdge(
+          verifiedAdminClient,
+          {
+            action: 'create-upload-url',
+            targetProject: category,
+            bucket: 'artwork',
+            path: coverPath,
+            upsert: true,
+          },
+          options
+        );
+      } catch (coverTicketErr) {
+        if (!(coverTicketErr instanceof MusicAdminError && coverTicketErr.code === 'cancelled')) {
+          await cleanupOrphanedEdgeUploadBestEffort(
+            verifiedAdminClient,
+            category,
+            { audioPath: audioTicket.path },
+            options
+          );
+        }
+        throw coverTicketErr;
+      }
 
+      const targetPublicClient = makeUnauthenticatedClient(category);
       const { error: coverPutErr } = await targetPublicClient.storage
         .from(coverTicket.bucket || BUCKET_ARTWORK)
         .uploadToSignedUrl(coverTicket.path, coverTicket.token, coverUploadBody, {
@@ -680,12 +991,24 @@ export async function uploadSongAdmin(
           upsert: true,
         });
 
-      if (!coverPutErr && coverTicket.publicUrl) {
-        finalCoverUrl = coverTicket.publicUrl;
-        uploadedCoverPath = coverTicket.path;
+      if (coverPutErr || !coverTicket.publicUrl) {
+        await cleanupOrphanedEdgeUploadBestEffort(
+          verifiedAdminClient,
+          category,
+          { audioPath: audioTicket.path },
+          options
+        );
+        throw new MusicAdminError(
+          'request_failed',
+          `Cover artwork upload failed: ${coverPutErr?.message || 'Missing public artwork URL.'}`
+        );
       }
+
+      finalCoverUrl = coverTicket.publicUrl;
+      uploadedCoverPath = coverTicket.path;
     }
 
+    throwIfAborted(options.signal);
     onProgress?.('Saving song record to database...');
     const insertPayload = buildSongInsertPayload({
       title: params.title,
@@ -699,10 +1022,10 @@ export async function uploadSongAdmin(
       fileType: params.audioFile.type || 'audio/mpeg',
       audioUrl: audioTicket.publicUrl,
       coverUrl: finalCoverUrl,
-      fileHash: `sha256_${timestamp}`,
+      fileHash,
     });
 
-    const inserted = await invokeMusicAdminEdge<{ ok: true; row?: Record<string, any> }>(
+    const inserted = await invokeMusicAdminEdge<{ ok: true; row?: Record<string, any>; deduplicated?: boolean }>(
       verifiedAdminClient,
       {
         action: 'insert-song',
@@ -713,34 +1036,43 @@ export async function uploadSongAdmin(
       options
     );
 
-    return inserted.row ? normalizeCloudSongRow(inserted.row) : null;
+    const normalized = inserted.row ? normalizeCloudSongRow(inserted.row) : null;
+    if (inserted.deduplicated && normalized) {
+      options.onDeduplicated?.(normalized);
+    }
+    return normalized;
   } catch (err) {
     if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && category === 'jtec_main')) {
       throw err;
     }
 
     // Safe direct fallback ONLY for `jtec_main` using verified JTEC Main AAL2 `adminClient`
-    let uploadedAudioPath: string | null = null;
     let uploadedCoverPath: string | null = null;
+    const musicBucket = cfg.bucket || BUCKET_MUSIC;
+    const tusEndpoint = deriveDirectStorageTusEndpoint(cfg.url);
 
-    onProgress?.('Uploading audio file to JTEC Main storage...');
-    const { error: audioErr } = await verifiedAdminClient.storage
-      .from(cfg.bucket || BUCKET_MUSIC)
-      .upload(audioPath, params.audioFile, { cacheControl: '3600', upsert: false });
+    onProgress?.('Uploading audio to JTEC Main (resumable 6 MB chunks)...');
+    await uploadFileResumableTus({
+      file: params.audioFile,
+      tusEndpoint,
+      apikey: cfg.anonKey,
+      bucketName: musicBucket,
+      objectName: audioPath,
+      contentType: params.audioFile.type || 'audio/mpeg',
+      authorization: `Bearer ${accessToken}`,
+      upsert: true,
+      signal: options.signal,
+      onByteProgress: options.onByteProgress,
+      options,
+    });
 
-    if (audioErr) {
-      throw new MusicAdminError('request_failed', `Audio storage upload failed: ${audioErr.message}`);
-    }
-    uploadedAudioPath = audioPath;
-
-    const { data: audioPub } = verifiedAdminClient.storage
-      .from(cfg.bucket || BUCKET_MUSIC)
-      .getPublicUrl(audioPath);
+    const { data: audioPub } = verifiedAdminClient.storage.from(musicBucket).getPublicUrl(audioPath);
     const audioPublicUrl = audioPub?.publicUrl || '';
 
     let artworkPublicUrl = params.previewCoverDataUrl || '';
     if (coverUploadBody && coverPath) {
-      onProgress?.('Uploading cover artwork to storage...');
+      throwIfAborted(options.signal);
+      onProgress?.('Uploading cover artwork...');
       const { error: coverErr } = await verifiedAdminClient.storage
         .from(BUCKET_ARTWORK)
         .upload(coverPath, coverUploadBody, {
@@ -748,14 +1080,47 @@ export async function uploadSongAdmin(
           cacheControl: '3600',
           upsert: true,
         });
-      if (!coverErr) {
-        uploadedCoverPath = coverPath;
-        const { data: coverPub } = verifiedAdminClient.storage.from(BUCKET_ARTWORK).getPublicUrl(coverPath);
-        if (coverPub?.publicUrl) artworkPublicUrl = coverPub.publicUrl;
+
+      if (coverErr) {
+        const existingBeforeCleanup = await findDirectExistingSongByPathOrHash(
+          verifiedAdminClient,
+          cfg.tableName || 'songs',
+          audioPath,
+          fileHash
+        );
+        if (!existingBeforeCleanup) {
+          await verifiedAdminClient.storage.from(musicBucket).remove([audioPath]).catch(() => {});
+        }
+        throw new MusicAdminError('request_failed', `Cover artwork upload failed: ${coverErr.message}`);
       }
+
+      uploadedCoverPath = coverPath;
+      const { data: coverPub } = verifiedAdminClient.storage.from(BUCKET_ARTWORK).getPublicUrl(coverPath);
+      if (coverPub?.publicUrl) artworkPublicUrl = coverPub.publicUrl;
     }
 
-    onProgress?.('Inserting song record into database...');
+    throwIfAborted(options.signal);
+    onProgress?.('Checking & saving song record to database...');
+
+    const existingRow = await findDirectExistingSongByPathOrHash(
+      verifiedAdminClient,
+      cfg.tableName || 'songs',
+      audioPath,
+      fileHash
+    );
+    if (existingRow) {
+      const existingPath = String(existingRow.storage_path || existingRow.file_path || '').trim();
+      if (existingPath && existingPath !== audioPath) {
+        await verifiedAdminClient.storage.from(musicBucket).remove([audioPath]).catch(() => {});
+        if (uploadedCoverPath) {
+          await verifiedAdminClient.storage.from(BUCKET_ARTWORK).remove([uploadedCoverPath]).catch(() => {});
+        }
+      }
+      const normalized = normalizeCloudSongRow(existingRow);
+      options.onDeduplicated?.(normalized);
+      return normalized;
+    }
+
     const payload = buildSongInsertPayload({
       title: params.title,
       artist: params.artist,
@@ -763,35 +1128,41 @@ export async function uploadSongAdmin(
       genre: params.genre,
       duration: params.duration,
       fileName: params.audioFile.name,
-      filePath: uploadedAudioPath,
+      filePath: audioPath,
       fileSize: params.audioFile.size,
       fileType: params.audioFile.type || 'audio/mpeg',
       audioUrl: audioPublicUrl,
       coverUrl: artworkPublicUrl,
-      fileHash: `sha256_${timestamp}`,
+      fileHash,
     });
 
-    const { error: dbErr } = await executeAdaptiveMutation(payload as unknown as Record<string, unknown>, async (cand) =>
-      await verifiedAdminClient.from(cfg.tableName || 'songs').insert(cand)
+    const insertRes = await executeAdaptiveMutation(
+      payload as unknown as Record<string, unknown>,
+      async (cand) => {
+        const q = verifiedAdminClient.from(cfg.tableName || 'songs').insert(cand) as any;
+        if (q && typeof q.select === 'function') {
+          return await q.select('*').maybeSingle();
+        }
+        return await q;
+      }
     );
 
-    if (dbErr) {
-      if (uploadedAudioPath) {
-        await verifiedAdminClient.storage.from(cfg.bucket || BUCKET_MUSIC).remove([uploadedAudioPath]).catch(() => {});
-      }
+    if (insertRes.error) {
+      await verifiedAdminClient.storage.from(musicBucket).remove([audioPath]).catch(() => {});
       if (uploadedCoverPath) {
         await verifiedAdminClient.storage.from(BUCKET_ARTWORK).remove([uploadedCoverPath]).catch(() => {});
       }
-      throw new MusicAdminError('request_failed', `Database insert failed: ${dbErr.message}`);
+      throw new MusicAdminError('request_failed', `Database insert failed: ${insertRes.error.message}`);
     }
 
     await recordAdminAuditEvent(verifiedAdminClient, 'song_uploaded', {
       project: category,
       title: params.title.trim(),
-      file_path: uploadedAudioPath,
+      file_path: audioPath,
     });
 
-    return null;
+    const insertedData = (insertRes as { data?: Record<string, any> | null }).data;
+    return insertedData ? normalizeCloudSongRow(insertedData) : null;
   }
 }
 
@@ -860,10 +1231,12 @@ export async function replaceSongAudioAdmin(
     throw new MusicAdminError('request_failed', 'Protected or invalid music target project.');
   }
 
-  const { client: verifiedAdminClient } = await requireOwnerAal2AccessToken(adminClient);
+  const { accessToken, client: verifiedAdminClient } = await requireOwnerAal2AccessToken(adminClient);
   const cfg = SupabaseService.getCategoryConfig(category);
-  const timestamp = Date.now();
-  const newPath = buildSafeStoragePath('tracks', `${timestamp}_${file.name}`);
+  if (!cfg.isConfigured || !cfg.url || !cfg.anonKey) {
+    throw new MusicAdminError('project_unconfigured', `${category} project URL or anon key is not configured.`);
+  }
+  const newPath = buildUniqueStoragePath('tracks', file.name);
 
   try {
     const ticket = await invokeMusicAdminEdge<{
@@ -873,6 +1246,7 @@ export async function replaceSongAudioAdmin(
       path: string;
       bucket: string;
       publicUrl: string;
+      tusEndpoint?: string;
     }>(
       verifiedAdminClient,
       {
@@ -880,21 +1254,22 @@ export async function replaceSongAudioAdmin(
         targetProject: category,
         bucket: 'music',
         path: newPath,
+        upsert: true,
       },
       options
     );
 
-    const targetPublicClient = makeUnauthenticatedClient(category);
-    const { error: putErr } = await targetPublicClient.storage
-      .from(ticket.bucket || cfg.bucket || BUCKET_MUSIC)
-      .uploadToSignedUrl(ticket.path, ticket.token, file, {
-        contentType: file.type || 'audio/mpeg',
-        upsert: false,
-      });
-
-    if (putErr) {
-      throw new MusicAdminError('request_failed', `Audio storage upload failed: ${putErr.message}`);
-    }
+    await uploadFileResumableTus({
+      file,
+      tusEndpoint: ticket.tusEndpoint || deriveDirectStorageTusEndpoint(cfg.url),
+      apikey: cfg.anonKey,
+      bucketName: ticket.bucket || cfg.bucket || BUCKET_MUSIC,
+      objectName: ticket.path,
+      contentType: file.type || 'audio/mpeg',
+      signature: ticket.token,
+      upsert: true,
+      options,
+    });
 
     await invokeMusicAdminEdge(
       verifiedAdminClient,
@@ -917,17 +1292,20 @@ export async function replaceSongAudioAdmin(
       throw err;
     }
 
-    const { error: uploadErr } = await verifiedAdminClient.storage
-      .from(cfg.bucket || BUCKET_MUSIC)
-      .upload(newPath, file, { cacheControl: '3600', upsert: false });
+    const musicBucket = cfg.bucket || BUCKET_MUSIC;
+    await uploadFileResumableTus({
+      file,
+      tusEndpoint: deriveDirectStorageTusEndpoint(cfg.url),
+      apikey: cfg.anonKey,
+      bucketName: musicBucket,
+      objectName: newPath,
+      contentType: file.type || 'audio/mpeg',
+      authorization: `Bearer ${accessToken}`,
+      upsert: true,
+      options,
+    });
 
-    if (uploadErr) {
-      throw new MusicAdminError('request_failed', `Audio storage upload failed: ${uploadErr.message}`);
-    }
-
-    const { data: urlData } = verifiedAdminClient.storage
-      .from(cfg.bucket || BUCKET_MUSIC)
-      .getPublicUrl(newPath);
+    const { data: urlData } = verifiedAdminClient.storage.from(musicBucket).getPublicUrl(newPath);
 
     const payload = buildAudioUpdatePayload({
       filePath: newPath,
@@ -943,12 +1321,12 @@ export async function replaceSongAudioAdmin(
     );
 
     if (dbErr) {
-      await verifiedAdminClient.storage.from(cfg.bucket || BUCKET_MUSIC).remove([newPath]).catch(() => {});
+      await verifiedAdminClient.storage.from(musicBucket).remove([newPath]).catch(() => {});
       throw new MusicAdminError('request_failed', dbErr.message);
     }
 
     if (song.file_path && song.file_path !== newPath) {
-      await verifiedAdminClient.storage.from(cfg.bucket || BUCKET_MUSIC).remove([song.file_path]).catch(() => {});
+      await verifiedAdminClient.storage.from(musicBucket).remove([song.file_path]).catch(() => {});
     }
 
     await recordAdminAuditEvent(verifiedAdminClient, 'song_replaced', {
