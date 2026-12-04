@@ -1,29 +1,39 @@
-import { AudioEffectsConfig, Song, RepeatMode, AudioBands } from '../types/music';
+import { AudioEffectsConfig, AudioBands } from '../types/music';
 import { PersistentSettingsService } from './persistentSettings';
 import { AppLogger } from './appLogger';
+
+const clamp = (val: number, min: number, max: number): number => Math.max(min, Math.min(max, val));
 
 class AudioEngine {
   private audioCtx: AudioContext | null = null;
   private audioElement: HTMLAudioElement | null = null;
+  private sourceElementRef: HTMLAudioElement | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
 
-  // Audio Nodes Graph
+  // Core DSP Spine
   private inputGain: GainNode | null = null;
   private bassFilter: BiquadFilterNode | null = null;
   private trebleFilter: BiquadFilterNode | null = null;
   private dryGain: GainNode | null = null;
+  private mixBusGain: GainNode | null = null;
+  private limiterNode: DynamicsCompressorNode | null = null;
 
-  // Reverb Chain (Lazy initialized)
+  // Reverb Chain (Lazy initialized, disconnected when disabled)
   private reverbInputGain: GainNode | null = null;
   private convolver: ConvolverNode | null = null;
   private reverbWetGain: GainNode | null = null;
-  private static cachedWarmImpulse: AudioBuffer | null = null;
+  private isReverbConnected = false;
+  private reverbDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private static cachedWarmImpulses: Map<number, AudioBuffer> = new Map();
 
-  // Echo Chain (Lazy initialized)
+  // Echo Chain (Lazy initialized, disconnected when disabled)
   private echoInputGain: GainNode | null = null;
   private delayNode: DelayNode | null = null;
+  private delayFeedbackFilter: BiquadFilterNode | null = null;
   private delayFeedback: GainNode | null = null;
   private echoWetGain: GainNode | null = null;
+  private isEchoConnected = false;
+  private echoDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Master & Visualization Nodes
   private masterGain: GainNode | null = null;
@@ -33,13 +43,24 @@ class AudioEngine {
   private timeDataBuffer: Uint8Array | null = null;
   private freqDataBuffer: Uint8Array | null = null;
 
+  // Lifecycle & Concurrency state
   private isInitialized = false;
   private currentObjectUrl: string | null = null;
   private currentSource: string | Blob | null = null;
   private hasRetriedWithoutCors = false;
+  private loadGeneration = 0;
+  private playGeneration = 0;
   private currentEffectsConfig: AudioEffectsConfig = PersistentSettingsService.getAudioEffectsSync();
   private isPartyModeActive = false;
   private partyDriftSpeed = 1.0;
+  private fadeMultiplier = 1.0;
+
+  // Web Audio param de-duplication & recovery state
+  private lastParamTargets = new WeakMap<AudioParam, number>();
+  private resumePromise: Promise<void> | null = null;
+  private lastResumeAttemptMs = 0;
+  private handleContextStateChange: (() => void) | null = null;
+  private visibilityListenerAttached = false;
 
   // Track playback state
   public isPlaying = false;
@@ -53,15 +74,7 @@ class AudioEngine {
   private errorCallbacks: Set<(error: string) => void> = new Set();
 
   constructor() {
-    // Browser audio engine initialization on demand
-  }
-
-  public isAndroidNative(): boolean {
-    return false;
-  }
-
-  public isUsingNativePlaylist(): boolean {
-    return false;
+    // Browser Web Audio engine initialization on demand
   }
 
   public hasSource(): boolean {
@@ -70,12 +83,24 @@ class AudioEngine {
     const locHref = typeof window !== 'undefined' && window.location ? window.location.href : '';
     return Boolean(
       src &&
-      src !== locHref &&
-      src !== 'about:blank' &&
-      !src.endsWith('/') &&
-      !src.endsWith('#')
+        src !== locHref &&
+        src !== 'about:blank' &&
+        !src.endsWith('/') &&
+        !src.endsWith('#')
     );
   }
+
+  private handleVisibilityRecovery = () => {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'visible' &&
+      this.isPlaying &&
+      this.audioElement &&
+      !this.audioElement.paused
+    ) {
+      this.scheduleContextResume();
+    }
+  };
 
   public init() {
     if (this.isInitialized && this.audioElement) return;
@@ -86,6 +111,11 @@ class AudioEngine {
 
     this.audioElement = new Audio();
     this.audioElement.preload = 'auto';
+
+    if (!this.visibilityListenerAttached && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.handleVisibilityRecovery);
+      this.visibilityListenerAttached = true;
+    }
 
     const notifyTimeAndDuration = () => {
       if (this.audioElement) {
@@ -110,6 +140,7 @@ class AudioEngine {
     this.audioElement.addEventListener('play', () => {
       this.enforcePlaybackRateAndPitch();
       this.isPlaying = true;
+      this.scheduleContextResume();
       this.playStateCallbacks.forEach((cb) => cb(true));
     });
 
@@ -162,17 +193,147 @@ class AudioEngine {
     this.isInitialized = true;
   }
 
+  private clearBranchTimers() {
+    if (this.reverbDisconnectTimer) {
+      clearTimeout(this.reverbDisconnectTimer);
+      this.reverbDisconnectTimer = null;
+    }
+    if (this.echoDisconnectTimer) {
+      clearTimeout(this.echoDisconnectTimer);
+      this.echoDisconnectTimer = null;
+    }
+  }
+
+  private safeDisconnect(node: AudioNode | null, target?: AudioNode | null) {
+    if (!node) return;
+    try {
+      if (target && typeof node.disconnect === 'function') {
+        node.disconnect(target);
+      } else if (typeof node.disconnect === 'function') {
+        node.disconnect();
+      }
+    } catch {
+      // Fallback if selective disconnect(target) is unsupported on an environment mock
+      if (target) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private disconnectReverbNodes() {
+    if (!this.isReverbConnected) return;
+    this.safeDisconnect(this.trebleFilter, this.reverbInputGain);
+    this.safeDisconnect(this.reverbInputGain);
+    this.safeDisconnect(this.convolver);
+    this.safeDisconnect(this.reverbWetGain);
+    this.isReverbConnected = false;
+  }
+
+  private disconnectEchoNodes() {
+    if (!this.isEchoConnected) return;
+    this.safeDisconnect(this.trebleFilter, this.echoInputGain);
+    this.safeDisconnect(this.echoInputGain);
+    this.safeDisconnect(this.delayNode);
+    this.safeDisconnect(this.delayFeedbackFilter);
+    this.safeDisconnect(this.delayFeedback);
+    this.safeDisconnect(this.echoWetGain);
+    this.isEchoConnected = false;
+  }
+
+  private teardownWebAudioGraph() {
+    this.clearBranchTimers();
+    this.disconnectReverbNodes();
+    this.disconnectEchoNodes();
+
+    this.safeDisconnect(this.sourceNode);
+    this.safeDisconnect(this.analyserNode);
+    this.safeDisconnect(this.inputGain);
+    this.safeDisconnect(this.bassFilter);
+    this.safeDisconnect(this.trebleFilter);
+    this.safeDisconnect(this.dryGain);
+    this.safeDisconnect(this.mixBusGain);
+    this.safeDisconnect(this.limiterNode);
+    this.safeDisconnect(this.masterGain);
+
+    if (this.audioCtx && this.handleContextStateChange) {
+      try {
+        this.audioCtx.removeEventListener?.('statechange', this.handleContextStateChange);
+      } catch {
+        // ignore
+      }
+    }
+    if (this.audioCtx && typeof this.audioCtx.close === 'function' && (this.audioCtx.state as string) !== 'closed') {
+      try {
+        this.audioCtx.close().catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+
+    this.handleContextStateChange = null;
+    this.audioCtx = null;
+    this.sourceNode = null;
+    this.sourceElementRef = null;
+    this.inputGain = null;
+    this.bassFilter = null;
+    this.trebleFilter = null;
+    this.dryGain = null;
+    this.mixBusGain = null;
+    this.limiterNode = null;
+    this.reverbInputGain = null;
+    this.convolver = null;
+    this.reverbWetGain = null;
+    this.echoInputGain = null;
+    this.delayNode = null;
+    this.delayFeedbackFilter = null;
+    this.delayFeedback = null;
+    this.echoWetGain = null;
+    this.masterGain = null;
+    this.analyserNode = null;
+    this.lastParamTargets = new WeakMap<AudioParam, number>();
+  }
+
   private setupWebAudioNodes() {
     if (!this.audioElement) return;
-    if (this.audioCtx && this.sourceNode) return;
+
+    // If audioElement changed (e.g., reset in tests), tear down previous context/bindings cleanly
+    if (this.sourceElementRef && this.sourceElementRef !== this.audioElement) {
+      this.teardownWebAudioGraph();
+    }
+
+    if (this.audioCtx && this.sourceNode && this.sourceElementRef === this.audioElement) {
+      return;
+    }
 
     try {
       const win = typeof window !== 'undefined' ? window : ({} as any);
       const AudioContextClass = win.AudioContext || win.webkitAudioContext;
       if (!AudioContextClass) return;
-      this.audioCtx = new AudioContextClass();
+
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioContextClass({ latencyHint: 'playback' });
+      } catch {
+        ctx = new AudioContextClass();
+      }
+      this.audioCtx = ctx;
+
+      this.handleContextStateChange = () => {
+        if (!this.audioCtx) return;
+        const state = this.audioCtx.state as string;
+        if ((state === 'suspended' || state === 'interrupted') && this.isPlaying && this.audioElement && !this.audioElement.paused) {
+          this.scheduleContextResume();
+        }
+      };
+      this.audioCtx.addEventListener?.('statechange', this.handleContextStateChange);
 
       this.sourceNode = this.audioCtx.createMediaElementSource(this.audioElement);
+      this.sourceElementRef = this.audioElement;
+
       this.inputGain = this.audioCtx.createGain();
       this.inputGain.gain.value = 1.0;
 
@@ -184,7 +345,7 @@ class AudioEngine {
 
       this.bassFilter = this.audioCtx.createBiquadFilter();
       this.bassFilter.type = 'lowshelf';
-      this.bassFilter.frequency.value = 120;
+      this.bassFilter.frequency.value = 115;
       this.bassFilter.gain.value = 0;
 
       this.trebleFilter = this.audioCtx.createBiquadFilter();
@@ -195,86 +356,231 @@ class AudioEngine {
       this.dryGain = this.audioCtx.createGain();
       this.dryGain.gain.value = 1.0;
 
-      this.masterGain = this.audioCtx.createGain();
-      const baseVol = typeof this.currentEffectsConfig.volume === 'number' ? this.currentEffectsConfig.volume : 1.0;
-      this.masterGain.gain.value = baseVol;
+      this.mixBusGain = this.audioCtx.createGain();
+      this.mixBusGain.gain.value = 1.0;
 
-      // Connect base path
+      // Soft-knee output safety limiter: transparent on normal tracks, catches clipped peaks when effects boost energy
+      if (typeof this.audioCtx.createDynamicsCompressor === 'function') {
+        try {
+          const comp = this.audioCtx.createDynamicsCompressor();
+          comp.threshold.value = -0.8;
+          comp.knee.value = 1.6;
+          comp.ratio.value = 16;
+          comp.attack.value = 0.002;
+          comp.release.value = 0.09;
+          this.limiterNode = comp;
+        } catch {
+          this.limiterNode = null;
+        }
+      }
+
+      this.masterGain = this.audioCtx.createGain();
+      const baseVol = typeof this.currentEffectsConfig.volume === 'number'
+        ? clamp(this.currentEffectsConfig.volume, 0, 1)
+        : 1.0;
+      this.masterGain.gain.value = baseVol * this.fadeMultiplier;
+
+      // Connect core audio path: sourceNode -> inputGain -> bassFilter -> trebleFilter -> dryGain -> mixBusGain -> [limiterNode] -> masterGain -> destination
       this.sourceNode.connect(this.analyserNode);
       this.sourceNode.connect(this.inputGain);
       this.inputGain.connect(this.bassFilter);
       this.bassFilter.connect(this.trebleFilter);
-
       this.trebleFilter.connect(this.dryGain);
-      this.dryGain.connect(this.masterGain);
+      this.dryGain.connect(this.mixBusGain);
+
+      if (this.limiterNode) {
+        this.mixBusGain.connect(this.limiterNode);
+        this.limiterNode.connect(this.masterGain);
+      } else {
+        this.mixBusGain.connect(this.masterGain);
+      }
       this.masterGain.connect(this.audioCtx.destination);
     } catch (e) {
       console.warn('Web Audio API setup warning:', e);
       AppLogger.warning('AudioEngine', 'webaudio_setup_failed', 'Web Audio API setup failed', {
         error: e instanceof Error ? e.message : String(e),
       });
+
+      // CRITICAL SAFETY FALLBACK:
+      // If createMediaElementSource succeeded before a downstream node threw, audioElement is detached from speakers.
+      // Connect sourceNode directly to destination so audio NEVER goes silent.
+      if (this.sourceNode && this.audioCtx) {
+        try {
+          this.safeDisconnect(this.sourceNode);
+          this.sourceNode.connect(this.audioCtx.destination);
+        } catch {
+          // ignore
+        }
+      }
+
+      // Reset partial intermediate nodes so effects code doesn't poke broken nodes
+      this.inputGain = null;
+      this.bassFilter = null;
+      this.trebleFilter = null;
+      this.dryGain = null;
+      this.mixBusGain = null;
+      this.limiterNode = null;
+      this.masterGain = null;
     }
   }
 
-  private ensureReverbNodes() {
-    if (!this.audioCtx || !this.trebleFilter || !this.masterGain || this.convolver) return;
-    try {
-      this.reverbInputGain = this.audioCtx.createGain();
-      this.reverbInputGain.gain.value = 0.0;
-      this.convolver = this.audioCtx.createConvolver();
-      if (!AudioEngine.cachedWarmImpulse) {
-        AudioEngine.cachedWarmImpulse = this.createWarmImpulseResponse(this.audioCtx, 2.2, 3.2);
-      }
-      this.convolver.buffer = AudioEngine.cachedWarmImpulse;
-      this.reverbWetGain = this.audioCtx.createGain();
-      this.reverbWetGain.gain.value = 0.0;
+  private ensureReverbNodes(): boolean {
+    if (!this.audioCtx || !this.trebleFilter || !this.mixBusGain) return false;
 
-      this.trebleFilter.connect(this.reverbInputGain);
-      this.reverbInputGain.connect(this.convolver);
-      this.convolver.connect(this.reverbWetGain);
-      this.reverbWetGain.connect(this.masterGain);
+    if (this.reverbDisconnectTimer) {
+      clearTimeout(this.reverbDisconnectTimer);
+      this.reverbDisconnectTimer = null;
+    }
+
+    try {
+      const sampleRateKey = Math.round(this.audioCtx.sampleRate || 48000);
+      if (!this.convolver) {
+        this.reverbInputGain = this.audioCtx.createGain();
+        this.reverbInputGain.gain.value = 0.0;
+        this.convolver = this.audioCtx.createConvolver();
+        this.convolver.normalize = true;
+        this.reverbWetGain = this.audioCtx.createGain();
+        this.reverbWetGain.gain.value = 0.0;
+      }
+
+      let ir = AudioEngine.cachedWarmImpulses.get(sampleRateKey);
+      if (!ir) {
+        ir = this.createWarmImpulseResponse(this.audioCtx, 1.65, 3.4);
+        if (AudioEngine.cachedWarmImpulses.size >= 4) {
+          const oldestKey = AudioEngine.cachedWarmImpulses.keys().next().value;
+          if (typeof oldestKey === 'number') {
+            AudioEngine.cachedWarmImpulses.delete(oldestKey);
+          }
+        }
+        AudioEngine.cachedWarmImpulses.set(sampleRateKey, ir);
+      }
+
+      if (this.convolver.buffer !== ir) {
+        this.convolver.buffer = ir;
+      }
+
+      if (!this.isReverbConnected && this.reverbInputGain && this.reverbWetGain) {
+        this.trebleFilter.connect(this.reverbInputGain);
+        this.reverbInputGain.connect(this.convolver);
+        this.convolver.connect(this.reverbWetGain);
+        this.reverbWetGain.connect(this.mixBusGain);
+        this.isReverbConnected = true;
+      }
+      return true;
     } catch (e) {
       console.warn('Reverb node setup failed:', e);
+      return false;
     }
   }
 
-  private ensureEchoNodes() {
-    if (!this.audioCtx || !this.trebleFilter || !this.masterGain || this.delayNode) return;
-    try {
-      this.echoInputGain = this.audioCtx.createGain();
-      this.echoInputGain.gain.value = 0.0;
-      this.delayNode = this.audioCtx.createDelay(1.5);
-      this.delayNode.delayTime.value = 0.32;
-      this.delayFeedback = this.audioCtx.createGain();
-      this.delayFeedback.gain.value = 0.35;
-      this.echoWetGain = this.audioCtx.createGain();
-      this.echoWetGain.gain.value = 0.0;
+  private ensureEchoNodes(): boolean {
+    if (!this.audioCtx || !this.trebleFilter || !this.mixBusGain) return false;
 
-      this.trebleFilter.connect(this.echoInputGain);
-      this.echoInputGain.connect(this.delayNode);
-      this.delayNode.connect(this.delayFeedback);
-      this.delayFeedback.connect(this.delayNode);
-      this.delayNode.connect(this.echoWetGain);
-      this.echoWetGain.connect(this.masterGain);
+    if (this.echoDisconnectTimer) {
+      clearTimeout(this.echoDisconnectTimer);
+      this.echoDisconnectTimer = null;
+    }
+
+    try {
+      if (!this.delayNode) {
+        this.echoInputGain = this.audioCtx.createGain();
+        this.echoInputGain.gain.value = 0.0;
+
+        this.delayNode = this.audioCtx.createDelay(1.5);
+        this.delayNode.delayTime.value = 0.34;
+
+        this.delayFeedback = this.audioCtx.createGain();
+        this.delayFeedback.gain.value = 0.0;
+
+        if (typeof this.audioCtx.createBiquadFilter === 'function') {
+          this.delayFeedbackFilter = this.audioCtx.createBiquadFilter();
+          this.delayFeedbackFilter.type = 'lowpass';
+          this.delayFeedbackFilter.frequency.value = 2800;
+          this.delayFeedbackFilter.Q.value = 0.7;
+        }
+
+        this.echoWetGain = this.audioCtx.createGain();
+        this.echoWetGain.gain.value = 0.0;
+      }
+
+      if (!this.isEchoConnected && this.echoInputGain && this.delayNode && this.delayFeedback && this.echoWetGain) {
+        this.trebleFilter.connect(this.echoInputGain);
+        this.echoInputGain.connect(this.delayNode);
+        if (this.delayFeedbackFilter) {
+          this.delayNode.connect(this.delayFeedbackFilter);
+          this.delayFeedbackFilter.connect(this.delayFeedback);
+        } else {
+          this.delayNode.connect(this.delayFeedback);
+        }
+        this.delayFeedback.connect(this.delayNode);
+        this.delayNode.connect(this.echoWetGain);
+        this.echoWetGain.connect(this.mixBusGain);
+        this.isEchoConnected = true;
+      }
+      return true;
     } catch (e) {
       console.warn('Echo node setup failed:', e);
+      return false;
     }
+  }
+
+  private scheduleReverbDisconnect() {
+    if (!this.isReverbConnected) return;
+    if (this.reverbDisconnectTimer) clearTimeout(this.reverbDisconnectTimer);
+    this.reverbDisconnectTimer = setTimeout(() => {
+      this.reverbDisconnectTimer = null;
+      const cfg = this.currentEffectsConfig;
+      const reverbActive = !this.isPartyModeActive && cfg.isEnabled !== false && (cfg.reverbWet || 0) > 0.001;
+      if (!reverbActive) {
+        this.disconnectReverbNodes();
+      }
+    }, 150);
+  }
+
+  private scheduleEchoDisconnect() {
+    if (!this.isEchoConnected) return;
+    if (this.echoDisconnectTimer) clearTimeout(this.echoDisconnectTimer);
+    this.echoDisconnectTimer = setTimeout(() => {
+      this.echoDisconnectTimer = null;
+      const cfg = this.currentEffectsConfig;
+      const echoActive = !this.isPartyModeActive && cfg.isEnabled !== false && (cfg.echoWet || 0) > 0.001;
+      if (!echoActive) {
+        this.disconnectEchoNodes();
+      }
+    }, 150);
   }
 
   private createWarmImpulseResponse(ctx: AudioContext, duration: number, decay: number): AudioBuffer {
-    const sampleRate = ctx.sampleRate;
-    const length = Math.floor(sampleRate * duration);
+    const sampleRate = Math.max(8000, ctx.sampleRate || 48000);
+    const length = Math.max(256, Math.floor(sampleRate * duration));
     const impulse = ctx.createBuffer(2, length, sampleRate);
     const left = impulse.getChannelData(0);
     const right = impulse.getChannelData(1);
+
+    // 12ms pre-delay prevents early-reflection comb filtering against the dry vocal,
+    // followed by a 12ms fade-in so there is never an onset click.
+    const preDelaySamples = Math.min(Math.floor(sampleRate * 0.012), Math.floor(length * 0.1));
+    const fadeInSamples = Math.max(1, Math.min(Math.floor(sampleRate * 0.012), length - preDelaySamples));
+    const tailFadeSamples = Math.max(1, Math.floor(length * 0.06));
+    const tailStart = length - tailFadeSamples;
+    const activeLen = Math.max(1, length - preDelaySamples);
 
     let leftFilter = 0;
     let rightFilter = 0;
     const filterCoef = 0.16;
 
-    for (let i = 0; i < length; i++) {
-      const progress = i / length;
-      const envelope = Math.exp(-decay * progress);
+    for (let i = preDelaySamples; i < length; i++) {
+      const idxSinceOnset = i - preDelaySamples;
+      const progress = idxSinceOnset / activeLen;
+      let envelope = Math.exp(-decay * progress);
+
+      if (idxSinceOnset < fadeInSamples) {
+        envelope *= idxSinceOnset / fadeInSamples;
+      }
+      if (i > tailStart) {
+        envelope *= (length - i) / tailFadeSamples;
+      }
+
       const noiseL = (Math.random() * 2 - 1) * envelope;
       const noiseR = (Math.random() * 2 - 1) * envelope;
 
@@ -288,44 +594,158 @@ class AudioEngine {
     return impulse;
   }
 
-  public enforcePlaybackRateAndPitch = () => {
-    if (!this.audioElement) return;
+  private setParamSmooth(param: AudioParam | null | undefined, target: number, timeConstant = 0.025) {
+    if (!param || !this.audioCtx) return;
+    const safeTarget = Number.isFinite(target) ? target : 0;
+    const prevTarget = this.lastParamTargets.get(param);
+    if (prevTarget !== undefined && Math.abs(prevTarget - safeTarget) < 0.0002) {
+      return;
+    }
+    this.lastParamTargets.set(param, safeTarget);
 
-    const speed = Math.max(0.5, Math.min(1.5, this.isPartyModeActive ? this.partyDriftSpeed : (this.currentEffectsConfig.playbackRate || 1.0)));
-    const isSlowAesthetic =
-      this.currentEffectsConfig.presetName === 'Slow + Reverb' ||
-      this.currentEffectsConfig.presetName === 'Slow' ||
-      this.currentEffectsConfig.presetName === 'Dreamy' ||
-      this.currentEffectsConfig.presetName === 'Night' ||
-      this.currentEffectsConfig.presetName === 'Cinematic' ||
-      (speed < 0.98 && this.currentEffectsConfig.presetName !== 'Normal');
+    const now = this.audioCtx.currentTime || 0;
+    const isActivelyRunning = this.isPlaying || this.audioCtx.state === 'running';
 
-    const preservesPitch = typeof this.currentEffectsConfig.preservesPitch === 'boolean'
-      ? this.currentEffectsConfig.preservesPitch
-      : !isSlowAesthetic;
+    if (!isActivelyRunning) {
+      try {
+        param.cancelScheduledValues?.(now);
+        param.setValueAtTime?.(safeTarget, now);
+        param.value = safeTarget;
+      } catch {
+        // ignore mock/suspended param failures
+      }
+      return;
+    }
 
     try {
-      this.audioElement.defaultPlaybackRate = speed;
-      this.audioElement.playbackRate = speed;
-      (this.audioElement as unknown as { preservesPitch?: boolean }).preservesPitch = preservesPitch;
-      (this.audioElement as unknown as { mozPreservesPitch?: boolean }).mozPreservesPitch = preservesPitch;
-      (this.audioElement as unknown as { webkitPreservesPitch?: boolean }).webkitPreservesPitch = preservesPitch;
-    } catch {}
-  };
-
-  public async resumeContext() {
-    if (this.audioCtx && (this.audioCtx.state === 'suspended' || (this.audioCtx.state as string) === 'interrupted')) {
+      const p = param as AudioParam & { cancelAndHoldAtTime?: (t: number) => void };
+      if (typeof p.cancelAndHoldAtTime === 'function') {
+        p.cancelAndHoldAtTime(now);
+      } else {
+        param.cancelScheduledValues?.(now);
+        param.setValueAtTime?.(param.value, now);
+      }
+      param.setTargetAtTime?.(safeTarget, now, timeConstant);
+    } catch {
       try {
-        await this.audioCtx.resume();
-      } catch (err) {
-        console.warn('Could not resume audio context', err);
+        param.value = safeTarget;
+      } catch {
+        // ignore
       }
     }
   }
 
+  private computeEffectivePlaybackSettings(config: AudioEffectsConfig): {
+    speed: number;
+    defaultSpeed: number;
+    preservesPitch: boolean;
+  } {
+    if (this.isPartyModeActive) {
+      return {
+        speed: this.partyDriftSpeed,
+        defaultSpeed: 1.0,
+        preservesPitch: true,
+      };
+    }
+
+    if (config.isEnabled === false) {
+      return {
+        speed: 1.0,
+        defaultSpeed: 1.0,
+        preservesPitch: true,
+      };
+    }
+
+    const speed = clamp(config.playbackRate || 1.0, 0.5, 1.5);
+    const isSlowAesthetic =
+      config.presetName === 'Slow + Reverb' ||
+      config.presetName === 'Slow' ||
+      config.presetName === 'Dreamy' ||
+      config.presetName === 'Night' ||
+      config.presetName === 'Cinematic' ||
+      (speed < 0.98 && config.presetName !== 'Normal');
+
+    const preservesPitch =
+      typeof config.preservesPitch === 'boolean' ? config.preservesPitch : !isSlowAesthetic;
+
+    return {
+      speed,
+      defaultSpeed: speed,
+      preservesPitch,
+    };
+  }
+
+  public enforcePlaybackRateAndPitch = () => {
+    if (!this.audioElement) return;
+
+    const { speed, defaultSpeed, preservesPitch } = this.computeEffectivePlaybackSettings(
+      this.currentEffectsConfig
+    );
+
+    try {
+      // Only write HTMLMediaElement rate/pitch when values actually changed to prevent
+      // resetting Android WebView's WSOLA time-stretcher mid-stream.
+      if (Math.abs((this.audioElement.defaultPlaybackRate ?? 1.0) - defaultSpeed) > 0.0001) {
+        this.audioElement.defaultPlaybackRate = defaultSpeed;
+      }
+      if (Math.abs((this.audioElement.playbackRate ?? 1.0) - speed) > 0.0001) {
+        this.audioElement.playbackRate = speed;
+      }
+
+      const pitchEl = this.audioElement as unknown as {
+        preservesPitch?: boolean;
+        mozPreservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+      };
+      if (pitchEl.preservesPitch !== preservesPitch) {
+        pitchEl.preservesPitch = preservesPitch;
+      }
+      if ('mozPreservesPitch' in pitchEl && pitchEl.mozPreservesPitch !== preservesPitch) {
+        pitchEl.mozPreservesPitch = preservesPitch;
+      }
+      if ('webkitPreservesPitch' in pitchEl && pitchEl.webkitPreservesPitch !== preservesPitch) {
+        pitchEl.webkitPreservesPitch = preservesPitch;
+      }
+    } catch {
+      // ignore unsupported browser pitch properties
+    }
+  };
+
+  private scheduleContextResume() {
+    if (!this.audioCtx) return;
+    const state = this.audioCtx.state as string;
+    if (state !== 'suspended' && state !== 'interrupted') return;
+    const nowMs = Date.now();
+    if (nowMs - this.lastResumeAttemptMs < 250 && this.resumePromise) return;
+    this.lastResumeAttemptMs = nowMs;
+    void this.resumeContext();
+  }
+
+  public async resumeContext() {
+    if (!this.audioCtx) return;
+    const state = this.audioCtx.state as string;
+    if (state !== 'suspended' && state !== 'interrupted') return;
+
+    if (this.resumePromise) {
+      return this.resumePromise;
+    }
+
+    this.resumePromise = (async () => {
+      try {
+        await this.audioCtx?.resume();
+      } catch (err) {
+        console.warn('Could not resume audio context', err);
+      } finally {
+        this.resumePromise = null;
+      }
+    })();
+
+    return this.resumePromise;
+  }
+
   public async loadAudio(blobOrUrl: Blob | string, initialPosition?: number): Promise<void> {
     if (!blobOrUrl) return;
-    if (blobOrUrl instanceof Blob && blobOrUrl.size === 0) {
+    if (typeof Blob !== 'undefined' && blobOrUrl instanceof Blob && blobOrUrl.size === 0) {
       console.warn('Cannot load empty audio blob (0 bytes)');
       return;
     }
@@ -333,18 +753,21 @@ class AudioEngine {
       return;
     }
 
+    this.loadGeneration += 1;
+    const expectedGeneration = this.loadGeneration;
+
     this.init();
-    this.currentSource = blobOrUrl;
-
-    this.setupWebAudioNodes();
-    await this.resumeContext();
-
     if (!this.audioElement) return;
-    this.hasRetriedWithoutCors = false;
 
+    this.currentSource = blobOrUrl;
+    this.setupWebAudioNodes();
+
+    // Update element src synchronously under loadGeneration before awaiting resumeContext
+    // so rapid consecutive loadAudio() calls never race or load stale tracks.
+    this.hasRetriedWithoutCors = false;
     const oldUrl = this.currentObjectUrl;
 
-    if (blobOrUrl instanceof Blob) {
+    if (typeof Blob !== 'undefined' && blobOrUrl instanceof Blob) {
       this.currentObjectUrl = URL.createObjectURL(blobOrUrl);
       this.audioElement.crossOrigin = null;
       this.audioElement.removeAttribute('crossorigin');
@@ -358,87 +781,113 @@ class AudioEngine {
         this.audioElement.crossOrigin = null;
         this.audioElement.removeAttribute('crossorigin');
       }
-      this.audioElement.src = blobOrUrl;
+      this.audioElement.src = String(blobOrUrl);
     }
 
-    if (oldUrl) {
+    if (oldUrl && oldUrl !== this.currentObjectUrl) {
       try {
         URL.revokeObjectURL(oldUrl);
-      } catch {}
+      } catch {
+        // ignore
+      }
     }
-
-    this.enforcePlaybackRateAndPitch();
-    this.audioElement.load();
-    this.enforcePlaybackRateAndPitch();
-    this.applyEffects(this.currentEffectsConfig);
 
     if (typeof initialPosition === 'number' && initialPosition > 0) {
       const applyPos = () => {
-        if (this.audioElement) {
+        if (this.audioElement && this.loadGeneration === expectedGeneration) {
           this.audioElement.currentTime = initialPosition;
           this.currentTime = initialPosition;
         }
       };
       this.audioElement.addEventListener('loadedmetadata', applyPos, { once: true });
     }
+
+    this.enforcePlaybackRateAndPitch();
+    this.audioElement.load();
+    this.applyEffectsToGraph(this.currentEffectsConfig);
+
+    await this.resumeContext();
+    if (this.loadGeneration !== expectedGeneration) return;
   }
 
   public async play(): Promise<void> {
     this.init();
     this.setupWebAudioNodes();
+
+    const expectedLoadGen = this.loadGeneration;
+    this.playGeneration += 1;
+    const expectedPlayGen = this.playGeneration;
+
     await this.resumeContext();
 
-    if (this.audioElement) {
-      if (!this.hasSource()) {
+    if (this.loadGeneration !== expectedLoadGen || this.playGeneration !== expectedPlayGen) {
+      return;
+    }
+
+    if (!this.audioElement) return;
+
+    if (!this.hasSource()) {
+      this.isPlaying = false;
+      throw new Error('The element has no supported sources.');
+    }
+
+    this.enforcePlaybackRateAndPitch();
+    this.applyEffectsToGraph(this.currentEffectsConfig);
+
+    try {
+      await this.audioElement.play();
+      if (this.loadGeneration !== expectedLoadGen || this.playGeneration !== expectedPlayGen || !this.hasSource()) {
+        try {
+          this.audioElement.pause();
+        } catch {
+          // ignore
+        }
         this.isPlaying = false;
-        throw new Error('The element has no supported sources.');
+        return;
       }
       this.enforcePlaybackRateAndPitch();
-      this.applyEffects(this.currentEffectsConfig);
-      try {
-        await this.audioElement.play();
-        this.enforcePlaybackRateAndPitch();
-        this.isPlaying = true;
-      } catch (e: unknown) {
-        if (e instanceof DOMException && e.name === 'AbortError') {
-          return;
-        }
-        console.warn('Play prevented or failed', e);
-        AppLogger.warning('AudioEngine', 'audio_play_failed', e instanceof Error ? e.message : 'Audio play failed');
-        this.isPlaying = false;
-        throw e;
+      this.isPlaying = true;
+    } catch (e: unknown) {
+      if (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError') {
+        return;
       }
+      console.warn('Play prevented or failed', e);
+      AppLogger.warning('AudioEngine', 'audio_play_failed', e instanceof Error ? e.message : 'Audio play failed');
+      this.isPlaying = false;
+      throw e;
     }
   }
 
   public pause(): void {
+    this.playGeneration += 1;
     if (this.audioElement) {
       this.audioElement.pause();
-      this.isPlaying = false;
     }
+    this.isPlaying = false;
   }
 
   public seek(seconds: number): void {
     if (this.audioElement && isFinite(seconds)) {
-      const dur = isFinite(this.audioElement.duration) && this.audioElement.duration > 0
-        ? this.audioElement.duration
-        : seconds;
-      this.audioElement.currentTime = Math.max(0, Math.min(seconds, dur));
+      const dur =
+        isFinite(this.audioElement.duration) && this.audioElement.duration > 0
+          ? this.audioElement.duration
+          : seconds;
+      const target = Math.max(0, Math.min(seconds, dur));
+      this.audioElement.currentTime = target;
+      this.currentTime = target;
     }
   }
 
-  private fadeMultiplier = 1.0;
-
   public setFadeMultiplier(multiplier: number): void {
-    const clamped = Math.max(0, Math.min(1, multiplier));
+    const clamped = clamp(multiplier, 0, 1);
     this.fadeMultiplier = clamped;
 
     if (this.masterGain && this.audioCtx) {
-      const now = this.audioCtx.currentTime;
-      const baseVol = typeof this.currentEffectsConfig.volume === 'number' ? this.currentEffectsConfig.volume : 1.0;
-      const targetVol = baseVol * this.fadeMultiplier;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(targetVol, now, 0.05);
+      const baseVol =
+        typeof this.currentEffectsConfig.volume === 'number'
+          ? clamp(this.currentEffectsConfig.volume, 0, 1)
+          : 1.0;
+      this.setParamSmooth(this.masterGain.gain, baseVol * this.fadeMultiplier, 0.04);
     }
   }
 
@@ -447,18 +896,94 @@ class AudioEngine {
   }
 
   public setVolume(val: number): void {
-    const clamped = Math.max(0, Math.min(1, val));
+    const clamped = clamp(val, 0, 1);
     this.currentEffectsConfig.volume = clamped;
 
     if (this.masterGain && this.audioCtx) {
-      const now = this.audioCtx.currentTime;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(clamped * this.fadeMultiplier, now, 0.02);
+      this.setParamSmooth(this.masterGain.gain, clamped * this.fadeMultiplier, 0.02);
     }
   }
 
+  private applyEffectsToGraph(config: AudioEffectsConfig): void {
+    if (this.isPartyModeActive) {
+      this.enforcePlaybackRateAndPitch();
+      this.setParamSmooth(this.inputGain?.gain, 1.0, 0.02);
+      this.setParamSmooth(this.bassFilter?.gain, 0, 0.02);
+      this.setParamSmooth(this.trebleFilter?.gain, 0, 0.02);
+      this.setParamSmooth(this.reverbInputGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.reverbWetGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.dryGain?.gain, 1.0, 0.02);
+      this.setParamSmooth(this.echoInputGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.echoWetGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.delayFeedback?.gain, 0.0, 0.02);
+      this.scheduleReverbDisconnect();
+      this.scheduleEchoDisconnect();
+
+      const vol = clamp(typeof config.volume === 'number' ? config.volume : 1.0, 0, 1);
+      this.setParamSmooth(this.masterGain?.gain, vol * this.fadeMultiplier, 0.02);
+      return;
+    }
+
+    if (this.audioElement) {
+      this.enforcePlaybackRateAndPitch();
+    }
+
+    if (!this.audioCtx) return;
+
+    const effectsActive = config.isEnabled !== false;
+    const rawBass = effectsActive ? clamp(config.bassGain || 0, -50, 50) : 0;
+    const rawTreble = effectsActive ? clamp(config.trebleGain || 0, -50, 50) : 0;
+
+    const bassDb = Math.abs(rawBass) < 0.1 ? 0 : clamp((rawBass / 50) * 10, -12, 10);
+    const trebleDb = Math.abs(rawTreble) < 0.1 ? 0 : clamp((rawTreble / 50) * 9, -12, 9);
+
+    const reverbWet = effectsActive ? clamp(config.reverbWet || 0, 0, 1) : 0;
+    const echoWet = effectsActive ? clamp(config.echoWet || 0, 0, 1) : 0;
+
+    // Gentle pre-EQ headroom trim only when positive EQ boosts exceed +1dB so filters stay linear.
+    const maxPositiveEq = Math.max(0, bassDb, trebleDb);
+    const inputTrim = maxPositiveEq > 1 ? Math.pow(10, -(maxPositiveEq - 1) * 0.025) : 1.0;
+
+    this.setParamSmooth(this.inputGain?.gain, inputTrim, 0.025);
+    this.setParamSmooth(this.bassFilter?.gain, bassDb, 0.025);
+    this.setParamSmooth(this.trebleFilter?.gain, trebleDb, 0.025);
+
+    const reverbEnabled = reverbWet > 0.001;
+    const echoEnabled = echoWet > 0.001;
+    const dryLevel = !reverbEnabled && !echoEnabled
+      ? 1.0
+      : Math.max(0.55, 1.0 - reverbWet * 0.35 - echoWet * 0.12);
+
+    this.setParamSmooth(this.dryGain?.gain, dryLevel, 0.025);
+
+    if (reverbEnabled) {
+      this.ensureReverbNodes();
+      this.setParamSmooth(this.reverbInputGain?.gain, 1.0, 0.025);
+      this.setParamSmooth(this.reverbWetGain?.gain, reverbWet * 0.55, 0.025);
+    } else {
+      this.setParamSmooth(this.reverbInputGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.reverbWetGain?.gain, 0.0, 0.02);
+      this.scheduleReverbDisconnect();
+    }
+
+    if (echoEnabled) {
+      this.ensureEchoNodes();
+      this.setParamSmooth(this.echoInputGain?.gain, 1.0, 0.025);
+      this.setParamSmooth(this.echoWetGain?.gain, echoWet * 0.42, 0.025);
+      this.setParamSmooth(this.delayFeedback?.gain, 0.30, 0.025);
+    } else {
+      this.setParamSmooth(this.echoInputGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.echoWetGain?.gain, 0.0, 0.02);
+      this.setParamSmooth(this.delayFeedback?.gain, 0.0, 0.02);
+      this.scheduleEchoDisconnect();
+    }
+
+    const vol = clamp(typeof config.volume === 'number' ? config.volume : 1.0, 0, 1);
+    this.setParamSmooth(this.masterGain?.gain, vol * this.fadeMultiplier, 0.02);
+  }
+
   public applyEffects(config: AudioEffectsConfig): void {
-    const speed = Math.max(0.5, Math.min(1.5, config.playbackRate || 1.0));
+    const speed = clamp(config.playbackRate || 1.0, 0.5, 1.5);
     const isSlowAesthetic =
       config.presetName === 'Slow + Reverb' ||
       config.presetName === 'Slow' ||
@@ -467,13 +992,18 @@ class AudioEngine {
       config.presetName === 'Cinematic' ||
       (speed < 0.98 && config.presetName !== 'Normal');
 
-    const preservesPitch = typeof config.preservesPitch === 'boolean'
-      ? config.preservesPitch
-      : !isSlowAesthetic;
+    const preservesPitch =
+      typeof config.preservesPitch === 'boolean' ? config.preservesPitch : !isSlowAesthetic;
 
-    const isEnabled = typeof config.isEnabled === 'boolean'
-      ? config.isEnabled
-      : (config.presetName !== 'Normal' || speed !== 1.0 || (config.reverbWet || 0) > 0.01 || (config.echoWet || 0) > 0.01 || config.bassGain !== 0 || config.trebleGain !== 0);
+    const isEnabled =
+      typeof config.isEnabled === 'boolean'
+        ? config.isEnabled
+        : config.presetName !== 'Normal' ||
+          speed !== 1.0 ||
+          (config.reverbWet || 0) > 0.01 ||
+          (config.echoWet || 0) > 0.01 ||
+          config.bassGain !== 0 ||
+          config.trebleGain !== 0;
 
     this.currentEffectsConfig = {
       ...config,
@@ -483,93 +1013,7 @@ class AudioEngine {
     };
 
     PersistentSettingsService.saveAudioEffects(this.currentEffectsConfig);
-
-    if (this.isPartyModeActive) {
-      if (this.audioElement) {
-        this.audioElement.defaultPlaybackRate = 1.0;
-        this.audioElement.playbackRate = this.partyDriftSpeed;
-      }
-      if (this.masterGain && this.audioCtx) {
-        const vol = Math.max(0, Math.min(1, typeof config.volume === 'number' ? config.volume : 1.0));
-        this.masterGain.gain.cancelScheduledValues(this.audioCtx.currentTime);
-        this.masterGain.gain.setTargetAtTime(vol * this.fadeMultiplier, this.audioCtx.currentTime, 0.02);
-      }
-      return;
-    }
-
-    if (!this.audioElement) return;
-
-    this.enforcePlaybackRateAndPitch();
-
-    if (!this.audioCtx) return;
-    const now = this.audioCtx.currentTime;
-
-    if (this.bassFilter) {
-      this.bassFilter.gain.cancelScheduledValues(now);
-      if (Math.abs(config.bassGain) < 0.1) {
-        this.bassFilter.gain.setTargetAtTime(0, now, 0.02);
-      } else {
-        const bassDb = (config.bassGain / 50) * 12;
-        this.bassFilter.gain.setTargetAtTime(bassDb, now, 0.02);
-      }
-    }
-
-    if (this.trebleFilter) {
-      this.trebleFilter.gain.cancelScheduledValues(now);
-      if (Math.abs(config.trebleGain) < 0.1) {
-        this.trebleFilter.gain.setTargetAtTime(0, now, 0.02);
-      } else {
-        const trebleDb = (config.trebleGain / 50) * 12;
-        this.trebleFilter.gain.setTargetAtTime(trebleDb, now, 0.02);
-      }
-    }
-
-    const reverbWet = Math.max(0, Math.min(1, config.reverbWet || 0));
-    if (reverbWet > 0.001) {
-      this.ensureReverbNodes();
-    }
-    if (this.reverbInputGain && this.reverbWetGain && this.dryGain) {
-      this.reverbInputGain.gain.cancelScheduledValues(now);
-      this.reverbWetGain.gain.cancelScheduledValues(now);
-      this.dryGain.gain.cancelScheduledValues(now);
-
-      if (reverbWet <= 0.001) {
-        this.reverbInputGain.gain.setTargetAtTime(0.0, now, 0.02);
-        this.reverbWetGain.gain.setTargetAtTime(0.0, now, 0.02);
-        this.dryGain.gain.setTargetAtTime(1.0, now, 0.02);
-      } else {
-        const dryLevel = Math.max(0.4, 1.0 - reverbWet * 0.35);
-        this.reverbInputGain.gain.setTargetAtTime(1.0, now, 0.02);
-        this.reverbWetGain.gain.setTargetAtTime(reverbWet * 0.75, now, 0.02);
-        this.dryGain.gain.setTargetAtTime(dryLevel, now, 0.02);
-      }
-    }
-
-    const echoWet = Math.max(0, Math.min(1, config.echoWet || 0));
-    if (echoWet > 0.001) {
-      this.ensureEchoNodes();
-    }
-    if (this.echoInputGain && this.echoWetGain && this.delayFeedback) {
-      this.echoInputGain.gain.cancelScheduledValues(now);
-      this.echoWetGain.gain.cancelScheduledValues(now);
-      this.delayFeedback.gain.cancelScheduledValues(now);
-
-      if (echoWet <= 0.001) {
-        this.echoInputGain.gain.setTargetAtTime(0.0, now, 0.02);
-        this.echoWetGain.gain.setTargetAtTime(0.0, now, 0.02);
-        this.delayFeedback.gain.setTargetAtTime(0.0, now, 0.02);
-      } else {
-        this.echoInputGain.gain.setTargetAtTime(1.0, now, 0.02);
-        this.echoWetGain.gain.setTargetAtTime(echoWet * 0.55, now, 0.02);
-        this.delayFeedback.gain.setTargetAtTime(0.35, now, 0.02);
-      }
-    }
-
-    if (this.masterGain) {
-      const vol = Math.max(0, Math.min(1, typeof config.volume === 'number' ? config.volume : 1.0));
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(vol * this.fadeMultiplier, now, 0.02);
-    }
+    this.applyEffectsToGraph(this.currentEffectsConfig);
   }
 
   public setPartyNeutralOverride(enabled: boolean): void {
@@ -577,42 +1021,58 @@ class AudioEngine {
     this.partyDriftSpeed = 1.0;
 
     if (enabled) {
-      if (this.audioElement) {
-        this.audioElement.defaultPlaybackRate = 1.0;
-        this.audioElement.playbackRate = 1.0;
-        try {
-          (this.audioElement as unknown as { preservesPitch?: boolean }).preservesPitch = true;
-          (this.audioElement as unknown as { mozPreservesPitch?: boolean }).mozPreservesPitch = true;
-          (this.audioElement as unknown as { webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
-        } catch {}
-      }
-
-      if (this.audioCtx) {
-        const now = this.audioCtx.currentTime;
-        if (this.bassFilter) this.bassFilter.gain.setTargetAtTime(0, now, 0.02);
-        if (this.trebleFilter) this.trebleFilter.gain.setTargetAtTime(0, now, 0.02);
-        if (this.reverbInputGain) this.reverbInputGain.gain.setTargetAtTime(0.0, now, 0.02);
-        if (this.reverbWetGain) this.reverbWetGain.gain.setTargetAtTime(0.0, now, 0.02);
-        if (this.dryGain) this.dryGain.gain.setTargetAtTime(1.0, now, 0.02);
-        if (this.echoInputGain) this.echoInputGain.gain.setTargetAtTime(0.0, now, 0.02);
-        if (this.echoWetGain) this.echoWetGain.gain.setTargetAtTime(0.0, now, 0.02);
-        if (this.delayFeedback) this.delayFeedback.gain.setTargetAtTime(0.0, now, 0.02);
-      }
+      this.applyEffectsToGraph(this.currentEffectsConfig);
     } else {
-      this.applyEffects(this.currentEffectsConfig);
+      this.applyEffectsToGraph(this.currentEffectsConfig);
     }
   }
 
   public setPartyDriftSpeed(rate: number): void {
     if (!this.isPartyModeActive) return;
-    this.partyDriftSpeed = Math.max(0.95, Math.min(1.05, rate));
+    this.partyDriftSpeed = clamp(rate, 0.95, 1.05);
     if (this.audioElement) {
-      this.audioElement.playbackRate = this.partyDriftSpeed;
+      this.enforcePlaybackRateAndPitch();
     }
   }
 
   public getCurrentEffects(): AudioEffectsConfig {
     return { ...this.currentEffectsConfig };
+  }
+
+  public dispose(): void {
+    this.loadGeneration += 1;
+    this.playGeneration += 1;
+    this.pause();
+
+    if (this.audioElement) {
+      try {
+        this.audioElement.removeAttribute('src');
+        this.audioElement.src = '';
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.currentObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.currentObjectUrl);
+      } catch {
+        // ignore
+      }
+      this.currentObjectUrl = null;
+    }
+
+    this.teardownWebAudioGraph();
+    this.audioElement = null;
+    this.isInitialized = false;
+    this.currentSource = null;
+    this.currentTime = 0;
+    this.duration = 0;
+
+    if (this.visibilityListenerAttached && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityRecovery);
+      this.visibilityListenerAttached = false;
+    }
   }
 
   public getAudioBands(): AudioBands {
@@ -646,8 +1106,8 @@ class AudioEngine {
     }
 
     const bass = bassEnd > 0 ? bassSum / bassEnd : 0;
-    const mid = (midEnd - bassEnd) > 0 ? midSum / (midEnd - bassEnd) : 0;
-    const high = (len - midEnd) > 0 ? highSum / (len - midEnd) : 0;
+    const mid = midEnd - bassEnd > 0 ? midSum / (midEnd - bassEnd) : 0;
+    const high = len - midEnd > 0 ? highSum / (len - midEnd) : 0;
 
     return {
       bass,
@@ -692,31 +1152,6 @@ class AudioEngine {
     this.errorCallbacks.add(cb);
     return () => this.errorCallbacks.delete(cb);
   }
-
-  // Compatibility stubs for legacy native calls
-  public async cacheLocalTrackForNative(_songId: string, _blob: Blob): Promise<string | null> {
-    return null;
-  }
-  public async getCachedNativeUri(_songId: string): Promise<string | null> {
-    return null;
-  }
-  public async syncNativeQueue(_songs: Song[], _opts: any): Promise<void> {}
-  public canFastSkipNativeQueue(_songs: Song[]): boolean {
-    return false;
-  }
-  public async skipToNativeQueueIndex(_songs: Song[], _index: number, _opts?: any): Promise<boolean> {
-    return false;
-  }
-  public async updateNativeQueueItemUri(_songId: string, _uri: string, _autoPlay?: boolean): Promise<void> {}
-  public async updateNativeQueueItemMetadata(_song: Song, _clearArt?: boolean): Promise<void> {}
-  public async updateNativePlaybackMode(_mode: RepeatMode, _autoNext: boolean): Promise<void> {}
-  public async refreshNativeNotification(): Promise<void> {}
-  public async ensureNativeTrackArtworkSynced(_song: Song): Promise<void> {}
-  public nativeNext(): Promise<void> { return Promise.resolve(); }
-  public nativePrevious(): Promise<void> { return Promise.resolve(); }
-  public onNativeTrackChange(_cb: any): () => void { return () => {}; }
-  public onNativeQueueEnded(_cb: any): () => void { return () => {}; }
-  public onNativeSourceNeeded(_cb: any): () => void { return () => {}; }
 }
 
 export const audioEngine = new AudioEngine();

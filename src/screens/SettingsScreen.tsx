@@ -11,7 +11,6 @@ import { getPartyBackend } from '../party/backend';
 import { NotificationPermissionManager, NotificationStatus } from '../services/notificationPermission';
 import { WidgetBridge } from '../services/widgetBridge';
 import { MediaSessionManager } from '../services/mediaSession';
-import { audioEngine } from '../services/audioEngine';
 import { AppSettings, SleepTimerState, Song } from '../types/music';
 import { SleepTimerSection } from '../components/SleepTimerSection';
 import { CheckForUpdatesButton } from '../components/CheckForUpdatesButton';
@@ -243,7 +242,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = React.memo(({
     const status = await NotificationPermissionManager.requestPermission();
     setNotificationStatus(status);
     if (status === 'granted') {
-      audioEngine.refreshNativeNotification();
+      MediaSessionManager.forceWidgetSync({ resetArtworkCache: true });
     } else if (status === 'denied') {
       setShowHowToModal(true);
     }

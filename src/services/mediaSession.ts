@@ -475,8 +475,7 @@ async function applyMediaSessionPosition(
     scheduleWidgetSync();
   }
 
-  // Do not overwrite active Party lockscreen banner while party media session owns OS controls,
-  // and on native Android let Media3 JtecMediaService own the single OS notification & position state.
+  // Do not overwrite active Party lockscreen banner while party media session owns OS controls.
   if (partyMediaSessionActive) {
     return;
   }
