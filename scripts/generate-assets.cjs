@@ -359,9 +359,10 @@ for (const [density, [legacyPx, fgPx]] of Object.entries(mipmapSizes)) {
   }
 }
 
-// Category images (Nasheed: Emerald, Love/Chill: Pink/Purple, JTEC: Cyan/Indigo)
+// Category images (Nasheed: Emerald, Love/Chill: Pink/Purple, Afrobeat: Amber/Gold, JTEC: Cyan/Indigo)
 fs.writeFileSync(path.join(imagesDir, 'nasheed.jpg'), createSolidCategoryPNG(640, 400, 16, 185, 129));
 fs.writeFileSync(path.join(imagesDir, 'love_chill.jpg'), createSolidCategoryPNG(640, 400, 236, 72, 153));
+fs.writeFileSync(path.join(imagesDir, 'afrobeat.jpg'), createSolidCategoryPNG(640, 400, 245, 158, 11));
 fs.writeFileSync(path.join(imagesDir, 'jtec_main.jpg'), createSolidCategoryPNG(640, 400, 6, 182, 212));
 
 console.log('[generate-assets] Rendered Design 3 PWA PNGs and Design 1 Android legacy PNGs cleanly.');

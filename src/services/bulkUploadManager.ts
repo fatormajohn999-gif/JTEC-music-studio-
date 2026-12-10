@@ -52,6 +52,7 @@ export interface BulkBatchSummary {
 export function getDefaultGenreForCategory(category: CloudCategoryKey): string {
   if (category === 'nasheed') return 'Nasheed';
   if (category === 'love_chill') return 'Chill';
+  if (category === 'afrobeat') return 'Afrobeat';
   return 'Super Bass';
 }
 

@@ -1,4 +1,4 @@
-export type CloudCatalogKey = 'nasheed' | 'love_chill' | 'jtec_main' | 'jamendo' | 'archive_nasheed';
+export type CloudCatalogKey = 'nasheed' | 'love_chill' | 'afrobeat' | 'jtec_main' | 'jamendo' | 'archive_nasheed';
 
 export interface CloudCatalogConfig {
   key: CloudCatalogKey;
@@ -50,18 +50,18 @@ export const CLOUD_CATALOGS: CloudCatalogConfig[] = [
     image: './images/cards/love_chill.webp',
   },
   {
-    key: 'jtec_main',
-    title: 'JTEC MUSIC',
-    subtitle: 'Mainstream Music, Super Bass & Other Genres',
-    badge: 'Super Bass & Mainstream',
+    key: 'afrobeat',
+    title: 'AFROBEAT',
+    subtitle: 'Nigerian Music, Afrobeats & African Hits',
+    badge: 'Afrobeats & Naija',
     tag: 'Curated Catalog',
-    description: 'Deep super bass, electronic energy, hip-hop, club mixes and mainstream hits.',
-    actionText: 'Explore Catalog',
-    themeColor: '#00f0ff',
-    accentBg: 'from-cyan-950/80 via-slate-900/90 to-slate-950',
-    borderColor: 'border-cyan-500/30 hover:border-cyan-400/60',
-    glowColor: 'shadow-cyan-500/10 hover:shadow-cyan-500/30',
-    image: './images/cards/jtec_main.webp',
+    description: 'Authentic Nigerian Afrobeats, Naija hits, Amapiano rhythms, Afro-fusion, and vibrant African sounds.',
+    actionText: 'Explore Afrobeat',
+    themeColor: '#f59e0b',
+    accentBg: 'from-amber-950/80 via-slate-900/90 to-slate-950',
+    borderColor: 'border-amber-500/30 hover:border-amber-400/60',
+    glowColor: 'shadow-amber-500/10 hover:shadow-amber-500/30',
+    image: './images/cards/afrobeat.webp',
   },
   {
     key: 'jamendo',

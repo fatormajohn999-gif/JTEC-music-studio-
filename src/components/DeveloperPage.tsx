@@ -2327,12 +2327,13 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
                           >
                             <option value="ALL">All Scopes</option>
                             <option value="app">App General</option>
-                            <option value="jtec_main">JTEC Music Main</option>
+                            <option value="jtec_main">Love &amp; Chill (Main Backend)</option>
                             <option value="jtec_party">JTEC Party</option>
                             <option value="nasheed">Nasheed</option>
                             {HealthMonitorService.isLoveChillConfigured() && (
-                              <option value="love_chill">Love & Chill</option>
+                              <option value="love_chill">Love &amp; Chill</option>
                             )}
+                            <option value="afrobeat">Afrobeat</option>
                           </select>
                         </div>
 

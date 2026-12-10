@@ -5,7 +5,8 @@ export type LogProjectScope =
   | 'jtec_main'
   | 'jtec_party'
   | 'nasheed'
-  | 'love_chill';
+  | 'love_chill'
+  | 'afrobeat';
 
 export interface AppLogEntry {
   id: string;

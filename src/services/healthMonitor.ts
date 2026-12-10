@@ -24,7 +24,8 @@ export type MonitoredProjectId =
   | 'jtec_main'
   | 'jtec_party'
   | 'nasheed'
-  | 'love_chill';
+  | 'love_chill'
+  | 'afrobeat';
 
 export interface ProjectHealthSnapshot {
   id: MonitoredProjectId;
@@ -54,8 +55,8 @@ export interface OverallHealthSnapshot {
 
 const PROJECT_META: Record<MonitoredProjectId, { name: string; subtitle: string }> = {
   jtec_main: {
-    name: 'JTEC Music Main',
-    subtitle: 'Main catalog, app_config & telemetry',
+    name: 'Love & Chill (Main Backend)',
+    subtitle: 'Existing main catalog, app_config & telemetry',
   },
   jtec_party: {
     name: 'JTEC Party',
@@ -68,6 +69,10 @@ const PROJECT_META: Record<MonitoredProjectId, { name: string; subtitle: string 
   love_chill: {
     name: 'Love & Chill',
     subtitle: 'Love & Chill catalog & audio bucket',
+  },
+  afrobeat: {
+    name: 'Afrobeat',
+    subtitle: 'Independent Nigerian & African music catalog',
   },
 };
 
@@ -151,6 +156,7 @@ class HealthMonitor {
       jtec_party: createInitialProjectSnapshot('jtec_party'),
       nasheed: createInitialProjectSnapshot('nasheed'),
       love_chill: createInitialProjectSnapshot('love_chill'),
+      afrobeat: createInitialProjectSnapshot('afrobeat'),
     };
     this.attachNetworkListeners();
   }
@@ -191,10 +197,17 @@ class HealthMonitor {
     return SupabaseService.getCategoryConfig('love_chill').isConfigured;
   }
 
+  public isAfrobeatConfigured(): boolean {
+    return SupabaseService.getCategoryConfig('afrobeat').isConfigured;
+  }
+
   public getVisibleProjectIds(): MonitoredProjectId[] {
     const ids: MonitoredProjectId[] = ['jtec_main', 'jtec_party', 'nasheed'];
     if (this.isLoveChillConfigured()) {
       ids.push('love_chill');
+    }
+    if (this.isAfrobeatConfigured()) {
+      ids.push('afrobeat');
     }
     return ids;
   }

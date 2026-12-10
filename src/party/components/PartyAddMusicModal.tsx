@@ -82,7 +82,7 @@ export const PartyAddMusicModal: React.FC<PartyAddMusicModalProps> = ({
   const [selectedTracksMap, setSelectedTracksMap] = useState<Map<string, PartyTrack>>(new Map());
 
   // JTEC Cloud state
-  const [cloudCategory, setCloudCategory] = useState<CloudCategoryKey>('jtec_main');
+  const [cloudCategory, setCloudCategory] = useState<CloudCategoryKey>('love_chill');
   const [cloudCache, setCloudCache] = useState<Partial<Record<CloudCategoryKey, CloudSong[]>>>({});
   const [cloudLoading, setCloudLoading] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);

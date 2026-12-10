@@ -55,7 +55,7 @@ type ProjectStorageStats = ProjectStorageStatsResult & {
 
 export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClient, onUnauthorized }) => {
   const [activeTab, setActiveTab] = useState<ManagerTab>('catalogue');
-  const [activeCategory, setActiveCategory] = useState<CloudCategoryKey>('jtec_main');
+  const [activeCategory, setActiveCategory] = useState<CloudCategoryKey>('love_chill');
   const [songs, setSongs] = useState<CloudSong[]>([]);
   const [isLoadingSongs, setIsLoadingSongs] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -76,9 +76,10 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
 
   // Storage Monitor States
   const [storageStats, setStorageStats] = useState<Record<CloudCategoryKey, ProjectStorageStats>>({
-    jtec_main: { categoryKey: 'jtec_main', projectName: 'JTEC Music', isConfigured: false, musicFilesCount: 0, musicBytes: 0, artworkFilesCount: 0, artworkBytes: 0, totalBytes: 0, recentUploads: [], isLoading: false },
+    jtec_main: { categoryKey: 'jtec_main', projectName: 'Love & Chill (Main)', isConfigured: false, musicFilesCount: 0, musicBytes: 0, artworkFilesCount: 0, artworkBytes: 0, totalBytes: 0, recentUploads: [], isLoading: false },
     nasheed: { categoryKey: 'nasheed', projectName: 'JTEC Nasheed', isConfigured: false, musicFilesCount: 0, musicBytes: 0, artworkFilesCount: 0, artworkBytes: 0, totalBytes: 0, recentUploads: [], isLoading: false },
     love_chill: { categoryKey: 'love_chill', projectName: 'Love & Chill', isConfigured: false, musicFilesCount: 0, musicBytes: 0, artworkFilesCount: 0, artworkBytes: 0, totalBytes: 0, recentUploads: [], isLoading: false },
+    afrobeat: { categoryKey: 'afrobeat', projectName: 'Afrobeat', isConfigured: false, musicFilesCount: 0, musicBytes: 0, artworkFilesCount: 0, artworkBytes: 0, totalBytes: 0, recentUploads: [], isLoading: false },
   });
   const [storageSourceMode, setStorageSourceMode] = useState<'server' | 'direct_fallback' | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
@@ -86,7 +87,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
 
   // Bulk & Single Upload Modal State
   const [showUploadModal, setShowUploadModal] = useState(false);
-  const [uploadTargetCategory, setUploadTargetCategory] = useState<CloudCategoryKey>('jtec_main');
+  const [uploadTargetCategory, setUploadTargetCategory] = useState<CloudCategoryKey>('love_chill');
   const [bulkQueue, setBulkQueue] = useState<BulkUploadItem[]>([]);
   const bulkQueueRef = useRef<BulkUploadItem[]>([]);
   const [isAnalyzingBatch, setIsAnalyzingBatch] = useState(false);
@@ -179,7 +180,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
     loadCatalogSongs();
   }, [loadCatalogSongs]);
 
-  // Load storage statistics for all 3 projects independently with recursive measurement & error reporting
+  // Load storage statistics for all projects independently with recursive measurement & error reporting
   const loadAllStorageStats = useCallback(async () => {
     setIsRefreshingStorage(true);
     setStorageWarning(null);
@@ -187,23 +188,26 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
       jtec_main: { ...prev.jtec_main, isLoading: true, error: undefined },
       nasheed: { ...prev.nasheed, isLoading: true, error: undefined },
       love_chill: { ...prev.love_chill, isLoading: true, error: undefined },
+      afrobeat: { ...prev.afrobeat, isLoading: true, error: undefined },
     }));
 
     try {
       const res = await fetchAllStorageStatsAdmin(adminClient);
       setStorageSourceMode(res.source);
       setStorageWarning(res.warning || null);
-      setStorageStats({
+      setStorageStats((prev) => ({
         jtec_main: { ...res.stats.jtec_main, isLoading: false },
         nasheed: { ...res.stats.nasheed, isLoading: false },
         love_chill: { ...res.stats.love_chill, isLoading: false },
-      });
+        afrobeat: res.stats.afrobeat ? { ...res.stats.afrobeat, isLoading: false } : { ...prev.afrobeat, isLoading: false },
+      }));
     } catch (err: unknown) {
       handleMusicAdminFailure(err, 'Failed to measure storage statistics.');
       setStorageStats((prev) => ({
         jtec_main: { ...prev.jtec_main, isLoading: false },
         nasheed: { ...prev.nasheed, isLoading: false },
         love_chill: { ...prev.love_chill, isLoading: false },
+        afrobeat: { ...prev.afrobeat, isLoading: false },
       }));
     } finally {
       setIsRefreshingStorage(false);
@@ -525,8 +529,18 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
       </div>
 
       {/* Cross-project / server gateway notice when Edge Function is undeployed or target secrets are missing */}
-      {serverStatus.checked && (
-        (!serverStatus.available && activeCategory !== 'jtec_main') ||
+      {activeCategory === 'afrobeat' && !categoryConfig.isConfigured ? (
+        <div className="p-4 rounded-xl bg-amber-950/50 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-3">
+          <Server className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold">Afrobeat catalog is disconnected from Love &amp; Chill</p>
+            <p className="text-amber-200/80 leading-relaxed">
+              Afrobeat has its own independent Supabase configuration. Add <code className="font-mono text-amber-100">VITE_AFROBEAT_SUPABASE_URL</code> and <code className="font-mono text-amber-100">VITE_AFROBEAT_SUPABASE_ANON_KEY</code> in repository secrets/env when the Afrobeat backend is ready.
+            </p>
+          </div>
+        </div>
+      ) : serverStatus.checked && activeCategory !== 'afrobeat' && (
+        (!serverStatus.available && activeCategory !== 'jtec_main' && !(activeCategory === 'love_chill' && categoryConfig.url === SupabaseService.getCategoryConfig('jtec_main').url)) ||
         (serverStatus.available && (
           serverStatus.projects[activeCategory]?.configured === false ||
           Boolean(serverStatus.projects[activeCategory]?.diagnosticsError)
@@ -537,15 +551,15 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
           <div className="space-y-1">
             <p className="font-bold">
               {!serverStatus.available
-                ? 'Server gateway (music-admin Edge Function) is not deployed on jtec_main yet'
+                ? 'Server gateway (music-admin Edge Function) is not deployed on the main backend yet'
                 : serverStatus.projects[activeCategory]?.configured === false
                 ? `Server credentials for ${activeMeta?.title || activeCategory} are not set on music-admin`
                 : `Server diagnostics alert for ${activeMeta?.title || activeCategory}`}
             </p>
             <p className="text-amber-200/80 leading-relaxed">
-              Your JTEC Main owner session stays active without re-login.{' '}
+              Your owner session stays active without re-login.{' '}
               {!serverStatus.available
-                ? `Deploy supabase/functions/music-admin on jtec_main with server-only secrets to manage ${activeMeta?.title || activeCategory}.`
+                ? `Deploy supabase/functions/music-admin with server-only secrets to manage ${activeMeta?.title || activeCategory}.`
                 : serverStatus.projects[activeCategory]?.missingEnvHints?.length
                 ? `Missing server secrets: ${serverStatus.projects[activeCategory]!.missingEnvHints!.join(', ')}.`
                 : serverStatus.projects[activeCategory]?.diagnosticsError}
@@ -696,11 +710,11 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
                 >
                   <div className="flex items-start gap-4">
                     <img
-                      src={song.cover_url || './images/cloud/jtec_main.jpg'}
+                      src={song.cover_url || `./images/cloud/${activeCategory === 'jtec_main' ? 'love_chill' : activeCategory}.jpg`}
                       alt={song.title}
                       className="w-16 h-16 sm:w-20 sm:h-20 rounded-xl object-cover border border-slate-800 shrink-0 bg-slate-950 shadow-inner"
                       onError={(e) => {
-                        (e.target as HTMLImageElement).src = './images/cloud/jtec_main.jpg';
+                        (e.target as HTMLImageElement).src = './images/cloud/love_chill.jpg';
                       }}
                     />
                     <div className="min-w-0 flex-1 space-y-1">
@@ -835,7 +849,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {(['jtec_main', 'nasheed', 'love_chill'] as CloudCategoryKey[]).map((catKey) => {
+            {(['love_chill', 'nasheed', 'afrobeat'] as CloudCategoryKey[]).map((catKey) => {
               const stats = storageStats[catKey];
               const meta = CLOUD_CATEGORIES.find((c) => c.key === catKey);
 
@@ -1118,7 +1132,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
                           {/* Top Row: Cover Preview + File Meta + Status & Remove */}
                           <div className="flex items-start gap-3">
                             <img
-                              src={item.previewCoverUrl || './images/cloud/jtec_main.jpg'}
+                              src={item.previewCoverUrl || './images/cloud/love_chill.jpg'}
                               alt={item.title}
                               className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl object-cover border border-slate-700 bg-slate-950 shrink-0"
                             />

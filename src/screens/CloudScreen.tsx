@@ -29,6 +29,20 @@ import { AppLogger } from '../services/appLogger';
 
 export type CloudViewCategory = CloudCategoryKey | 'jamendo' | 'archive_nasheed';
 
+export interface LoveChillFilterDef {
+  id: string;
+  label: string;
+  keywords?: string[];
+}
+
+export const LOVE_CHILL_FILTERS: LoveChillFilterDef[] = [
+  { id: 'all', label: 'All Tracks' },
+  { id: 'romantic', label: 'Romantic & Ballads', keywords: ['romantic', 'ballad', 'love', 'heart', 'slow', 'sweet'] },
+  { id: 'chill', label: 'Melodic & Chill', keywords: ['melodic', 'chill', 'relax', 'calm', 'smooth', 'soft', 'easy', 'peace'] },
+  { id: 'lofi', label: 'Lofi & Vibes', keywords: ['lofi', 'lo-fi', 'vibe', 'groove', 'beats', 'ambient', 'night', 'downtempo'] },
+  { id: 'acoustic', label: 'Acoustic & Soul', keywords: ['acoustic', 'soul', 'guitar', 'piano', 'unplugged', 'r&b', 'rnb'] },
+];
+
 interface CloudScreenProps {
   offlineSongs: Song[];
   currentSong: Song | null;
@@ -57,6 +71,9 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
   // Navigation state: null = Cloud Home, string = Category Page
   const [selectedCategory, setSelectedCategory] = useState<CloudViewCategory | null>(null);
 
+  // Love & Chill subcategory/mood filter
+  const [loveChillFilter, setLoveChillFilter] = useState<string>('all');
+
   // Party state subscription
   const [partyState, setPartyState] = useState(PartyService.getState());
   useEffect(() => {
@@ -68,18 +85,21 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
   const [categorySongs, setCategorySongs] = useState<Record<CloudCategoryKey, CloudSong[]>>({
     nasheed: [],
     love_chill: [],
+    afrobeat: [],
     jtec_main: [],
   });
 
   const [loadingMap, setLoadingMap] = useState<Record<CloudCategoryKey, boolean>>({
     nasheed: false,
     love_chill: false,
+    afrobeat: false,
     jtec_main: false,
   });
 
   const [errorMap, setErrorMap] = useState<Record<CloudCategoryKey, string | null>>({
     nasheed: null,
     love_chill: null,
+    afrobeat: null,
     jtec_main: null,
   });
 
@@ -87,6 +107,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
   const [statusMap, setStatusMap] = useState<Record<CloudCategoryKey, CategoryConnectionDiagnostic | null>>({
     nasheed: null,
     love_chill: null,
+    afrobeat: null,
     jtec_main: null,
   });
   const [isCheckingStatus, setIsCheckingStatus] = useState(false);
@@ -118,12 +139,13 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
   const batchCancelledRef = useRef<boolean>(false);
   const batchPausedRef = useRef<boolean>(false);
 
-  // Check all three category connections
+  // Check all category connections
   const checkAllConnections = useCallback(async () => {
     setIsCheckingStatus(true);
     const updated: Record<CloudCategoryKey, CategoryConnectionDiagnostic | null> = {
       nasheed: null,
       love_chill: null,
+      afrobeat: null,
       jtec_main: null,
     };
 
@@ -328,9 +350,10 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
     saveScrollPosition('cloud:overview', main ? main.scrollTop : 0);
     setSelectedCategory(catKey);
     setSearchQuery('');
+    setLoveChillFilter('all');
     window.history.pushState({ category: catKey }, '');
     restoreScroll(main, 0);
-    const scope = catKey === 'jtec_main' || catKey === 'nasheed' || catKey === 'love_chill' ? catKey : 'app';
+    const scope = catKey === 'jtec_main' || catKey === 'nasheed' || catKey === 'love_chill' || catKey === 'afrobeat' ? catKey : 'app';
     AppLogger.info('Navigation', 'open_cloud_catalog', `Opened cloud catalog: ${catKey}`, { catalog: catKey }, scope);
   };
 
@@ -341,6 +364,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
     }
     setSelectedCategory(null);
     setSearchQuery('');
+    setLoveChillFilter('all');
     restoreScroll(main, getSavedScrollPosition('cloud:overview'));
   };
 
@@ -538,21 +562,53 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
     return CLOUD_CATEGORIES.find((c) => c.key === selectedCategory) || null;
   }, [selectedCategory]);
 
+  // Available Love & Chill category pill filters computed from actual loaded tracks
+  const loveChillFilterCounts = useMemo(() => {
+    if (selectedCategory !== 'love_chill') return {};
+    const list: CloudSong[] = categorySongs.love_chill || [];
+    const counts: Record<string, number> = { all: list.length };
+
+    LOVE_CHILL_FILTERS.forEach((f) => {
+      if (f.id === 'all') return;
+      if (f.keywords) {
+        counts[f.id] = list.filter((s) => {
+          const text = `${s.genre || ''} ${s.album || ''} ${s.title || ''}`.toLowerCase();
+          return f.keywords!.some((kw) => text.includes(kw));
+        }).length;
+      }
+    });
+
+    return counts;
+  }, [selectedCategory, categorySongs.love_chill]);
+
   // Filtered tracks in active category
   const filteredCategoryTracks = useMemo(() => {
     if (!selectedCategory || selectedCategory === 'jamendo' || selectedCategory === 'archive_nasheed') return [];
-    const list = (categorySongs as any)[selectedCategory] || [];
-    if (!searchQuery.trim()) return list;
+    const list: CloudSong[] = (categorySongs as any)[selectedCategory] || [];
+    let baseList = list;
+
+    // Apply Love & Chill subcategory/mood filter
+    if (selectedCategory === 'love_chill' && loveChillFilter !== 'all') {
+      const activeFilter = LOVE_CHILL_FILTERS.find((f) => f.id === loveChillFilter);
+      if (activeFilter && activeFilter.keywords) {
+        baseList = baseList.filter((s) => {
+          const text = `${s.genre || ''} ${s.album || ''} ${s.title || ''}`.toLowerCase();
+          return activeFilter.keywords!.some((kw) => text.includes(kw));
+        });
+      }
+    }
+
+    if (!searchQuery.trim()) return baseList;
 
     const q = searchQuery.toLowerCase().trim();
-    return list.filter(
-      (s: any) =>
+    return baseList.filter(
+      (s: CloudSong) =>
         s.title.toLowerCase().includes(q) ||
         s.artist.toLowerCase().includes(q) ||
         s.album.toLowerCase().includes(q) ||
         (s.genre && s.genre.toLowerCase().includes(q))
     );
-  }, [selectedCategory, categorySongs, searchQuery]);
+  }, [selectedCategory, categorySongs, searchQuery, loveChillFilter]);
 
   // Songs remaining to download in active category
   const songsToDownload = useMemo(() => {
@@ -600,6 +656,8 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
   // Helper for category badge styling
   const getBadgeStyle = (categoryKey: string) => {
     switch (categoryKey) {
+      case 'afrobeat':
+        return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
       case 'nasheed':
         return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
       case 'love_chill':
@@ -647,7 +705,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
           {/* Categories Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-5">
             {CLOUD_CATALOGS.map((cat) => {
-              const isSupabaseCategory = cat.key === 'nasheed' || cat.key === 'love_chill' || cat.key === 'jtec_main';
+              const isSupabaseCategory = cat.key === 'nasheed' || cat.key === 'love_chill' || cat.key === 'afrobeat' || cat.key === 'jtec_main';
               const config = isSupabaseCategory ? SupabaseService.getCategoryConfig(cat.key as CloudCategoryKey) : null;
               const isConfigured = config ? config.isConfigured : true;
               const trackCount = isSupabaseCategory ? (categorySongs[cat.key as CloudCategoryKey]?.length || 0) : 0;
@@ -657,7 +715,7 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
                 <div
                   key={cat.key}
                   onClick={() => handleOpenCategory(cat.key)}
-                  className="group relative rounded-3xl overflow-hidden border border-cyan-500/30 hover:border-cyan-400/60 bg-slate-900/60 shadow-xl shadow-cyan-950/20 cursor-pointer transition-all duration-300 hover:scale-[1.02] hover:shadow-2xl hover:shadow-cyan-500/20 flex flex-col justify-between min-h-[300px]"
+                  className={`group relative rounded-3xl overflow-hidden border ${cat.borderColor} bg-slate-900/60 shadow-xl ${cat.glowColor} cursor-pointer transition-all duration-300 hover:scale-[1.02] hover:shadow-2xl flex flex-col justify-between min-h-[300px]`}
                 >
                   {/* Background Cover Image */}
                   <div className="absolute inset-0 w-full h-full bg-[#0a0f24]">
@@ -889,6 +947,52 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
             </div>
           )}
 
+          {/* Love & Chill Curated Subcategory / Mood Filter Pills */}
+          {selectedCategory === 'love_chill' && categorySongs.love_chill.length > 0 && (
+            <div className="space-y-2 pt-1 pb-1">
+              <div className="flex items-center justify-between text-xs px-1">
+                <span className="text-[11px] font-bold text-pink-300 uppercase tracking-wider flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-pink-400 animate-pulse" />
+                  Curated Moods & Subcategories
+                </span>
+                {loveChillFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setLoveChillFilter('all')}
+                    className="text-[11px] text-slate-400 hover:text-white transition cursor-pointer"
+                  >
+                    Reset Filter
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-1.5 no-scrollbar scroll-smooth">
+                {LOVE_CHILL_FILTERS.map((f) => {
+                  const count = loveChillFilterCounts[f.id] ?? 0;
+                  const isSelected = loveChillFilter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setLoveChillFilter(f.id)}
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all duration-200 border cursor-pointer flex items-center gap-1.5 shadow-sm ${
+                        isSelected
+                          ? 'bg-gradient-to-r from-pink-500 to-rose-600 text-white border-pink-400 shadow-pink-500/25 scale-[1.02]'
+                          : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white border-white/10'
+                      }`}
+                    >
+                      <span>{f.label}</span>
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                        isSelected ? 'bg-black/30 text-white' : 'bg-slate-800 text-slate-400'
+                      }`}>
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Category Action Bar: Search & Download All button */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             {/* Search bar inside category */}
@@ -974,6 +1078,41 @@ export const CloudScreen: React.FC<CloudScreenProps> = React.memo(({
                 >
                   Retry
                 </button>
+              </div>
+            </div>
+          ) : selectedCategory === 'afrobeat' && !SupabaseService.getCategoryConfig('afrobeat').isConfigured ? (
+            /* Dedicated Afrobeat Setup / Coming Soon State */
+            <div className="p-8 sm:p-10 rounded-3xl bg-amber-950/20 border border-amber-500/30 text-center space-y-4 max-w-lg mx-auto shadow-2xl backdrop-blur-md">
+              <div
+                className="w-16 h-16 rounded-2xl mx-auto flex items-center justify-center border shadow-xl bg-amber-500/20 border-amber-500/40 text-amber-400"
+              >
+                <Music className="w-8 h-8 animate-pulse" />
+              </div>
+              <div className="space-y-2">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-bold">
+                  <span>🇳🇬 Nigerian Music & African Hits</span>
+                </div>
+                <h3 className="text-lg font-black text-white tracking-wide">
+                  Afrobeat Catalog Coming Soon
+                </h3>
+                <p className="text-xs text-slate-300 leading-relaxed max-w-md mx-auto">
+                  Authentic Nigerian Afrobeats, Naija hits, Amapiano rhythms, and African audio are coming soon. Connect your dedicated Afrobeat Supabase backend using <code className="px-1.5 py-0.5 rounded bg-slate-900 border border-amber-500/30 text-amber-300 font-mono text-[10px]">VITE_AFROBEAT_SUPABASE_URL</code>.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 text-left">
+                <div className="p-3 rounded-2xl bg-slate-900/80 border border-white/5 space-y-1">
+                  <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Independent Backend</span>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    Dedicated storage and database isolated from Love & Chill and Nasheed.
+                  </p>
+                </div>
+                <div className="p-3 rounded-2xl bg-slate-900/80 border border-white/5 space-y-1">
+                  <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Curated Audio</span>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    Pure Afrobeats, highlife, street-pop, and African vocal selections.
+                  </p>
+                </div>
               </div>
             </div>
           ) : !SupabaseService.getCategoryConfig(selectedCategory).isConfigured ? (

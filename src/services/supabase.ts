@@ -13,7 +13,7 @@ export const BUCKET_MUSIC = 'music';
 export const BUCKET_ARTWORK = 'artwork';
 
 // Three Category Keys
-export type CloudCategoryKey = 'nasheed' | 'love_chill' | 'jtec_main';
+export type CloudCategoryKey = 'nasheed' | 'love_chill' | 'afrobeat' | 'jtec_main';
 
 export interface CategoryMetadata {
   key: CloudCategoryKey;
@@ -54,16 +54,16 @@ export const CLOUD_CATEGORIES: CategoryMetadata[] = [
     imagePath: './images/cloud/love_chill.jpg',
   },
   {
-    key: 'jtec_main',
-    title: 'JTEC MUSIC',
-    subtitle: 'Mainstream Music, Super Bass & Other Genres',
-    description: 'Deep super bass, electronic energy, hip-hop, club mixes and mainstream hits.',
-    badge: 'Super Bass & Mainstream',
-    accentBg: 'from-cyan-950/80 via-slate-900/90 to-slate-950',
-    borderColor: 'border-cyan-500/30 hover:border-cyan-400/60',
-    glowColor: 'shadow-cyan-500/10 hover:shadow-cyan-500/30',
-    themeColor: '#00f0ff', // cyan
-    imagePath: './images/cloud/jtec_main.jpg',
+    key: 'afrobeat',
+    title: 'AFROBEAT',
+    subtitle: 'Nigerian Music, Afrobeats & African Hits',
+    description: 'Authentic Nigerian Afrobeats, Naija hits, Amapiano rhythms, Afro-fusion, and vibrant African sounds.',
+    badge: 'Afrobeats & Naija',
+    accentBg: 'from-amber-950/80 via-slate-900/90 to-slate-950',
+    borderColor: 'border-amber-500/30 hover:border-amber-400/60',
+    glowColor: 'shadow-amber-500/10 hover:shadow-amber-500/30',
+    themeColor: '#f59e0b', // amber
+    imagePath: './images/cloud/afrobeat.jpg',
   },
 ];
 
@@ -336,7 +336,7 @@ export function logSupabaseError(context: string, details: Record<string, unknow
 function resolveProjectScopeFromUrl(audioUrl: string): LogProjectScope {
   if (!audioUrl) return 'app';
   const host = getMaskedHost(audioUrl);
-  const categories: CloudCategoryKey[] = ['jtec_main', 'nasheed', 'love_chill'];
+  const categories: CloudCategoryKey[] = ['love_chill', 'afrobeat', 'nasheed', 'jtec_main'];
   for (const cat of categories) {
     const cfg = SupabaseService.getCategoryConfig(cat);
     if (cfg.isConfigured && getMaskedHost(cfg.url) === host) {
@@ -454,32 +454,27 @@ export const SupabaseService = {
       envBucket = (import.meta.env.VITE_SUPABASE_NASHEED_BUCKET || '').trim();
 
       envTable = (import.meta.env.VITE_SUPABASE_NASHEED_TABLE || '').trim();
-    } else if (categoryKey === 'love_chill') {
+    } else if (categoryKey === 'love_chill' || categoryKey === 'jtec_main') {
+      // Love & Chill is the sole owner of the existing JTEC Main backend, preserving its songs, playlists & metadata
       envUrl = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_URL ||
                 import.meta.env.VITE_LOVE_CHILL_SUPABASE_URL ||
                 import.meta.env.VITE_LOVE_CHILL_URL ||
                 import.meta.env.VITE_SUPABASE_LOVE_URL ||
-                import.meta.env.VITE_LOVE_URL || '').trim();
-
-      envKey = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_ANON_KEY ||
-                import.meta.env.VITE_LOVE_CHILL_SUPABASE_ANON_KEY ||
-                import.meta.env.VITE_LOVE_CHILL_ANON_KEY ||
-                import.meta.env.VITE_LOVE_CHILL_KEY ||
-                import.meta.env.VITE_SUPABASE_LOVE_ANON_KEY ||
-                import.meta.env.VITE_LOVE_ANON_KEY || '').trim();
-
-      envBucket = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_BUCKET || '').trim();
-
-      envTable = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_TABLE || '').trim();
-    } else if (categoryKey === 'jtec_main') {
-      envUrl = (import.meta.env.VITE_SUPABASE_JTEC_MAIN_URL ||
+                import.meta.env.VITE_LOVE_URL ||
+                import.meta.env.VITE_SUPABASE_JTEC_MAIN_URL ||
                 import.meta.env.VITE_SUPABASE_JTEC_URL ||
                 import.meta.env.VITE_JTEC_SUPABASE_URL ||
                 import.meta.env.VITE_JTEC_MAIN_URL ||
                 import.meta.env.VITE_JTEC_URL ||
                 import.meta.env.VITE_SUPABASE_URL || '').trim();
 
-      envKey = (import.meta.env.VITE_SUPABASE_JTEC_MAIN_ANON_KEY ||
+      envKey = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_ANON_KEY ||
+                import.meta.env.VITE_LOVE_CHILL_SUPABASE_ANON_KEY ||
+                import.meta.env.VITE_LOVE_CHILL_ANON_KEY ||
+                import.meta.env.VITE_LOVE_CHILL_KEY ||
+                import.meta.env.VITE_SUPABASE_LOVE_ANON_KEY ||
+                import.meta.env.VITE_LOVE_ANON_KEY ||
+                import.meta.env.VITE_SUPABASE_JTEC_MAIN_ANON_KEY ||
                 import.meta.env.VITE_SUPABASE_JTEC_ANON_KEY ||
                 import.meta.env.VITE_JTEC_SUPABASE_ANON_KEY ||
                 import.meta.env.VITE_JTEC_MAIN_ANON_KEY ||
@@ -487,11 +482,32 @@ export const SupabaseService = {
                 import.meta.env.VITE_JTEC_KEY ||
                 import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-      envBucket = (import.meta.env.VITE_SUPABASE_JTEC_BUCKET ||
+      envBucket = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_BUCKET ||
+                   import.meta.env.VITE_SUPABASE_JTEC_BUCKET ||
                    import.meta.env.VITE_SUPABASE_BUCKET || '').trim();
 
-      envTable = (import.meta.env.VITE_SUPABASE_JTEC_TABLE ||
+      envTable = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_TABLE ||
+                  import.meta.env.VITE_SUPABASE_JTEC_TABLE ||
                   import.meta.env.VITE_SUPABASE_TABLE || '').trim();
+    } else if (categoryKey === 'afrobeat') {
+      // Dedicated independent backend configuration for Afrobeat (Nigerian music, Afrobeats & African hits)
+      // Completely isolated: NEVER falls back to JTEC Main or Love & Chill credentials
+      envUrl = (import.meta.env.VITE_AFROBEAT_SUPABASE_URL ||
+                import.meta.env.VITE_SUPABASE_AFROBEAT_URL ||
+                import.meta.env.VITE_AFROBEAT_URL || '').trim();
+
+      envKey = (import.meta.env.VITE_AFROBEAT_SUPABASE_ANON_KEY ||
+                import.meta.env.VITE_SUPABASE_AFROBEAT_ANON_KEY ||
+                import.meta.env.VITE_AFROBEAT_ANON_KEY ||
+                import.meta.env.VITE_AFROBEAT_KEY || '').trim();
+
+      envBucket = (import.meta.env.VITE_AFROBEAT_SUPABASE_BUCKET ||
+                   import.meta.env.VITE_SUPABASE_AFROBEAT_BUCKET ||
+                   import.meta.env.VITE_AFROBEAT_BUCKET || '').trim();
+
+      envTable = (import.meta.env.VITE_AFROBEAT_SUPABASE_TABLE ||
+                  import.meta.env.VITE_SUPABASE_AFROBEAT_TABLE ||
+                  import.meta.env.VITE_AFROBEAT_TABLE || '').trim();
     }
 
     const finalUrl = normalizeSupabaseUrl(envUrl);
@@ -1075,11 +1091,17 @@ export const SupabaseService = {
     const categoryTitle = meta?.title || categoryKey.toUpperCase();
 
     if (!config.isConfigured || !config.url || !config.anonKey) {
+      if (categoryKey === 'afrobeat') {
+        return [];
+      }
       throw new Error(`Source "${categoryTitle}" is not configured. Missing build-time configuration.`);
     }
 
     const client = this.getClientForCategory(categoryKey);
     if (!client) {
+      if (categoryKey === 'afrobeat') {
+        return [];
+      }
       throw new Error(`Failed to initialize Supabase client for ${categoryTitle}.`);
     }
 
@@ -1333,7 +1355,7 @@ export const SupabaseService = {
     return this.testCategoryConnection('jtec_main', { url, anonKey });
   },
   async fetchCloudSongs(): Promise<CloudSong[]> {
-    return this.fetchSongsForCategory('jtec_main');
+    return this.fetchSongsForCategory('love_chill');
   },
   getCloudSettings(): CloudSettings {
     if (typeof localStorage === 'undefined') return DEFAULT_CLOUD_SETTINGS;

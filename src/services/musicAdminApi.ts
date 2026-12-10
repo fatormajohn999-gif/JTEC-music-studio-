@@ -643,21 +643,56 @@ export async function checkMusicAdminServerStatus(
   }
 }
 
+function isDirectAdminBackendCategory(category: CloudCategoryKey): boolean {
+  if (category === 'jtec_main') return true;
+  if (category === 'love_chill') {
+    const mainCfg = SupabaseService.getCategoryConfig('jtec_main');
+    const loveCfg = SupabaseService.getCategoryConfig('love_chill');
+    return Boolean(loveCfg.isConfigured && mainCfg.isConfigured && loveCfg.url === mainCfg.url);
+  }
+  return false;
+}
+
 /**
  * Lists all songs in a music category for the Music Manager.
  * Uses privileged `music-admin` server endpoint first, falling back cleanly
- * to `adminClient` (for `jtec_main` only) or public read if Edge Function is not deployed yet.
+ * to `adminClient` (when operating on the main backend) or public read if Edge Function is not deployed yet.
  */
 export async function listProjectSongsAdmin(
   adminClient: SupabaseClient | null,
   category: CloudCategoryKey,
   options: MusicAdminApiOptions = {}
 ): Promise<AdminCatalogListResult> {
-  if (!isAllowedMusicProject(category)) {
+  if (!isAllowedMusicProject(category) && category !== 'afrobeat') {
     throw new MusicAdminError('request_failed', 'Unsupported music project.');
   }
 
   const cfg = SupabaseService.getCategoryConfig(category);
+
+  // Afrobeat uses an independent backend separate from JTEC Main / Love & Chill
+  if (category === 'afrobeat') {
+    await requireOwnerAal2AccessToken(adminClient);
+    if (!cfg.isConfigured) {
+      return {
+        songs: [],
+        storageAudioCount: 0,
+        storageAuditError: 'Afrobeat backend is not configured yet (VITE_AFROBEAT_SUPABASE_URL).',
+        source: 'direct_public',
+      };
+    }
+    const songs = await SupabaseService.fetchSongsForCategory('afrobeat');
+    const pubClient = SupabaseService.getClientForCategory('afrobeat');
+    const bucketAudit = pubClient
+      ? await measureBucketStorageRecursive(pubClient, cfg.bucket || BUCKET_MUSIC)
+      : { count: 0, bytes: 0, error: 'Project client not configured' };
+
+    return {
+      songs,
+      storageAudioCount: bucketAudit.error ? null : bucketAudit.count,
+      storageAuditError: bucketAudit.error || null,
+      source: 'direct_public',
+    };
+  }
 
   try {
     const res = await invokeMusicAdminEdge<{
@@ -686,7 +721,7 @@ export async function listProjectSongsAdmin(
     }
 
     // Fallback when `music-admin` Edge Function is not deployed or target project server secret is absent
-    if (category === 'jtec_main' && adminClient) {
+    if (isDirectAdminBackendCategory(category) && adminClient) {
       const { client } = await requireOwnerAal2AccessToken(adminClient);
       const songs = await listAllSongsWithClient(
         client,
@@ -747,13 +782,13 @@ export async function fetchAllStorageStatsAdmin(
         ? err.message
         : 'Privileged storage endpoint unavailable; showing direct bucket measurements.';
 
-    const categories: CloudCategoryKey[] = ['jtec_main', 'nasheed', 'love_chill'];
+    const categories: CloudCategoryKey[] = ['jtec_main', 'nasheed', 'love_chill', 'afrobeat'];
     const result = {} as Record<CloudCategoryKey, ProjectStorageStatsResult>;
 
     for (const catKey of categories) {
       const cfg = SupabaseService.getCategoryConfig(catKey);
       const meta = CLOUD_CATEGORIES.find((c) => c.key === catKey);
-      const projectName = meta?.title || catKey.toUpperCase();
+      const projectName = meta?.title || (catKey === 'jtec_main' ? 'Love & Chill (Main)' : catKey.toUpperCase());
 
       if (!cfg.isConfigured) {
         result[catKey] = {
@@ -773,7 +808,7 @@ export async function fetchAllStorageStatsAdmin(
 
       try {
         const client =
-          catKey === 'jtec_main' && adminClient
+          isDirectAdminBackendCategory(catKey) && adminClient
             ? adminClient
             : SupabaseService.getClientForCategory(catKey);
         if (!client) throw new Error('Client unavailable');
@@ -1042,7 +1077,7 @@ export async function uploadSongAdmin(
     }
     return normalized;
   } catch (err) {
-    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && category === 'jtec_main')) {
+    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && isDirectAdminBackendCategory(category))) {
       throw err;
     }
 
@@ -1192,7 +1227,7 @@ export async function updateSongMetadataAdmin(
       options
     );
   } catch (err) {
-    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && category === 'jtec_main')) {
+    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && isDirectAdminBackendCategory(category))) {
       throw err;
     }
 
@@ -1288,7 +1323,7 @@ export async function replaceSongAudioAdmin(
       options
     );
   } catch (err) {
-    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && category === 'jtec_main')) {
+    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && isDirectAdminBackendCategory(category))) {
       throw err;
     }
 
@@ -1398,7 +1433,7 @@ export async function replaceSongCoverAdmin(
       options
     );
   } catch (err) {
-    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && category === 'jtec_main')) {
+    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && isDirectAdminBackendCategory(category))) {
       throw err;
     }
 
@@ -1462,7 +1497,7 @@ export async function deleteSongAdmin(
       options
     );
   } catch (err) {
-    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && category === 'jtec_main')) {
+    if (!(err instanceof MusicAdminError && err.code === 'edge_unavailable' && isDirectAdminBackendCategory(category))) {
       throw err;
     }
 
