@@ -62,3 +62,29 @@ if (modified) {
 } else {
   console.log('[ensure-manifest] AndroidManifest.xml already has all required entries.');
 }
+
+const filePathsXml = path.resolve(__dirname, '../android/app/src/main/res/xml/file_paths.xml');
+const desiredFilePaths = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="app_files" path="." />
+    <external-path name="my_images" path="." />
+    <cache-path name="my_cache_images" path="." />
+</paths>
+`;
+
+if (!fs.existsSync(filePathsXml)) {
+  fs.mkdirSync(path.dirname(filePathsXml), { recursive: true });
+  fs.writeFileSync(filePathsXml, desiredFilePaths, 'utf-8');
+  console.log('[ensure-manifest] Created file_paths.xml with app_files root.');
+} else {
+  const fpContent = fs.readFileSync(filePathsXml, 'utf-8');
+  if (!fpContent.includes('<files-path')) {
+    const updatedFp = fpContent.replace(
+      /<paths([^>]*)>/,
+      '<paths$1>\n    <files-path name="app_files" path="." />'
+    );
+    fs.writeFileSync(filePathsXml, updatedFp, 'utf-8');
+    console.log('[ensure-manifest] Added files-path root to file_paths.xml.');
+  }
+}
+

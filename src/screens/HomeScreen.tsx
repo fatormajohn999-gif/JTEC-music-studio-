@@ -17,7 +17,9 @@ import {
 } from 'lucide-react';
 import { Song, Playlist } from '../types/music';
 import { PWAInstallButton } from '../components/PWAInstallButton';
-import { NativeUpdateInfo, NativeUpdateService } from '../services/nativeUpdate';
+import { NativeUpdateInfo, NativeUpdateService, formatBytes } from '../services/nativeUpdate';
+import { PersistentApkRecord } from '../services/persistentApkStore';
+import { AppPromotionsCarousel } from '../components/AppPromotionsCarousel';
 import { isNativeAndroid } from '../services/appConfig';
 
 interface HomeScreenProps {
@@ -41,11 +43,15 @@ interface HomeScreenProps {
 
   // Native update props
   nativeUpdateInfo?: NativeUpdateInfo | null;
+  downloadedApkRecord?: PersistentApkRecord | null;
+  interruptedApkRecord?: PersistentApkRecord | null;
   isDownloadingUpdate?: boolean;
   updateDownloadProgress?: number;
   isUpdateDownloaded?: boolean;
+  isInstallingUpdate?: boolean;
   updateDownloadError?: string | null;
   onTriggerUpdate?: () => void;
+  onInstallVerifiedApk?: () => void;
   onOpenBrowserDownload?: () => void;
 
   // PWA update props
@@ -69,11 +75,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
   onOpenCloud,
 
   nativeUpdateInfo,
+  downloadedApkRecord = null,
+  interruptedApkRecord = null,
   isDownloadingUpdate = false,
   updateDownloadProgress = 0,
   isUpdateDownloaded = false,
+  isInstallingUpdate = false,
   updateDownloadError = null,
   onTriggerUpdate,
+  onInstallVerifiedApk,
   onOpenBrowserDownload,
 
   isPWAUpdateAvailable = false,
@@ -96,7 +106,25 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
     return top;
   }, [songs]);
 
-  const hasNativeUpdate = isNativeAndroid() && Boolean(nativeUpdateInfo?.hasUpdate);
+  const hasDownloadedApk = Boolean(
+    isNativeAndroid() &&
+      downloadedApkRecord &&
+      downloadedApkRecord.status === 'completed'
+  );
+  const downloadedMatchesLatest = Boolean(
+    hasDownloadedApk &&
+      downloadedApkRecord &&
+      (!nativeUpdateInfo ||
+        nativeUpdateInfo.latestBuild <= 0 ||
+        downloadedApkRecord.versionCode >= nativeUpdateInfo.latestBuild)
+  );
+  const hasNewerThanDownloaded = Boolean(
+    hasDownloadedApk &&
+      downloadedApkRecord &&
+      nativeUpdateInfo &&
+      nativeUpdateInfo.latestBuild > downloadedApkRecord.versionCode
+  );
+  const hasNativeUpdate = isNativeAndroid() && Boolean(nativeUpdateInfo?.hasUpdate || hasDownloadedApk);
   const showWebUpdateBanner = !isNativeAndroid() && Boolean(isPWAUpdateAvailable);
 
   return (
@@ -147,33 +175,57 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
         />
 
         <div className="relative z-10 space-y-5">
-          {hasNativeUpdate && nativeUpdateInfo ? (
+          {hasNativeUpdate && (nativeUpdateInfo || downloadedApkRecord) ? (
             /* NATIVE ANDROID UPDATE CARD */
             <div className="space-y-4">
               <div className="space-y-2 text-center sm:text-left">
-                <span className="inline-flex items-center px-3 py-1 rounded-xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-xs font-bold tracking-wide">
-                  UPDATE AVAILABLE · {nativeUpdateInfo.versionName}
+                <span
+                  className={`inline-flex items-center px-3 py-1 rounded-xl border text-xs font-bold tracking-wide ${
+                    downloadedMatchesLatest && !updateDownloadError
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                  }`}
+                >
+                  {downloadedMatchesLatest && !updateDownloadError
+                    ? `UPDATE DOWNLOADED · ${downloadedApkRecord?.versionName || nativeUpdateInfo?.versionName}`
+                    : `UPDATE AVAILABLE · ${nativeUpdateInfo?.versionName || downloadedApkRecord?.versionName}`}
                 </span>
 
                 <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-                  A new version is <span className="text-gradient-cyan-purple">ready</span>
+                  {downloadedMatchesLatest && !updateDownloadError ? (
+                    <>
+                      Update <span className="text-emerald-400">ready to install</span>
+                    </>
+                  ) : (
+                    <>
+                      A new version is <span className="text-gradient-cyan-purple">ready</span>
+                    </>
+                  )}
                 </h2>
 
                 <p className="text-xs sm:text-sm text-slate-300 max-w-xl">
-                  Update JTEC MUSIC directly without losing your saved songs, playlists, or sound settings.
+                  {downloadedMatchesLatest && !updateDownloadError
+                    ? 'This update is already saved on your device. Tap Install Update below without downloading again.'
+                    : 'Update JTEC MUSIC directly without losing your saved songs, playlists, or sound settings.'}
                 </p>
               </div>
 
               <div className="rounded-2xl bg-[#090D16]/85 border border-white/10 p-4 space-y-2">
                 <div className="flex items-center justify-between text-xs font-bold text-slate-300">
                   <span className="uppercase tracking-wider text-[11px] text-slate-400">What&apos;s new</span>
-                  {nativeUpdateInfo.formattedSize && (
-                    <span className="text-cyan-400 font-mono text-xs">{nativeUpdateInfo.formattedSize}</span>
+                  {(nativeUpdateInfo?.formattedSize ||
+                    (downloadedApkRecord?.actualSizeBytes
+                      ? formatBytes(downloadedApkRecord.actualSizeBytes)
+                      : '')) && (
+                    <span className="text-cyan-400 font-mono text-xs">
+                      {nativeUpdateInfo?.formattedSize ||
+                        formatBytes(downloadedApkRecord?.actualSizeBytes || 0)}
+                    </span>
                   )}
                 </div>
 
                 <div className="space-y-1.5 pt-0.5 max-h-36 overflow-y-auto">
-                  {nativeUpdateInfo.notesBullets.length > 0 ? (
+                  {nativeUpdateInfo && nativeUpdateInfo.notesBullets.length > 0 ? (
                     nativeUpdateInfo.notesBullets.map((bullet, idx) => (
                       <div key={idx} className="flex items-start gap-2 text-xs text-slate-200">
                         <span className="text-cyan-400 font-bold shrink-0 leading-relaxed">•</span>
@@ -203,6 +255,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
                 </div>
               )}
 
+              {!isDownloadingUpdate &&
+                !downloadedMatchesLatest &&
+                interruptedApkRecord &&
+                !updateDownloadError && (
+                  <p className="text-xs text-amber-300 font-medium leading-relaxed text-center sm:text-left">
+                    {interruptedApkRecord.lastError ||
+                      'Previous update download was interrupted. Tap Retry Download to fetch a clean package.'}
+                  </p>
+                )}
+
               {updateDownloadError && (
                 <div className="space-y-1.5 pt-0.5 text-center sm:text-left">
                   <p className="text-xs text-rose-300 font-medium leading-relaxed">
@@ -214,7 +276,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
                       if (onOpenBrowserDownload) {
                         onOpenBrowserDownload();
                       } else {
-                        NativeUpdateService.openBrowserDownload();
+                        NativeUpdateService.openBrowserDownload(nativeUpdateInfo?.downloadUrl);
                       }
                     }}
                     className="text-[11px] text-cyan-400 hover:text-cyan-300 underline font-semibold cursor-pointer"
@@ -225,38 +287,74 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
               )}
 
               <div className="space-y-2 pt-1">
-                <button
-                  type="button"
-                  onClick={onTriggerUpdate}
-                  disabled={isDownloadingUpdate}
-                  className={`w-full sm:w-auto min-h-[46px] px-7 py-3 rounded-2xl font-bold text-sm shadow-xl active:scale-95 transition flex items-center justify-center gap-2.5 cursor-pointer ${
-                    isDownloadingUpdate
-                      ? 'bg-slate-800 text-slate-400 cursor-wait'
-                      : isUpdateDownloaded && !updateDownloadError
-                      ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-emerald-500/25'
-                      : 'bg-gradient-to-r from-cyan-500 via-purple-600 to-pink-500 text-white shadow-cyan-500/25'
-                  }`}
-                >
-                  {isDownloadingUpdate ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-                      <span>Downloading ({updateDownloadProgress}%)...</span>
-                    </>
-                  ) : isUpdateDownloaded && !updateDownloadError ? (
-                    <>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (downloadedMatchesLatest && !updateDownloadError && onInstallVerifiedApk) {
+                        onInstallVerifiedApk();
+                      } else if (onTriggerUpdate) {
+                        onTriggerUpdate();
+                      }
+                    }}
+                    disabled={isDownloadingUpdate || isInstallingUpdate}
+                    className={`w-full sm:w-auto min-h-[46px] px-7 py-3 rounded-2xl font-bold text-sm shadow-xl active:scale-95 transition flex items-center justify-center gap-2.5 cursor-pointer ${
+                      isDownloadingUpdate || isInstallingUpdate
+                        ? 'bg-slate-800 text-slate-400 cursor-wait'
+                        : downloadedMatchesLatest && !updateDownloadError
+                        ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-emerald-500/25'
+                        : isUpdateDownloaded && !hasNewerThanDownloaded && !updateDownloadError
+                        ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-emerald-500/25'
+                        : 'bg-gradient-to-r from-cyan-500 via-purple-600 to-pink-500 text-white shadow-cyan-500/25'
+                    }`}
+                  >
+                    {isDownloadingUpdate ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                        <span>Downloading ({updateDownloadProgress}%)...</span>
+                      </>
+                    ) : isInstallingUpdate ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                        <span>Opening installer...</span>
+                      </>
+                    ) : (downloadedMatchesLatest || (isUpdateDownloaded && !hasNewerThanDownloaded)) &&
+                      !updateDownloadError ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Install Update</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-4 h-4" />
+                        <span>
+                          {updateDownloadError || interruptedApkRecord
+                            ? 'Retry Download'
+                            : hasNewerThanDownloaded && nativeUpdateInfo
+                            ? `Download ${nativeUpdateInfo.versionName}`
+                            : 'Update now'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {hasNewerThanDownloaded && downloadedApkRecord && onInstallVerifiedApk && (
+                    <button
+                      type="button"
+                      onClick={onInstallVerifiedApk}
+                      disabled={isInstallingUpdate}
+                      className="w-full sm:w-auto min-h-[46px] px-5 py-3 rounded-2xl font-bold text-xs bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>Install update</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-4 h-4" />
-                      <span>{updateDownloadError ? 'Retry update' : 'Update now'}</span>
-                    </>
+                      <span>Install saved {downloadedApkRecord.versionName}</span>
+                    </button>
                   )}
-                </button>
+                </div>
 
                 <p className="text-[11px] text-slate-400 text-center sm:text-left">
-                  Tap to download and install. Android may ask you to allow installs from JTEC MUSIC.
+                  {downloadedMatchesLatest && !updateDownloadError
+                    ? 'Verified APK is ready in app storage. Android may ask you to allow installs from JTEC MUSIC.'
+                    : 'Tap to download and install. Android may ask you to allow installs from JTEC MUSIC.'}
                 </p>
               </div>
 
@@ -350,6 +448,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = React.memo(({
           ))}
         </div>
       </section>
+
+      {/* Featured Apps Promotion Carousel */}
+      <AppPromotionsCarousel />
 
       {/* 3. Recently Played */}
       {recentlyPlayed.length > 0 && (

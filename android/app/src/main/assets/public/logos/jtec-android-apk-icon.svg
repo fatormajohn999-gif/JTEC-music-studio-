@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" role="img" aria-label="JTEC MUSIC Android APK Icon">
+  <defs>
+    <radialGradient id="jtecApkBg" cx="50%" cy="40%" r="70%">
+      <stop offset="0%" stop-color="#121A2E" />
+      <stop offset="60%" stop-color="#0B0F1B" />
+      <stop offset="100%" stop-color="#070A12" />
+    </radialGradient>
+    <linearGradient id="jtecApkNeon" x1="34" y1="82" x2="222" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00F0FF" />
+      <stop offset="32%" stop-color="#298BFF" />
+      <stop offset="65%" stop-color="#9A38FF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <linearGradient id="jtecApkShine" x1="138" y1="62" x2="168" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#66F5FF" />
+      <stop offset="100%" stop-color="#8F3BFF" />
+    </linearGradient>
+    <filter id="jtecApkGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="5.5" result="blur" />
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.72 0" result="softBlur" />
+      <feMerge>
+        <feMergeNode in="softBlur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="256" height="256" rx="52" fill="url(#jtecApkBg)" />
+
+  <g filter="url(#jtecApkGlow)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Cloud outline with clean bottom gap for extending download arrow -->
+    <path
+      d="M 103 158 L 72 158 C 48 158 34 140 34 120 C 34 102 47 88 64 86 C 68 70 83 60 99 63 C 110 47 132 42 151 50 C 169 57 180 74 181 93 C 204 95 222 113 222 135 C 222 149 211 158 193 158 L 153 158"
+      stroke="url(#jtecApkNeon)"
+      stroke-width="7.5"
+    />
+
+    <!-- Inner glossy highlight arc in top-right dome puff -->
+    <path
+      d="M 139 63 A 26 26 0 0 1 165 89"
+      stroke="url(#jtecApkShine)"
+      stroke-width="4.5"
+    />
+
+    <!-- Waveform left of download arrow -->
+    <line x1="56" y1="126" x2="67" y2="126" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+    <line x1="79" y1="118" x2="79" y2="134" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+    <line x1="91" y1="107" x2="91" y2="145" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+    <line x1="103" y1="95" x2="103" y2="147" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+
+    <!-- Center tallest waveform bar inside open arrow shaft -->
+    <line x1="128" y1="81" x2="128" y2="152" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+
+    <!-- Hollow download arrow extending down out of the cloud -->
+    <path
+      d="M 115 110 L 115 170 L 99 170 L 128 205 L 157 170 L 141 170 L 141 116"
+      stroke="url(#jtecApkNeon)"
+      stroke-width="6.8"
+    />
+
+    <!-- Waveform right of download arrow -->
+    <line x1="153" y1="98" x2="153" y2="147" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+    <line x1="165" y1="108" x2="165" y2="144" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+    <line x1="177" y1="118" x2="177" y2="134" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+    <line x1="189" y1="126" x2="200" y2="126" stroke="url(#jtecApkNeon)" stroke-width="6.8" />
+  </g>
+</svg>

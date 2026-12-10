@@ -35,6 +35,7 @@ import {
   getFriendlyUpdateError,
   getInstalledBuildSync
 } from './services/nativeUpdate';
+import { PersistentApkRecord, restoreUpdateApk } from './services/persistentApkStore';
 import { 
   isNativeAndroid,
   clearSavedMinVersionState,
@@ -111,6 +112,8 @@ export default function App() {
   const [isDownloadingNativeUpdate, setIsDownloadingNativeUpdate] = useState(false);
   const [nativeDownloadProgress, setNativeDownloadProgress] = useState(0);
   const [isNativeUpdateDownloaded, setIsNativeUpdateDownloaded] = useState(false);
+  const [downloadedApkRecord, setDownloadedApkRecord] = useState<PersistentApkRecord | null>(null);
+  const [interruptedApkRecord, setInterruptedApkRecord] = useState<PersistentApkRecord | null>(null);
   const [isInstallingNativeUpdate, setIsInstallingNativeUpdate] = useState(false);
   const [isInstallerOpened, setIsInstallerOpened] = useState(false);
   const [nativeDownloadError, setNativeDownloadError] = useState<string | null>(null);
@@ -164,12 +167,14 @@ export default function App() {
       if (result && result.hasUpdate) {
         setNativeUpdateInfo(result);
         return result;
-      } else if (result && !result.hasUpdate) {
+      } else if (result && !result.hasUpdate && !result.error) {
         setNativeUpdateInfo(null);
+        setDownloadedApkRecord(null);
+        setIsNativeUpdateDownloaded(false);
         return result;
       }
     } catch {
-      // Stay silent on errors
+      // Stay silent on errors while preserving any verified downloaded update state
     }
     return null;
   }, []);
@@ -217,6 +222,27 @@ export default function App() {
     startStillHereHeartbeat();
 
     if (isAndroidNative) {
+      // Restore any persistently downloaded APK from Capacitor Filesystem + Preferences first (works even offline)
+      NativeUpdateService.restoreDownloadedUpdate().then(({ restore, cachedUpdateInfo }) => {
+        if (!isMounted) return;
+        if (cachedUpdateInfo) {
+          setNativeUpdateInfo((prev) => prev || cachedUpdateInfo);
+        }
+        if (restore.status === 'ready' && restore.completed) {
+          setDownloadedApkRecord(restore.completed);
+          setInterruptedApkRecord(null);
+          setIsNativeUpdateDownloaded(true);
+          setNativeDownloadError(null);
+        } else if (restore.status === 'corrupted' || restore.status === 'interrupted') {
+          setDownloadedApkRecord(null);
+          setInterruptedApkRecord(restore.interrupted);
+          setIsNativeUpdateDownloaded(false);
+          if (restore.verificationError) {
+            setNativeDownloadError(restore.verificationError);
+          }
+        }
+      }).catch(() => {});
+
       runMinVersionCheck(false);
       runNativeUpdateCheck(false);
 
@@ -351,7 +377,7 @@ export default function App() {
   }, [runNativeUpdateCheck, isSettingsView]);
 
   // Execute APK download and installation
-  const executeApkDownload = useCallback(async (info: NativeUpdateInfo) => {
+  const executeApkDownload = useCallback(async (info: NativeUpdateInfo, forceRedownload = false) => {
     setIsDownloadingNativeUpdate(true);
     setNativeDownloadProgress(0);
     setNativeDownloadError(null);
@@ -362,17 +388,27 @@ export default function App() {
       const apkUri = await NativeUpdateService.downloadApk({
         downloadUrl: info.downloadUrl,
         expectedSizeBytes: info.fileSizeBytes,
+        versionCode: info.latestBuild,
+        versionName: info.versionName,
+        forceRedownload,
         onProgress: (pct) => {
           setNativeDownloadProgress(pct);
         },
       });
 
+      const restored = await restoreUpdateApk();
+      const verifiedRecord = restored.status === 'ready' ? restored.completed : null;
+      if (verifiedRecord) {
+        setDownloadedApkRecord(verifiedRecord);
+        setInterruptedApkRecord(null);
+      }
+
       setIsDownloadingNativeUpdate(false);
       setIsNativeUpdateDownloaded(true);
       setIsInstallingNativeUpdate(true);
 
-      // Launch package installer immediately with real URI
-      await NativeUpdateService.installDownloadedApk(apkUri);
+      // Launch package installer immediately with verified persistent URI
+      await NativeUpdateService.installDownloadedApk(apkUri, verifiedRecord);
       setIsInstallingNativeUpdate(false);
       setIsInstallerOpened(true);
     } catch (err: unknown) {
@@ -382,15 +418,50 @@ export default function App() {
         'native_update_flow_failed',
         err instanceof Error ? err.message : 'Native APK download/install failed'
       );
+      const restoredAfterErr = await restoreUpdateApk().catch(() => null);
       setIsDownloadingNativeUpdate(false);
       setIsInstallingNativeUpdate(false);
-      setIsNativeUpdateDownloaded(false);
+      if (restoredAfterErr?.status === 'ready' && restoredAfterErr.completed) {
+        setDownloadedApkRecord(restoredAfterErr.completed);
+        setIsNativeUpdateDownloaded(true);
+      } else {
+        setIsNativeUpdateDownloaded(false);
+      }
+      if (restoredAfterErr?.interrupted) {
+        setInterruptedApkRecord(restoredAfterErr.interrupted);
+      }
       setIsInstallerOpened(false);
       const friendly = getFriendlyUpdateError(err);
       setNativeDownloadError(friendly.message);
       setNativeDownloadReasonCode(friendly.reasonCode);
     }
   }, []);
+
+  // Install an already-downloaded verified APK directly without re-downloading
+  const handleInstallVerifiedRecord = useCallback(async (targetRecord?: PersistentApkRecord | null) => {
+    const recordToInstall = targetRecord || downloadedApkRecord;
+    if (!recordToInstall) return;
+    setNativeDownloadError(null);
+    setNativeDownloadReasonCode(null);
+    try {
+      setIsInstallingNativeUpdate(true);
+      await NativeUpdateService.installDownloadedApk(recordToInstall.fileUri, recordToInstall);
+      setIsInstallingNativeUpdate(false);
+      setIsInstallerOpened(true);
+    } catch (err: unknown) {
+      console.error('[NativeUpdate] Technical details of installer launch error:', err);
+      const recheck = await restoreUpdateApk().catch(() => null);
+      if (!recheck || recheck.status !== 'ready') {
+        setDownloadedApkRecord(null);
+        setIsNativeUpdateDownloaded(false);
+      }
+      setIsInstallingNativeUpdate(false);
+      setIsInstallerOpened(false);
+      const friendly = getFriendlyUpdateError(err);
+      setNativeDownloadError(friendly.message);
+      setNativeDownloadReasonCode(friendly.reasonCode);
+    }
+  }, [downloadedApkRecord]);
 
   // Main trigger: handles both Home update card and RequiredUpdateOverlay
   const handleTriggerNativeUpdate = useCallback(
@@ -421,7 +492,7 @@ export default function App() {
       } else {
         info = {
           ...info,
-          downloadUrl: targetUrl,
+          downloadUrl: cleanCustomUrl || info.downloadUrl || targetUrl,
         };
       }
 
@@ -431,22 +502,14 @@ export default function App() {
         return;
       }
 
-      if (isNativeUpdateDownloaded && !nativeDownloadError) {
-        // If already downloaded, launch installer directly
-        try {
-          setIsInstallingNativeUpdate(true);
-          await NativeUpdateService.installDownloadedApk();
-          setIsInstallingNativeUpdate(false);
-          setIsInstallerOpened(true);
-        } catch (err: unknown) {
-          console.error('[NativeUpdate] Technical details of installer launch error:', err);
-          setIsInstallingNativeUpdate(false);
-          setIsNativeUpdateDownloaded(false);
-          setIsInstallerOpened(false);
-          const friendly = getFriendlyUpdateError(err);
-          setNativeDownloadError(friendly.message);
-          setNativeDownloadReasonCode(friendly.reasonCode);
-        }
+      // Reuse already-downloaded & verified APK ONLY if it matches the latest target build
+      const matchesTargetBuild =
+        downloadedApkRecord &&
+        downloadedApkRecord.status === 'completed' &&
+        (info.latestBuild <= 0 || downloadedApkRecord.versionCode === info.latestBuild);
+
+      if (matchesTargetBuild && !nativeDownloadError && !cleanCustomUrl) {
+        await handleInstallVerifiedRecord(downloadedApkRecord);
         return;
       }
 
@@ -458,18 +521,18 @@ export default function App() {
         }
       }
 
-      await executeApkDownload(info);
+      await executeApkDownload(info, Boolean(nativeDownloadError));
     },
-    [nativeUpdateInfo, minVersionStatus, isNativeUpdateDownloaded, nativeDownloadError, executeApkDownload]
+    [nativeUpdateInfo, minVersionStatus, downloadedApkRecord, isNativeUpdateDownloaded, nativeDownloadError, handleInstallVerifiedRecord, executeApkDownload]
   );
 
   // Confirmed mobile data download
   const handleConfirmCellularDownload = useCallback(async () => {
     setShowCellularConfirm(false);
     if (nativeUpdateInfo) {
-      await executeApkDownload(nativeUpdateInfo);
+      await executeApkDownload(nativeUpdateInfo, Boolean(nativeDownloadError));
     }
-  }, [nativeUpdateInfo, executeApkDownload]);
+  }, [nativeUpdateInfo, nativeDownloadError, executeApkDownload]);
 
   // Acknowledge What's New dialog
   const handleAcknowledgeWhatsNew = useCallback(async () => {
@@ -2317,15 +2380,21 @@ export default function App() {
               partyRoomCode={partyState.roomCode}
               partyMemberCount={partyState.members.length}
               nativeUpdateInfo={isNativeAndroid() ? nativeUpdateInfo : null}
+              downloadedApkRecord={isNativeAndroid() ? downloadedApkRecord : null}
+              interruptedApkRecord={isNativeAndroid() ? interruptedApkRecord : null}
               isDownloadingUpdate={isDownloadingNativeUpdate}
               updateDownloadProgress={nativeDownloadProgress}
               isUpdateDownloaded={isNativeUpdateDownloaded}
+              isInstallingUpdate={isInstallingNativeUpdate}
               updateDownloadError={nativeDownloadError}
               onTriggerUpdate={() => {
                 handleTriggerNativeUpdate();
               }}
+              onInstallVerifiedApk={() => {
+                handleInstallVerifiedRecord(downloadedApkRecord);
+              }}
               onOpenBrowserDownload={() => {
-                NativeUpdateService.openBrowserDownload();
+                NativeUpdateService.openBrowserDownload(nativeUpdateInfo?.downloadUrl);
               }}
               isPWAUpdateAvailable={!isNativeAndroid() && updateAvailable}
               isPWAUpdating={isPWAUpdating}

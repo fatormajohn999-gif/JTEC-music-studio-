@@ -56,6 +56,7 @@ import { fetchPartyAdminTelemetry, PartyActivitySnapshot } from '../services/par
 import { VersionsBuildsCard } from './developer/VersionsBuildsCard';
 import { PartyActivityPanel } from './developer/PartyActivityPanel';
 import { MusicManagerPanel } from './developer/MusicManagerPanel';
+import { PromotionsManagerPanel } from './developer/PromotionsManagerPanel';
 
 export interface AppInstallRow {
   install_id: string;
@@ -87,7 +88,7 @@ interface DeveloperPageProps {
   onClose: () => void;
 }
 
-type DeveloperTab = 'health_logs' | 'usage' | 'min_version' | 'update_status' | 'connection' | 'party_activity' | 'music_manager';
+type DeveloperTab = 'health_logs' | 'usage' | 'min_version' | 'update_status' | 'connection' | 'party_activity' | 'music_manager' | 'promotions';
 
 export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose }) => {
   const [adminClient] = useState(() => getJtecAdminClient());
@@ -1789,6 +1790,19 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
                 <Music className="w-3.5 h-3.5 shrink-0" />
                 <span>Music Manager</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('promotions')}
+                className={`min-h-[44px] px-3.5 py-2.5 text-xs font-semibold transition flex items-center gap-2 border-b-2 cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'promotions'
+                    ? 'border-cyan-400 text-cyan-300 bg-cyan-500/8'
+                    : 'border-transparent text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 shrink-0" />
+                <span>Promotions</span>
+              </button>
             </div>
           </nav>
 
@@ -3430,6 +3444,27 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
 
             {activeTab === 'music_manager' && (
               <MusicManagerPanel
+                adminClient={adminClient}
+                onUnauthorized={async () => {
+                  const res = await verifyAdminAuthorization(adminClient, { checkInactivity: true });
+                  if (res.stage === 'authorized' || res.enforcementMode === 'unavailable') {
+                    return;
+                  }
+                  if (res.stage === 'mfa_required') {
+                    setSession(null);
+                    setAuthStage('mfa_required');
+                    setAuthResult(res);
+                    return;
+                  }
+                  clearSensitivePortalState();
+                  setAccessDenied(true);
+                  setAuthErrorMessage(res.reason || 'Admin session expired or missing 2FA (AAL2). Please sign in again.');
+                }}
+              />
+            )}
+
+            {activeTab === 'promotions' && (
+              <PromotionsManagerPanel
                 adminClient={adminClient}
                 onUnauthorized={async () => {
                   const res = await verifyAdminAuthorization(adminClient, { checkInactivity: true });

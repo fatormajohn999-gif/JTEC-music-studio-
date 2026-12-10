@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" fill="none" role="img" aria-label="JTEC MUSIC PWA Logo">
+  <defs>
+    <radialGradient id="jtecPwaFullBg" cx="50%" cy="38%" r="72%">
+      <stop offset="0%" stop-color="#141C30" />
+      <stop offset="65%" stop-color="#0C101C" />
+      <stop offset="100%" stop-color="#070A12" />
+    </radialGradient>
+    <linearGradient id="jtecPwaFullNeon" x1="34" y1="82" x2="222" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00F0FF" />
+      <stop offset="32%" stop-color="#298BFF" />
+      <stop offset="65%" stop-color="#9A38FF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <linearGradient id="jtecPwaFullText" x1="145" y1="272" x2="264" y2="272" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00F0FF" />
+      <stop offset="35%" stop-color="#3585FF" />
+      <stop offset="68%" stop-color="#963DFF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <filter id="jtecPwaFullGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.72 0" result="softBlur" />
+      <feMerge>
+        <feMergeNode in="softBlur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="320" height="320" rx="56" fill="url(#jtecPwaFullBg)" />
+
+  <g transform="translate(32, 10)" filter="url(#jtecPwaFullGlow)" stroke-linecap="round" stroke-linejoin="round">
+    <path
+      d="M 67 148 C 47 147 35 133 35 116 C 35 100 47 86 64 84 C 68 68 83 58 99 61 C 110 45 132 40 151 49 C 168 57 179 73 180 91 C 204 93 221 111 221 132 C 221 144 211 149 195 149"
+      stroke="url(#jtecPwaFullNeon)"
+      stroke-width="7.2"
+    />
+    <path d="M 171 58 L 182 58 Q 194 58 194 70 L 194 87" stroke="url(#jtecPwaFullNeon)" stroke-width="6.4" />
+    <path d="M 63 158 L 63 172 Q 63 184 75 184 L 103 184" stroke="url(#jtecPwaFullNeon)" stroke-width="6.5" />
+    <path d="M 153 184 L 181 184 Q 193 184 193 172 L 193 159" stroke="url(#jtecPwaFullNeon)" stroke-width="6.5" />
+
+    <line x1="56" y1="124" x2="67" y2="124" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="78" y1="115" x2="78" y2="133" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="90" y1="103" x2="90" y2="145" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="102" y1="88" x2="102" y2="149" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="128" y1="73" x2="128" y2="152" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <path
+      d="M 115 95 L 115 168 L 99 168 L 128 204 L 157 168 L 141 168 L 141 106"
+      stroke="url(#jtecPwaFullNeon)"
+      stroke-width="6.6"
+    />
+    <line x1="154" y1="98" x2="154" y2="148" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="166" y1="105" x2="166" y2="143" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="178" y1="115" x2="178" y2="133" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+    <line x1="190" y1="124" x2="201" y2="124" stroke="url(#jtecPwaFullNeon)" stroke-width="6.6" />
+  </g>
+
+  <text
+    x="160"
+    y="272"
+    text-anchor="middle"
+    font-family="'Inter', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif"
+    font-size="36"
+    font-weight="800"
+    letter-spacing="1.5"
+  >
+    <tspan fill="#F8FAFC">JTEC </tspan>
+    <tspan fill="url(#jtecPwaFullText)">MUSIC</tspan>
+  </text>
+</svg>

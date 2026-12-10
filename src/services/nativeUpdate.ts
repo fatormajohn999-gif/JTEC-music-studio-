@@ -3,9 +3,18 @@ import { App } from '@capacitor/app';
 import { AppLauncher } from '@capacitor/app-launcher';
 import { Network } from '@capacitor/network';
 import { Filesystem, Directory } from '@capacitor/filesystem';
+import { Preferences } from '@capacitor/preferences';
 import { FileOpener } from '@capawesome-team/capacitor-file-opener';
 import { APP_VERSION } from '../version';
 import { AppLogger } from './appLogger';
+import {
+  PersistentApkRecord,
+  RestoreApkResult,
+  cleanupObsoleteUpdateApks,
+  downloadPersistentUpdateApk,
+  installVerifiedPersistentApk,
+  restoreUpdateApk,
+} from './persistentApkStore';
 
 function isNativeAndroidPlatform(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -33,6 +42,7 @@ const LS_KEY_LAST_CHECK_SOURCE = 'jtec_last_check_source';
 const LS_KEY_LAST_CHECK_ERROR = 'jtec_last_check_error';
 const LS_KEY_LAST_FOUND_BUILD = 'jtec_last_found_build';
 const LS_KEY_INSTALLED_BUILD_CACHE = 'jtec_installed_build_cache';
+const PREF_KEY_CACHED_PENDING_UPDATE = 'jtec_cached_pending_update_pref_v1';
 
 const THREE_MINUTES_MS = 3 * 60 * 1000;
 const TWO_MINUTES_MS = 2 * 60 * 1000;
@@ -397,6 +407,9 @@ export const NativeUpdateService = {
     try {
       localStorage.removeItem(LS_KEY_CACHED_PENDING_UPDATE);
     } catch {}
+    if (Capacitor.isNativePlatform()) {
+      Preferences.remove({ key: PREF_KEY_CACHED_PENDING_UPDATE }).catch(() => {});
+    }
   },
 
   /**
@@ -407,6 +420,88 @@ export const NativeUpdateService = {
       localStorage.removeItem(LS_KEY_CACHED_PENDING_UPDATE);
       localStorage.removeItem(LS_KEY_DISMISSED_UNTIL);
     } catch {}
+    if (Capacitor.isNativePlatform()) {
+      Preferences.remove({ key: PREF_KEY_CACHED_PENDING_UPDATE }).catch(() => {});
+    }
+  },
+
+  /**
+   * Restores any persistently downloaded or interrupted JTEC Music APK update across refreshes, closes, and restarts.
+   * Verifies on-disk existence and file size in Capacitor Directory.Data before marking ready for installation.
+   */
+  async restoreDownloadedUpdate(): Promise<{
+    restore: RestoreApkResult;
+    cachedUpdateInfo: NativeUpdateInfo | null;
+  }> {
+    if (!isNativeAndroidPlatform()) {
+      return {
+        restore: { status: 'none', completed: null, interrupted: null },
+        cachedUpdateInfo: null,
+      };
+    }
+
+    const appInfo = await getCurrentAppVersion();
+    const currentBuild = appInfo.build;
+
+    // Load cached release metadata from localStorage or Capacitor Preferences fallback
+    let cachedUpdateInfo = NativeUpdateService.getCachedPendingUpdateSync();
+    if (!cachedUpdateInfo) {
+      try {
+        const { value } = await Preferences.get({ key: PREF_KEY_CACHED_PENDING_UPDATE });
+        if (value) {
+          const parsed = JSON.parse(value) as NativeUpdateInfo;
+          if (parsed && parsed.hasUpdate && parsed.latestBuild > currentBuild) {
+            cachedUpdateInfo = parsed;
+            try {
+              localStorage.setItem(LS_KEY_CACHED_PENDING_UPDATE, value);
+            } catch {}
+          }
+        }
+      } catch {
+        // Ignore preference read issues
+      }
+    }
+
+    // Clean up obsolete APKs if installed app has already reached/passed a downloaded build
+    const initialRestore = await restoreUpdateApk();
+    const downloadedBuild = initialRestore.completed?.versionCode || 0;
+    if (downloadedBuild > 0 && currentBuild >= downloadedBuild) {
+      await cleanupObsoleteUpdateApks(currentBuild);
+      return {
+        restore: { status: 'none', completed: null, interrupted: null },
+        cachedUpdateInfo,
+      };
+    }
+
+    // Synthesize NativeUpdateInfo from verified persistent APK record when release metadata wasn't cached in localStorage
+    if (!cachedUpdateInfo && initialRestore.completed && initialRestore.completed.versionCode > currentBuild) {
+      const rec = initialRestore.completed;
+      let savedNotes: string[] = [];
+      try {
+        const notesStr = localStorage.getItem(LS_KEY_SAVED_RELEASE_NOTES);
+        if (notesStr) savedNotes = JSON.parse(notesStr);
+      } catch {}
+
+      cachedUpdateInfo = {
+        hasUpdate: true,
+        versionName: rec.versionName || `Build ${rec.versionCode}`,
+        latestBuild: rec.versionCode,
+        currentBuild,
+        currentVersionName: appInfo.version,
+        downloadUrl: rec.downloadUrl || APK_DOWNLOAD_URL,
+        fileSizeBytes: rec.actualSizeBytes || rec.expectedSizeBytes || 0,
+        formattedSize: formatBytes(rec.actualSizeBytes || rec.expectedSizeBytes || 0),
+        notesBullets: savedNotes,
+        isRequired: false,
+        rawBody: savedNotes.join('\n'),
+        source: 'latest.json',
+      };
+    }
+
+    return {
+      restore: initialRestore,
+      cachedUpdateInfo,
+    };
   },
 
   /**
@@ -666,15 +761,19 @@ export const NativeUpdateService = {
 
       if (updateFound.hasUpdate) {
         try {
-          localStorage.setItem(LS_KEY_CACHED_PENDING_UPDATE, JSON.stringify(updateFound));
+          const serialized = JSON.stringify(updateFound);
+          localStorage.setItem(LS_KEY_CACHED_PENDING_UPDATE, serialized);
           localStorage.setItem(LS_KEY_SAVED_RELEASE_NOTES, JSON.stringify(updateFound.notesBullets));
           localStorage.setItem(LS_KEY_SAVED_RELEASE_VERSION, updateFound.versionName);
+          Preferences.set({ key: PREF_KEY_CACHED_PENDING_UPDATE, value: serialized }).catch(() => {});
         } catch {}
       } else {
-        // App is already up to date, clear any stale cached pending update
+        // App is already up to date, clear any stale cached pending update & obsolete APK
         try {
           localStorage.removeItem(LS_KEY_CACHED_PENDING_UPDATE);
+          Preferences.remove({ key: PREF_KEY_CACHED_PENDING_UPDATE }).catch(() => {});
         } catch {}
+        cleanupObsoleteUpdateApks(currentBuild).catch(() => {});
       }
 
       return updateFound;
@@ -724,95 +823,63 @@ export const NativeUpdateService = {
   },
 
   /**
-   * Downloads the APK file into Cache Directory (update/JTEC-MUSIC.apk)
-   * with progress tracking and size verification.
+   * Downloads the APK file into persistent Android app-private storage (Directory.Data)
+   * with staging (.part), size verification, reuse of already-verified APKs, and safe preservation
+   * of any previously downloaded update until the newer version completes cleanly.
    */
   async downloadApk(options: {
     downloadUrl: string;
     expectedSizeBytes?: number;
+    versionCode?: number;
+    versionName?: string;
+    forceRedownload?: boolean;
     onProgress?: (progressPct: number, downloadedBytes: number, totalBytes: number) => void;
   }): Promise<string> {
-    const { downloadUrl, expectedSizeBytes = 0, onProgress } = options;
+    const {
+      downloadUrl,
+      expectedSizeBytes = 0,
+      versionCode = 0,
+      versionName = '',
+      forceRedownload = false,
+      onProgress,
+    } = options;
 
     if (!Capacitor.isNativePlatform()) {
       throw new Error('Native download is only supported on Android devices');
     }
 
-    // 1. Delete previous APK file if exists (ignore errors if it doesn't exist)
-    try {
-      await Filesystem.deleteFile({
-        path: 'update/JTEC-MUSIC.apk',
-        directory: Directory.Cache,
-      });
-    } catch {
-      // Ignored if file does not exist
-    }
+    const cached = NativeUpdateService.getCachedPendingUpdateSync();
+    const resolvedBuild =
+      versionCode > 0
+        ? versionCode
+        : cached?.latestBuild || parseTagBuildNumber(versionName)?.latestBuild || 9999;
+    const resolvedVersionName =
+      versionName || cached?.versionName || `Build ${resolvedBuild}`;
 
-    // 2. Before downloading, create the folder: Filesystem.mkdir({ path: 'update', directory: Directory.Cache, recursive: true }), and ignore the error if it already exists
     try {
-      await Filesystem.mkdir({
-        path: 'update',
-        directory: Directory.Cache,
-        recursive: true,
+      const result = await downloadPersistentUpdateApk({
+        versionName: resolvedVersionName,
+        versionCode: resolvedBuild,
+        downloadUrl,
+        expectedSizeBytes,
+        forceRedownload,
+        onProgress,
       });
-    } catch {
-      // Ignored if it already exists
-    }
 
-    // 3. Setup progress listener
-    let progressHandle: { remove: () => Promise<void> } | null = null;
-    try {
-      progressHandle = await Filesystem.addListener('progress', (status) => {
-        const total = status.contentLength > 0 ? status.contentLength : expectedSizeBytes;
-        const current = status.bytes || 0;
-        let pct = 0;
-        if (total > 0) {
-          pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
+      AppLogger.success(
+        'Updater',
+        result.reusedExisting ? 'apk_reused_verified' : 'apk_download_completed',
+        result.reusedExisting
+          ? 'Verified persistent update APK reused without re-downloading'
+          : 'Update APK saved persistently to app storage',
+        {
+          versionName: result.record.versionName,
+          versionCode: result.record.versionCode,
+          bytes: result.record.actualSizeBytes,
         }
-        if (onProgress) {
-          onProgress(pct, current, total);
-        }
-      });
-    } catch (e) {
-      console.warn('[NativeUpdate] Progress listener setup failed:', e);
-    }
+      );
 
-    try {
-      // 4. Download the file via Capacitor Filesystem passing recursive: true
-      await Filesystem.downloadFile({
-        url: downloadUrl,
-        path: 'update/JTEC-MUSIC.apk',
-        directory: Directory.Cache,
-        progress: true,
-        recursive: true,
-      });
-
-      // 5. After download: check that the file exists and that its size matches the release asset size
-      const stat = await Filesystem.stat({
-        path: 'update/JTEC-MUSIC.apk',
-        directory: Directory.Cache,
-      });
-
-      if (!stat || stat.size <= 0) {
-        throw new Error('Downloaded APK file does not exist or is empty.');
-      }
-
-      if (expectedSizeBytes > 0 && stat.size !== expectedSizeBytes) {
-        throw new Error(
-          `Downloaded APK size (${stat.size} bytes) does not match release asset size (${expectedSizeBytes} bytes).`
-        );
-      }
-
-      // 6. Get the file's real address with Filesystem.getUri and return it for the installer
-      const uriResult = await Filesystem.getUri({
-        path: 'update/JTEC-MUSIC.apk',
-        directory: Directory.Cache,
-      });
-
-      AppLogger.success('Updater', 'apk_download_completed', 'Update APK downloaded successfully', {
-        bytes: stat.size,
-      });
-      return uriResult.uri;
+      return result.record.fileUri;
     } catch (dlErr) {
       AppLogger.error(
         'Updater',
@@ -820,45 +887,37 @@ export const NativeUpdateService = {
         dlErr instanceof Error ? dlErr.message : 'APK download failed'
       );
       throw dlErr;
-    } finally {
-      if (progressHandle) {
-        await progressHandle.remove().catch(() => {});
-      }
     }
   },
 
   /**
-   * Opens the downloaded APK file with the system package installer.
+   * Verifies and opens the downloaded APK file from persistent storage with the Android package installer.
    */
-  async installDownloadedApk(apkUri?: string): Promise<void> {
+  async installDownloadedApk(apkUri?: string, record?: PersistentApkRecord | null): Promise<void> {
     if (!Capacitor.isNativePlatform()) {
       return;
     }
 
     try {
-      let uri = apkUri;
-      if (!uri) {
-        const uriResult = await Filesystem.getUri({
-          path: 'update/JTEC-MUSIC.apk',
-          directory: Directory.Cache,
+      let targetRecord = record || null;
+      if (!targetRecord) {
+        const restored = await restoreUpdateApk();
+        if (restored.status === 'ready' && restored.completed) {
+          targetRecord = restored.completed;
+        }
+      }
+
+      if (targetRecord) {
+        await installVerifiedPersistentApk(targetRecord);
+      } else if (apkUri) {
+        await FileOpener.openFile({
+          path: apkUri,
+          mimeType: 'application/vnd.android.package-archive',
         });
-        uri = uriResult.uri;
+      } else {
+        throw new Error('Downloaded update APK could not be found or verified on device storage.');
       }
 
-      const stat = await Filesystem.stat({
-        path: 'update/JTEC-MUSIC.apk',
-        directory: Directory.Cache,
-      });
-
-      if (!stat || stat.size <= 0) {
-        throw new Error('APK file not found or empty when attempting install');
-      }
-
-      // Open with FileOpener
-      await FileOpener.openFile({
-        path: uri,
-        mimeType: 'application/vnd.android.package-archive',
-      });
       AppLogger.info('Updater', 'apk_installer_opened', 'Launched Android package installer');
     } catch (err) {
       console.error('[NativeUpdate] Technical details of installation error:', err);
@@ -896,17 +955,18 @@ export const NativeUpdateService = {
   },
 
   /**
-   * Deletes cached APK file.
+   * Deletes obsolete APK update files safely after an update has been applied.
    */
-  async cleanCachedApk(): Promise<void> {
+  async cleanCachedApk(installedBuild?: number): Promise<void> {
     if (!Capacitor.isNativePlatform()) return;
     try {
+      const buildToCheck = installedBuild ?? (await getCurrentAppVersion()).build;
+      await cleanupObsoleteUpdateApks(buildToCheck);
+    } catch {
       await Filesystem.deleteFile({
         path: 'update/JTEC-MUSIC.apk',
         directory: Directory.Cache,
-      });
-    } catch {
-      // Ignored
+      }).catch(() => {});
     }
   },
 
@@ -949,8 +1009,9 @@ export const NativeUpdateService = {
           // Ignore
         }
 
-        // Clean up the cached APK immediately
-        await this.cleanCachedApk();
+        // Clean up the obsolete APK now that the newer build is installed
+        await this.cleanCachedApk(currentBuild);
+        await Preferences.remove({ key: PREF_KEY_CACHED_PENDING_UPDATE }).catch(() => {});
 
         return {
           showWhatsNew: true,
