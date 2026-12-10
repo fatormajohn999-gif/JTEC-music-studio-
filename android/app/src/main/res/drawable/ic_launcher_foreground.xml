@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="14.32"
+        android:translateY="14.94"
+        android:scaleX="0.31"
+        android:scaleY="0.31">
+        <!-- Base fallback VectorDrawable without gradient attributes for API 23 compatibility -->
+        <path
+            android:pathData="M 103,158 L 72,158 C 48,158 34,140 34,120 C 34,102 47,88 64,86 C 68,70 83,60 99,63 C 110,47 132,42 151,50 C 169,57 180,74 181,93 C 204,95 222,113 222,135 C 222,149 211,158 193,158 L 153,158"
+            android:strokeColor="#29A8FF"
+            android:strokeWidth="7.8"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 139,63 A 26,26 0 0,1 165,89"
+            android:strokeColor="#66D9FF"
+            android:strokeWidth="4.8"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 56,126 L 67,126 M 79,118 L 79,134 M 91,107 L 91,145 M 103,95 L 103,147"
+            android:strokeColor="#00F0FF"
+            android:strokeWidth="7.0"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M 128,81 L 128,152 M 115,110 L 115,170 L 99,170 L 128,205 L 157,170 L 141,170 L 141,116"
+            android:strokeColor="#8F3BFF"
+            android:strokeWidth="7.0"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 153,98 L 153,147 M 165,108 L 165,144 M 177,118 L 177,134 M 189,126 L 200,126"
+            android:strokeColor="#FF1E7A"
+            android:strokeWidth="7.0"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

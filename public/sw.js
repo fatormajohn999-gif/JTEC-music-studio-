@@ -1,5 +1,5 @@
 // Service Worker for JTEC MUSIC PWA
-const CACHE_NAME = 'jtec-music-v3';
+const CACHE_NAME = 'jtec-music-v4';
 
 self.addEventListener('install', (event) => {
   // Only skipWaiting immediately on very first install when no active worker controls clients.

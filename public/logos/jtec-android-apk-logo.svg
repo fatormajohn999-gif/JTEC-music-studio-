@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" fill="none" role="img" aria-label="JTEC MUSIC Android APK Logo">
+  <defs>
+    <radialGradient id="jtecApkFullBg" cx="50%" cy="38%" r="72%">
+      <stop offset="0%" stop-color="#141C30" />
+      <stop offset="65%" stop-color="#0C101C" />
+      <stop offset="100%" stop-color="#070A12" />
+    </radialGradient>
+    <linearGradient id="jtecApkFullNeon" x1="34" y1="82" x2="222" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00F0FF" />
+      <stop offset="32%" stop-color="#298BFF" />
+      <stop offset="65%" stop-color="#9A38FF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <linearGradient id="jtecApkFullText" x1="145" y1="262" x2="264" y2="262" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00F0FF" />
+      <stop offset="35%" stop-color="#358BFF" />
+      <stop offset="68%" stop-color="#9A3DFF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <filter id="jtecApkFullGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="5.5" result="blur" />
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.72 0" result="softBlur" />
+      <feMerge>
+        <feMergeNode in="softBlur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="320" height="320" rx="56" fill="url(#jtecApkFullBg)" />
+
+  <g transform="translate(32, 8)" filter="url(#jtecApkFullGlow)" stroke-linecap="round" stroke-linejoin="round">
+    <path
+      d="M 103 158 L 72 158 C 48 158 34 140 34 120 C 34 102 47 88 64 86 C 68 70 83 60 99 63 C 110 47 132 42 151 50 C 169 57 180 74 181 93 C 204 95 222 113 222 135 C 222 149 211 158 193 158 L 153 158"
+      stroke="url(#jtecApkFullNeon)"
+      stroke-width="7.5"
+    />
+    <path d="M 139 63 A 26 26 0 0 1 165 89" stroke="url(#jtecApkFullNeon)" stroke-width="4.5" />
+
+    <line x1="56" y1="126" x2="67" y2="126" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+    <line x1="79" y1="118" x2="79" y2="134" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+    <line x1="91" y1="107" x2="91" y2="145" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+    <line x1="103" y1="95" x2="103" y2="147" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+
+    <line x1="128" y1="81" x2="128" y2="152" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+
+    <path
+      d="M 115 110 L 115 170 L 99 170 L 128 205 L 157 170 L 141 170 L 141 116"
+      stroke="url(#jtecApkFullNeon)"
+      stroke-width="6.8"
+    />
+
+    <line x1="153" y1="98" x2="153" y2="147" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+    <line x1="165" y1="108" x2="165" y2="144" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+    <line x1="177" y1="118" x2="177" y2="134" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+    <line x1="189" y1="126" x2="200" y2="126" stroke="url(#jtecApkFullNeon)" stroke-width="6.8" />
+  </g>
+
+  <text
+    x="160"
+    y="272"
+    text-anchor="middle"
+    font-family="'Inter', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif"
+    font-size="36"
+    font-weight="800"
+    letter-spacing="1.5"
+  >
+    <tspan fill="#F8FAFC">JTEC </tspan>
+    <tspan fill="url(#jtecApkFullText)">MUSIC</tspan>
+  </text>
+</svg>

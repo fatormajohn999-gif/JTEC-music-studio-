@@ -198,7 +198,7 @@ public class JtecWidgetRenderer {
                 if (coverBmp != null) {
                     views.setImageViewBitmap(R.id.widget_cover, coverBmp);
                 } else {
-                    views.setImageViewResource(R.id.widget_cover, R.mipmap.ic_launcher_foreground);
+                    views.setImageViewResource(R.id.widget_cover, R.drawable.widget_logo_fallback);
                 }
             } else {
                 hasValidArtwork = false;
@@ -216,7 +216,7 @@ public class JtecWidgetRenderer {
             } else {
                 views.setImageViewResource(R.id.widget_bg, R.drawable.widget_bg_default);
             }
-            views.setImageViewResource(R.id.widget_cover, R.mipmap.ic_launcher_foreground);
+            views.setImageViewResource(R.id.widget_cover, R.drawable.widget_logo_fallback);
         }
 
         // 2. Title & Artist

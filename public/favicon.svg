@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" role="img" aria-label="JTEC MUSIC Website Favicon">
+  <defs>
+    <linearGradient id="jtecWebFavNeon" x1="20" y1="20" x2="236" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00E8FF" />
+      <stop offset="35%" stop-color="#3585FF" />
+      <stop offset="68%" stop-color="#963DFF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <linearGradient id="jtecWebFavWave" x1="42" y1="128" x2="214" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00E8FF" />
+      <stop offset="35%" stop-color="#3585FF" />
+      <stop offset="68%" stop-color="#963DFF" />
+      <stop offset="100%" stop-color="#FF1E7A" />
+    </linearGradient>
+    <linearGradient id="jtecWebFavGlass" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#192842" />
+      <stop offset="50%" stop-color="#0D1322" />
+      <stop offset="100%" stop-color="#22122E" />
+    </linearGradient>
+    <linearGradient id="jtecWebFavSheen" x1="20" y1="20" x2="150" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+    <filter id="jtecWebFavGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4.5" result="blur" />
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.7 0" result="softBlur" />
+      <feMerge>
+        <feMergeNode in="softBlur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded-square dark frosted glass icon -->
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#jtecWebFavGlass)" />
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#jtecWebFavSheen)" />
+  <rect x="14" y="14" width="228" height="228" rx="52" stroke="url(#jtecWebFavNeon)" stroke-width="5" />
+
+  <g filter="url(#jtecWebFavGlow)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left waveform bars -->
+    <line x1="40" y1="112" x2="50" y2="112" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="62" y1="101" x2="62" y2="123" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="76" y1="88" x2="76" y2="136" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="90" y1="73" x2="90" y2="151" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="104" y1="89" x2="104" y2="135" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+
+    <!-- Central lightning peak transitioning into hollow download arrow -->
+    <path
+      d="M 114 128 L 114 108 L 136 56 L 136 146 L 154 146 L 128 176 L 102 146 L 120 146 L 120 116"
+      stroke="url(#jtecWebFavWave)"
+      stroke-width="7"
+    />
+    <!-- Right inner pulse accent next to arrow shaft -->
+    <path
+      d="M 136 130 L 148 106 L 148 128"
+      stroke="url(#jtecWebFavWave)"
+      stroke-width="6.5"
+    />
+
+    <!-- Right waveform bars -->
+    <line x1="162" y1="76" x2="162" y2="148" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="176" y1="89" x2="176" y2="135" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="190" y1="101" x2="190" y2="123" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+    <line x1="204" y1="112" x2="214" y2="112" stroke="url(#jtecWebFavWave)" stroke-width="7.2" />
+
+    <!-- Rounded U-shaped download tray -->
+    <path
+      d="M 92 178 L 92 190 Q 92 200 102 200 L 154 200 Q 164 200 164 190 L 164 178"
+      stroke="url(#jtecWebFavWave)"
+      stroke-width="7.2"
+    />
+  </g>
+</svg>

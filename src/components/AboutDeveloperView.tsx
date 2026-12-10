@@ -9,13 +9,12 @@ import {
   Heart,
   Sparkles,
   Smartphone,
-  Music2,
   Radio,
-  Download,
 } from 'lucide-react';
 import { APK_DOWNLOAD_URL, getCurrentAppVersion } from '../services/nativeUpdate';
 import { isNativeAndroid } from '../services/appConfig';
 import { APP_VERSION, BUILD_DATE } from '../version';
+import { AndroidApkLogo, PlatformLogo } from './logos/PlatformLogo';
 
 interface AboutDeveloperViewProps {
   onBack: () => void;
@@ -189,9 +188,11 @@ export const AboutDeveloperView: React.FC<AboutDeveloperViewProps> = ({ onBack }
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="p-4 rounded-2xl bg-gradient-to-br from-[#151B2B] to-[#101420] border border-white/10 space-y-2">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 flex items-center justify-center shrink-0">
-              <Music2 className="w-4 h-4" />
-            </div>
+            <PlatformLogo
+              iconOnly
+              withBackground
+              className="w-10 h-10 rounded-xl border border-cyan-500/30 shrink-0"
+            />
             <div>
               <h4 className="text-xs sm:text-sm font-bold text-white">JTEC MUSIC</h4>
               <p className="text-[11px] text-slate-400">Offline Player, DSP & Cloud</p>
@@ -294,7 +295,7 @@ export const AboutDeveloperView: React.FC<AboutDeveloperViewProps> = ({ onBack }
           className="flex items-center justify-between p-3.5 rounded-xl bg-[#090D16] border border-white/10 hover:border-cyan-400/40 transition text-xs text-slate-200 group"
         >
           <span className="flex items-center gap-2.5 font-semibold">
-            <Download className="w-4 h-4 text-cyan-400" />
+            <AndroidApkLogo iconOnly withBackground className="w-7 h-7 rounded-lg shrink-0" />
             <span>Official Android APK Releases</span>
           </span>
           <span className="text-cyan-400 font-semibold flex items-center gap-1">

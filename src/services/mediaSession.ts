@@ -156,8 +156,18 @@ export async function buildFallbackCover512Jpeg(): Promise<string> {
 
     drawDarkNavyGradientBackdrop(ctx, size);
 
+    const isPwaDisplay =
+      typeof window !== 'undefined' &&
+      ((typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) ||
+        (window.navigator as Navigator & { standalone?: boolean }).standalone === true);
+    const primarySvgCandidate = isNativeAndroid()
+      ? 'logos/jtec-android-apk-icon.svg'
+      : isPwaDisplay
+        ? 'logos/jtec-pwa-icon.svg'
+        : 'favicon.svg';
+
     let logoImg: HTMLImageElement | null = null;
-    for (const candidate of ['logo.png', 'icons/icon-192.png', 'pwa-192x192.png']) {
+    for (const candidate of [primarySvgCandidate, 'logos/jtec-website-logo.svg', 'icons/icon-192.png', 'pwa-192x192.png']) {
       try {
         logoImg = await loadImageElement(candidate, 2500);
         break;

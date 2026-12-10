@@ -4,6 +4,8 @@ import {
   Globe, Apple, ShieldCheck, AlertTriangle 
 } from 'lucide-react';
 import { APK_DOWNLOAD_URL, NativeUpdateService } from '../services/nativeUpdate';
+import { AndroidApkLogo } from './logos/AndroidApkLogo';
+import { PwaLogo } from './logos/PwaLogo';
 
 interface InstallGuideViewProps {
   onBack: () => void;
@@ -143,9 +145,11 @@ export const InstallGuideView: React.FC<InstallGuideViewProps> = ({ onBack }) =>
         <div className="space-y-4 animate-in fade-in duration-200">
           <div className="p-5 sm:p-6 rounded-3xl bg-slate-900/70 border border-cyan-500/30 space-y-4 shadow-xl">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-400 flex items-center justify-center shrink-0">
-                <Smartphone className="w-5 h-5" />
-              </div>
+              <AndroidApkLogo
+                iconOnly
+                withBackground
+                className="w-11 h-11 rounded-xl border border-cyan-500/30 shadow-md shadow-cyan-500/15 shrink-0"
+              />
               <div>
                 <h3 className="text-base font-bold text-white">Android Native App (Recommended)</h3>
                 <p className="text-xs text-slate-400">Direct install with full offline playback and lock screen controls</p>
@@ -213,9 +217,11 @@ export const InstallGuideView: React.FC<InstallGuideViewProps> = ({ onBack }) =>
         <div className="space-y-4 animate-in fade-in duration-200">
           <div className="p-5 sm:p-6 rounded-3xl bg-slate-900/70 border border-purple-500/30 space-y-4 shadow-xl">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-purple-500/15 border border-purple-500/30 text-purple-400 flex items-center justify-center shrink-0">
-                <Globe className="w-5 h-5" />
-              </div>
+              <PwaLogo
+                iconOnly
+                withBackground
+                className="w-11 h-11 rounded-xl border border-purple-500/30 shadow-md shadow-purple-500/15 shrink-0"
+              />
               <div>
                 <h3 className="text-base font-bold text-white">Android (Website App / PWA)</h3>
                 <p className="text-xs text-slate-400">Install directly from your Google Chrome browser</p>
@@ -279,9 +285,11 @@ export const InstallGuideView: React.FC<InstallGuideViewProps> = ({ onBack }) =>
         <div className="space-y-4 animate-in fade-in duration-200">
           <div className="p-5 sm:p-6 rounded-3xl bg-slate-900/70 border border-pink-500/30 space-y-4 shadow-xl">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-pink-500/15 border border-pink-500/30 text-pink-400 flex items-center justify-center shrink-0">
-                <Apple className="w-5 h-5" />
-              </div>
+              <PwaLogo
+                iconOnly
+                withBackground
+                className="w-11 h-11 rounded-xl border border-pink-500/30 shadow-md shadow-pink-500/15 shrink-0"
+              />
               <div>
                 <h3 className="text-base font-bold text-white">Apple iPhone & iPad</h3>
                 <p className="text-xs text-slate-400">Add to Home Screen using Safari</p>

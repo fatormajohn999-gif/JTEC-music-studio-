@@ -83,34 +83,25 @@ jobs:
         run: |
           if [ ! -d android ]; then npx cap add android; fi
 
-      - name: Set app icon
+      - name: Refresh legacy pre-API-26 launcher PNGs (preserve adaptive vector icons)
         run: |
-          pip install pillow
-          python3 - <<'PY'
-          from PIL import Image, ImageDraw
-          import os
-          src = Image.open('resources/icon.png').convert('RGB')
-          res = 'android/app/src/main/res'
-          sizes = {'mdpi': (48, 108), 'hdpi': (72, 162), 'xhdpi': (96, 216), 'xxhdpi': (144, 324), 'xxxhdpi': (192, 432)}
-          for d, (legacy, fg) in sizes.items():
-              folder = res + '/mipmap-' + d
-              os.makedirs(folder, exist_ok=True)
-              icon = src.resize((legacy, legacy), Image.LANCZOS)
-              icon.save(folder + '/ic_launcher.png')
-              mask = Image.new('L', (legacy, legacy), 0)
-              ImageDraw.Draw(mask).ellipse((0, 0, legacy - 1, legacy - 1), fill=255)
-              round_icon = icon.convert('RGBA')
-              round_icon.putalpha(mask)
-              round_icon.save(folder + '/ic_launcher_round.png')
-              canvas = Image.new('RGBA', (fg, fg), (0, 0, 0, 0))
-              inner = int(fg * 0.72)
-              logo = src.resize((inner, inner), Image.LANCZOS).convert('RGBA')
-              off = (fg - inner) // 2
-              canvas.paste(logo, (off, off))
-              canvas.save(folder + '/ic_launcher_foreground.png')
-          os.makedirs(res + '/values', exist_ok=True)
-          open(res + '/values/ic_launcher_background.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#000000</color>\n</resources>\n')
-          PY
+          sudo apt-get update && sudo apt-get install -y librsvg2-bin
+          RES="android/app/src/main/res"
+          SVG="public/logos/jtec-android-apk-icon.svg"
+          render_density() {
+            density="$1"
+            px="$2"
+            fg="$3"
+            mkdir -p "$RES/mipmap-$density"
+            rsvg-convert -w "$px" -h "$px" "$SVG" -o "$RES/mipmap-$density/ic_launcher.png"
+            cp "$RES/mipmap-$density/ic_launcher.png" "$RES/mipmap-$density/ic_launcher_round.png"
+            rsvg-convert -w "$fg" -h "$fg" "$SVG" -o "$RES/mipmap-$density/ic_launcher_foreground.png"
+          }
+          render_density mdpi 48 108
+          render_density hdpi 72 162
+          render_density xhdpi 96 216
+          render_density xxhdpi 144 324
+          render_density xxxhdpi 192 432
 
       - name: Sync web files into Android
         run: npx cap sync android

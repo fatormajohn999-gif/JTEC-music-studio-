@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Share, PlusSquare, X, Smartphone } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { PwaLogo } from './logos/PwaLogo';
 
 export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -33,9 +34,11 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
         className="w-full flex items-center justify-between p-3.5 rounded-xl bg-gradient-to-r from-cyan-500/15 via-purple-500/15 to-pink-500/15 border border-cyan-500/30 hover:border-cyan-400 text-white transition group"
       >
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-gradient-to-tr from-cyan-500 to-purple-600 flex items-center justify-center text-white shadow-md shadow-cyan-500/20 group-hover:scale-105 transition">
-            <Download className="w-5 h-5" />
-          </div>
+          <PwaLogo
+            iconOnly
+            withBackground
+            className="w-10 h-10 rounded-xl border border-white/10 shadow-md shadow-cyan-500/20 group-hover:scale-105 transition shrink-0"
+          />
           <div className="text-left">
             <div className="text-sm font-semibold text-white">Install JTEC MUSIC</div>
             <div className="text-xs text-slate-400">Play offline anytime on your home screen</div>
@@ -66,9 +69,11 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
             className="w-full flex items-center justify-between p-3.5 rounded-xl bg-slate-900/80 border border-cyan-500/30 text-white transition hover:border-cyan-400"
           >
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-lg bg-cyan-950/60 border border-cyan-500/40 flex items-center justify-center text-cyan-300">
-                <Smartphone className="w-5 h-5" />
-              </div>
+              <PwaLogo
+                iconOnly
+                withBackground
+                className="w-10 h-10 rounded-xl border border-cyan-500/30 shrink-0"
+              />
               <div className="text-left">
                 <div className="text-sm font-semibold text-white">Add to Home Screen</div>
                 <div className="text-xs text-slate-400">Install standalone player for iPhone & iPad</div>
@@ -85,9 +90,11 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
             <div className="w-full max-w-sm rounded-2xl bg-[#0e1428] border border-cyan-500/30 p-6 shadow-2xl text-left">
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-cyan-500/20 flex items-center justify-center text-cyan-300">
-                    <Smartphone className="w-4 h-4" />
-                  </div>
+                  <PwaLogo
+                    iconOnly
+                    withBackground
+                    className="w-8 h-8 rounded-lg border border-cyan-500/30 shrink-0"
+                  />
                   <h3 className="text-base font-bold text-white">Install on iPhone</h3>
                 </div>
                 <button
