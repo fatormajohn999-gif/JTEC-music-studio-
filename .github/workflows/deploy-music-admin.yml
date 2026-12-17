@@ -29,8 +29,6 @@ jobs:
           MUSIC_ADMIN_MAIN_KEY: ${{ secrets.MUSIC_ADMIN_MAIN_KEY }}
           MUSIC_ADMIN_NASHEED_URL: ${{ secrets.MUSIC_ADMIN_NASHEED_URL || vars.MUSIC_ADMIN_NASHEED_URL }}
           MUSIC_ADMIN_NASHEED_KEY: ${{ secrets.MUSIC_ADMIN_NASHEED_KEY }}
-          MUSIC_ADMIN_LOVE_CHILL_URL: ${{ secrets.MUSIC_ADMIN_LOVE_CHILL_URL || vars.MUSIC_ADMIN_LOVE_CHILL_URL }}
-          MUSIC_ADMIN_LOVE_CHILL_KEY: ${{ secrets.MUSIC_ADMIN_LOVE_CHILL_KEY }}
         run: |
           missing=""
           [ -z "$SUPABASE_ACCESS_TOKEN" ] && missing="$missing SUPABASE_ACCESS_TOKEN"
@@ -39,14 +37,12 @@ jobs:
           [ -z "$MUSIC_ADMIN_MAIN_KEY" ] && missing="$missing MUSIC_ADMIN_MAIN_KEY"
           [ -z "$MUSIC_ADMIN_NASHEED_URL" ] && missing="$missing MUSIC_ADMIN_NASHEED_URL"
           [ -z "$MUSIC_ADMIN_NASHEED_KEY" ] && missing="$missing MUSIC_ADMIN_NASHEED_KEY"
-          [ -z "$MUSIC_ADMIN_LOVE_CHILL_URL" ] && missing="$missing MUSIC_ADMIN_LOVE_CHILL_URL"
-          [ -z "$MUSIC_ADMIN_LOVE_CHILL_KEY" ] && missing="$missing MUSIC_ADMIN_LOVE_CHILL_KEY"
 
           if [ -n "$missing" ]; then
             echo "::warning::Missing GitHub Actions secrets/vars for music-admin deployment:$missing"
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
-            echo "All required music-admin deployment secrets are present."
+            echo "All required music-admin deployment secrets are present (Love & Chill uses JTEC Main)."
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -66,19 +62,23 @@ jobs:
           MUSIC_ADMIN_MAIN_KEY: ${{ secrets.MUSIC_ADMIN_MAIN_KEY }}
           MUSIC_ADMIN_NASHEED_URL: ${{ secrets.MUSIC_ADMIN_NASHEED_URL || vars.MUSIC_ADMIN_NASHEED_URL }}
           MUSIC_ADMIN_NASHEED_KEY: ${{ secrets.MUSIC_ADMIN_NASHEED_KEY }}
-          MUSIC_ADMIN_LOVE_CHILL_URL: ${{ secrets.MUSIC_ADMIN_LOVE_CHILL_URL || vars.MUSIC_ADMIN_LOVE_CHILL_URL }}
-          MUSIC_ADMIN_LOVE_CHILL_KEY: ${{ secrets.MUSIC_ADMIN_LOVE_CHILL_KEY }}
+          MUSIC_ADMIN_AFROBEAT_URL: ${{ secrets.MUSIC_ADMIN_AFROBEAT_URL || vars.MUSIC_ADMIN_AFROBEAT_URL || '' }}
+          MUSIC_ADMIN_AFROBEAT_KEY: ${{ secrets.MUSIC_ADMIN_AFROBEAT_KEY || '' }}
           MUSIC_ADMIN_ALLOWED_ORIGINS: ${{ secrets.MUSIC_ADMIN_ALLOWED_ORIGINS || vars.MUSIC_ADMIN_ALLOWED_ORIGINS || '' }}
         run: |
-          supabase secrets set --project-ref "$JTEC_MAIN_PROJECT_REF" \
-            MUSIC_ADMIN_MAIN_URL="$MUSIC_ADMIN_MAIN_URL" \
-            MUSIC_ADMIN_MAIN_ANON_KEY="$MUSIC_ADMIN_MAIN_ANON_KEY" \
-            MUSIC_ADMIN_MAIN_KEY="$MUSIC_ADMIN_MAIN_KEY" \
-            MUSIC_ADMIN_NASHEED_URL="$MUSIC_ADMIN_NASHEED_URL" \
-            MUSIC_ADMIN_NASHEED_KEY="$MUSIC_ADMIN_NASHEED_KEY" \
-            MUSIC_ADMIN_LOVE_CHILL_URL="$MUSIC_ADMIN_LOVE_CHILL_URL" \
-            MUSIC_ADMIN_LOVE_CHILL_KEY="$MUSIC_ADMIN_LOVE_CHILL_KEY" \
-            MUSIC_ADMIN_ALLOWED_ORIGINS="$MUSIC_ADMIN_ALLOWED_ORIGINS"
+          args=(
+            "MUSIC_ADMIN_MAIN_URL=$MUSIC_ADMIN_MAIN_URL"
+            "MUSIC_ADMIN_MAIN_ANON_KEY=$MUSIC_ADMIN_MAIN_ANON_KEY"
+            "MUSIC_ADMIN_MAIN_KEY=$MUSIC_ADMIN_MAIN_KEY"
+            "MUSIC_ADMIN_NASHEED_URL=$MUSIC_ADMIN_NASHEED_URL"
+            "MUSIC_ADMIN_NASHEED_KEY=$MUSIC_ADMIN_NASHEED_KEY"
+            "MUSIC_ADMIN_ALLOWED_ORIGINS=$MUSIC_ADMIN_ALLOWED_ORIGINS"
+          )
+          if [ -n "$MUSIC_ADMIN_AFROBEAT_URL" ] && [ -n "$MUSIC_ADMIN_AFROBEAT_KEY" ]; then
+            args+=("MUSIC_ADMIN_AFROBEAT_URL=$MUSIC_ADMIN_AFROBEAT_URL")
+            args+=("MUSIC_ADMIN_AFROBEAT_KEY=$MUSIC_ADMIN_AFROBEAT_KEY")
+          fi
+          supabase secrets set --project-ref "$JTEC_MAIN_PROJECT_REF" "${args[@]}"
 
       - name: Deploy music-admin Edge Function to JTEC Main
         if: ${{ steps.check_secrets.outputs.ready == 'true' && github.event.inputs.verify_secrets_only != 'true' }}

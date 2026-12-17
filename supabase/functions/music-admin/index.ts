@@ -11,8 +11,9 @@
 // 4. Strictly enforces active `role = 'owner'` in `public.admin_users` matching
 //    verified `auth.users.email` AND `verify_admin_access()` RPC.
 // 5. Never accepts or accesses JTEC Party (`jtec_party`).
-// 6. Uses server-only Deno secrets for `jtec_main`, `nasheed`, and `love_chill`
-//    (never exposed to frontend code, Vite env vars, or APK).
+// 6. Uses server-only Deno secrets for `love_chill` (via JTEC Main via
+//    `getMainServerAuthConfig()`), `nasheed`, and `afrobeat` (strictly
+//    isolated; never exposed to frontend code, Vite env vars, or APK).
 // ==============================================================================
 
 import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
@@ -42,7 +43,7 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-17-ai-artwork-cloudflare-v5';
+const EDGE_FUNCTION_VERSION = '2026-12-17-ai-artwork-cloudflare-v6';
 const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 const PROJECT_SCOPED_ACTIONS = new Set([
@@ -217,33 +218,38 @@ function getTargetProjectConfig(project: ManagedCatalogTarget): ProjectServerCon
     };
   }
 
-  const url = (
-    Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_URL') ||
-    Deno.env.get('LOVE_CHILL_SUPABASE_URL') ||
-    ''
-  ).trim().replace(/\/+$/, '');
-  const adminKey = (
-    Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_KEY') ||
-    Deno.env.get('LOVE_CHILL_ADMIN_KEY') ||
-    Deno.env.get('LOVE_CHILL_SERVICE_ROLE_KEY') ||
-    ''
+  // LOVE & CHILL now owns the existing JTEC Main Supabase backend.
+  // Use getMainServerAuthConfig() directly without requiring MUSIC_ADMIN_LOVE_CHILL_URL/KEY.
+  const main = getMainServerAuthConfig();
+  const musicBucket = (
+    Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_BUCKET') ||
+    Deno.env.get('MUSIC_ADMIN_MAIN_BUCKET') ||
+    'music'
   ).trim();
-  const musicBucket = (Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_BUCKET') || 'music').trim();
-  const tableName = (Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_TABLE') || 'songs').trim();
+  const artworkBucket = (
+    Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_ARTWORK_BUCKET') ||
+    Deno.env.get('MUSIC_ADMIN_MAIN_ARTWORK_BUCKET') ||
+    'artwork'
+  ).trim();
+  const tableName = (
+    Deno.env.get('MUSIC_ADMIN_LOVE_CHILL_TABLE') ||
+    Deno.env.get('MUSIC_ADMIN_MAIN_TABLE') ||
+    'songs'
+  ).trim();
   const missingEnvHints: string[] = [];
-  if (!url) missingEnvHints.push('MUSIC_ADMIN_LOVE_CHILL_URL');
-  if (!adminKey) missingEnvHints.push('MUSIC_ADMIN_LOVE_CHILL_KEY');
+  if (!main.url) missingEnvHints.push('MUSIC_ADMIN_MAIN_URL');
+  if (!main.adminKey) missingEnvHints.push('MUSIC_ADMIN_MAIN_KEY');
   return {
     key: 'love_chill',
     label: 'LOVE & CHILL',
-    url,
-    adminKey,
+    url: main.url,
+    adminKey: main.adminKey,
     musicBucket,
-    artworkBucket: 'artwork',
+    artworkBucket,
     tableName,
-    isConfigured: Boolean(url && adminKey),
-    hasUrl: Boolean(url),
-    hasAdminKey: Boolean(adminKey),
+    isConfigured: Boolean(main.url && main.adminKey),
+    hasUrl: Boolean(main.url),
+    hasAdminKey: Boolean(main.adminKey),
     missingEnvHints,
   };
 }

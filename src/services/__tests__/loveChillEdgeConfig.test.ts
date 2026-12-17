@@ -1,0 +1,604 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+
+interface MockDbState {
+  songsByProjectUrl: Record<string, Array<Record<string, any>>>;
+  artworkUploadsByProjectUrl: Record<string, Array<{ bucket: string; path: string; bytes: Uint8Array; contentType: string }>>;
+  artworkJobs: Array<Record<string, any>>;
+  artworkSettings: Record<string, any> | null;
+  serverSecrets: Record<string, Record<string, any>>;
+  ownerUser: { id: string; email: string };
+}
+
+function makeFakeJwt(sub: string): string {
+  const b64url = (obj: Record<string, unknown>) =>
+    Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  return `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({
+    sub,
+    aal: 'aal2',
+    amr: [{ method: 'totp' }],
+    is_anonymous: false,
+  })}.sig`;
+}
+
+function createMockSupabaseFactory(state: MockDbState) {
+  const clientCalls: Array<{ url: string; key: string }> = [];
+
+  function makeQueryBuilder(projectUrl: string, table: string) {
+    let op: 'select' | 'insert' | 'update' | 'upsert' | 'delete' = 'select';
+    let payload: any = null;
+    const eqFilters: Array<[string, any]> = [];
+    const inFilters: Array<[string, any[]]> = [];
+    let ilikeFilter: [string, string] | null = null;
+    let orExpr: string | null = null;
+    let limitCount: number | null = null;
+
+    const getTableRows = (): Array<Record<string, any>> => {
+      if (table === 'ai_artwork_jobs') return state.artworkJobs;
+      if (table === 'ai_artwork_settings') return state.artworkSettings ? [state.artworkSettings] : [];
+      if (table === 'admin_server_secrets') return Object.values(state.serverSecrets);
+      if (table === 'admin_users') {
+        return [
+          {
+            user_id: state.ownerUser.id,
+            email: state.ownerUser.email,
+            role: 'owner',
+            is_active: true,
+          },
+        ];
+      }
+      if (!state.songsByProjectUrl[projectUrl]) {
+        state.songsByProjectUrl[projectUrl] = [];
+      }
+      return state.songsByProjectUrl[projectUrl];
+    };
+
+    const matchesRow = (row: Record<string, any>): boolean => {
+      for (const [col, val] of eqFilters) {
+        if (row[col] !== val) return false;
+      }
+      for (const [col, vals] of inFilters) {
+        if (!vals.includes(row[col])) return false;
+      }
+      if (ilikeFilter) {
+        const [col, pattern] = ilikeFilter;
+        const needle = pattern.replace(/%/g, '').toLowerCase();
+        if (!String(row[col] || '').toLowerCase().includes(needle)) return false;
+      }
+      if (orExpr && table === 'ai_artwork_jobs') {
+        // Handles: status.eq.pending,and(status.eq.retry_wait,next_retry_at.is.null),and(status.eq.retry_wait,next_retry_at.lte.<iso>)
+        const status = row.status;
+        if (status !== 'pending' && status !== 'retry_wait') return false;
+      }
+      return true;
+    };
+
+    const exec = async (singleMode: 'many' | 'maybeSingle' = 'many') => {
+      const rows = getTableRows();
+
+      if (op === 'select') {
+        let matched = rows.filter(matchesRow);
+        if (typeof limitCount === 'number') matched = matched.slice(0, limitCount);
+        if (singleMode === 'maybeSingle') {
+          return { data: matched[0] || null, error: null, count: matched.length };
+        }
+        return { data: matched, error: null, count: matched.length };
+      }
+
+      if (op === 'insert') {
+        const row = {
+          id: payload.id || `job-${rows.length + 1}`,
+          created_at: new Date().toISOString(),
+          ...payload,
+        };
+        if (table === 'ai_artwork_jobs') {
+          const dup = state.artworkJobs.find(
+            (j) =>
+              j.target_project === row.target_project &&
+              j.song_id === row.song_id &&
+              ['pending', 'analyzing', 'generating', 'saving', 'retry_wait'].includes(j.status)
+          );
+          if (dup) {
+            return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+          }
+          state.artworkJobs.push(row);
+        } else {
+          rows.push(row);
+        }
+        return { data: singleMode === 'maybeSingle' ? row : [row], error: null };
+      }
+
+      if (op === 'upsert') {
+        if (table === 'ai_artwork_settings') {
+          state.artworkSettings = { ...(state.artworkSettings || {}), ...payload };
+          return { data: singleMode === 'maybeSingle' ? state.artworkSettings : [state.artworkSettings], error: null };
+        }
+        if (table === 'admin_server_secrets') {
+          state.serverSecrets[payload.key_name] = { ...(state.serverSecrets[payload.key_name] || {}), ...payload };
+          return { data: payload, error: null };
+        }
+        return { data: payload, error: null };
+      }
+
+      if (op === 'update') {
+        const matched = rows.filter(matchesRow);
+        for (const r of matched) {
+          Object.assign(r, payload);
+        }
+        return {
+          data: singleMode === 'maybeSingle' ? matched[0] || null : matched,
+          error: null,
+        };
+      }
+
+      if (op === 'delete') {
+        const remaining = rows.filter((r) => !matchesRow(r));
+        if (table !== 'ai_artwork_jobs' && table !== 'ai_artwork_settings' && table !== 'admin_server_secrets') {
+          state.songsByProjectUrl[projectUrl] = remaining;
+        }
+        return { data: null, error: null };
+      }
+
+      return { data: null, error: null };
+    };
+
+    const builder: any = {
+      select: () => builder,
+      insert: (data: any) => {
+        op = 'insert';
+        payload = data;
+        return builder;
+      },
+      update: (data: any) => {
+        op = 'update';
+        payload = data;
+        return builder;
+      },
+      upsert: (data: any) => {
+        op = 'upsert';
+        payload = data;
+        return builder;
+      },
+      delete: () => {
+        op = 'delete';
+        return builder;
+      },
+      eq: (col: string, val: any) => {
+        eqFilters.push([col, val]);
+        return builder;
+      },
+      in: (col: string, vals: any[]) => {
+        inFilters.push([col, vals]);
+        return builder;
+      },
+      ilike: (col: string, pat: string) => {
+        ilikeFilter = [col, pat];
+        return builder;
+      },
+      or: (expr: string) => {
+        orExpr = expr;
+        return builder;
+      },
+      order: () => builder,
+      limit: (n: number) => {
+        limitCount = n;
+        return builder;
+      },
+      range: async (from: number, to: number) => {
+        const res = await exec('many');
+        const sliced = Array.isArray(res.data) ? res.data.slice(from, to + 1) : [];
+        return { data: sliced, error: null, count: res.count };
+      },
+      maybeSingle: () => exec('maybeSingle'),
+      then: (resolve: any, reject: any) => exec('many').then(resolve, reject),
+    };
+
+    return builder;
+  }
+
+  const createClient = (url: string, key: string) => {
+    clientCalls.push({ url, key });
+    return {
+      auth: {
+        getUser: async () => ({
+          data: {
+            user: {
+              id: state.ownerUser.id,
+              email: state.ownerUser.email,
+              email_confirmed_at: '2026-01-01T00:00:00Z',
+              is_anonymous: false,
+              app_metadata: { provider: 'email' },
+            },
+          },
+          error: null,
+        }),
+        admin: {
+          getUserById: async () => ({
+            data: {
+              user: {
+                id: state.ownerUser.id,
+                factors: [{ id: 'totp-1', factor_type: 'totp', status: 'verified' }],
+              },
+            },
+            error: null,
+          }),
+        },
+      },
+      rpc: async (fn: string) => {
+        if (fn === 'verify_admin_access') {
+          return {
+            data: {
+              is_admin: true,
+              is_active: true,
+              role: 'owner',
+              has_verified_mfa: true,
+              current_aal: 'aal2',
+            },
+            error: null,
+          };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => makeQueryBuilder(url, table),
+      storage: {
+        from: (bucket: string) => ({
+          list: async () => {
+            if (bucket === 'artwork') {
+              const uploads = state.artworkUploadsByProjectUrl[url] || [];
+              return {
+                data: uploads.map((u) => ({ name: u.path, metadata: { size: u.bytes.length } })),
+                error: null,
+              };
+            }
+            const songs = state.songsByProjectUrl[url] || [];
+            return {
+              data: songs.map((s) => ({ name: s.file_path || `${s.id}.mp3`, metadata: { size: s.file_size || 1024 } })),
+              error: null,
+            };
+          },
+          upload: async (filePath: string, bytes: Uint8Array, opts: { contentType?: string }) => {
+            if (!state.artworkUploadsByProjectUrl[url]) {
+              state.artworkUploadsByProjectUrl[url] = [];
+            }
+            state.artworkUploadsByProjectUrl[url].push({
+              bucket,
+              path: filePath,
+              bytes,
+              contentType: opts?.contentType || 'image/png',
+            });
+            return { data: { path: filePath }, error: null };
+          },
+          getPublicUrl: (filePath: string) => ({
+            data: { publicUrl: `${url}/storage/v1/object/public/${bucket}/${filePath}` },
+          }),
+          remove: async () => ({ data: [], error: null }),
+        }),
+      },
+    };
+  };
+
+  return { createClient, clientCalls };
+}
+
+function loadMusicAdminEdgeRuntime(
+  envMap: Record<string, string | undefined>,
+  state: MockDbState
+) {
+  const srcPath = path.resolve(process.cwd(), 'supabase/functions/music-admin/index.ts');
+  const rawTs = fs.readFileSync(srcPath, 'utf8');
+
+  // Strip remote ESM imports so the exact Edge Function source compiles and runs in Node/Bun
+  const withoutImports = rawTs
+    .replace(/^import\s+\{[^}]*\}\s+from\s+'https:\/\/esm\.sh\/@supabase\/supabase-js[^']*';\s*$/m, '')
+    .replace(/^import\s+\{[^}]*\}\s+from\s+'https:\/\/esm\.sh\/@google\/genai[^']*';\s*$/m, '');
+
+  const transpiled = ts.transpileModule(withoutImports, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  }).outputText;
+
+  let serveHandler: ((req: Request) => Promise<Response>) | null = null;
+  const { createClient, clientCalls } = createMockSupabaseFactory(state);
+
+  const validPng = new Uint8Array(1024);
+  validPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+
+  const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input);
+    if (url.includes('api.cloudflare.com/client/v4/accounts/')) {
+      return new Response(validPng, {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'Ratelimit': '"default";r=49;t=60' },
+      });
+    }
+    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const mockDeno = {
+    env: {
+      get: (key: string) => envMap[key],
+    },
+    serve: (handler: (req: Request) => Promise<Response>) => {
+      serveHandler = handler;
+    },
+  };
+
+  class MockGoogleGenAI {}
+
+  const exportsObj: Record<string, any> = {};
+  const fn = new Function(
+    'exports',
+    'Deno',
+    'createClient',
+    'GoogleGenAI',
+    'fetch',
+    `${transpiled}
+exports.__getMainServerAuthConfig = getMainServerAuthConfig;
+exports.__getTargetProjectConfig = getTargetProjectConfig;`
+  );
+  fn(exportsObj, mockDeno, createClient, MockGoogleGenAI, mockFetch);
+
+  if (!serveHandler) {
+    throw new Error('music-admin/index.ts did not register Deno.serve handler');
+  }
+
+  return {
+    handler: serveHandler,
+    getMainServerAuthConfig: exportsObj.__getMainServerAuthConfig as () => { url: string; anonKey: string; adminKey: string },
+    getTargetProjectConfig: exportsObj.__getTargetProjectConfig as (project: 'jtec_main' | 'nasheed' | 'love_chill' | 'afrobeat') => {
+      key: string;
+      label: string;
+      url: string;
+      adminKey: string;
+      musicBucket: string;
+      artworkBucket: string;
+      tableName: string;
+      isConfigured: boolean;
+      hasUrl: boolean;
+      hasAdminKey: boolean;
+      missingEnvHints: string[];
+    },
+    clientCalls,
+  };
+}
+
+async function invokeEdge(
+  handler: (req: Request) => Promise<Response>,
+  body: Record<string, unknown>,
+  sub = 'owner-user-1'
+) {
+  const jwt = makeFakeJwt(sub);
+  const req = new Request('https://main-jtec.supabase.co/functions/v1/music-admin', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://localhost',
+      Authorization: `Bearer ${jwt}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  const res = await handler(req);
+  const json = await res.json();
+  return { status: res.status, json };
+}
+
+function makeBaseState(mainUrl: string): MockDbState {
+  return {
+    ownerUser: { id: 'owner-user-1', email: 'fatormajohn999@gmail.com' },
+    artworkSettings: { id: 'default', auto_enabled: true },
+    artworkJobs: [],
+    serverSecrets: {
+      cloudflare_account_id: { key_name: 'cloudflare_account_id', secret_value: 'cf-acc-123456' },
+      cloudflare_api_token: { key_name: 'cloudflare_api_token', secret_value: 'cf-tok-secret-123456' },
+    },
+    songsByProjectUrl: {
+      [mainUrl]: [
+        {
+          id: 'lc-song-1',
+          title: 'Midnight Velvet',
+          artist: 'Luna Ray',
+          album: 'Late Night',
+          genre: 'R&B',
+          file_name: 'midnight_velvet.mp3',
+          file_path: 'tracks/midnight_velvet.mp3',
+          file_size: 4096,
+          cover_url: '',
+          artwork_url: '',
+        },
+        {
+          id: 'lc-song-2',
+          title: 'Ocean Breeze',
+          artist: 'Sora',
+          album: 'Calm',
+          genre: 'Chill',
+          file_name: 'ocean_breeze.mp3',
+          file_path: 'tracks/ocean_breeze.mp3',
+          file_size: 5120,
+          cover_url: `${mainUrl}/storage/v1/object/public/artwork/covers/existing.jpg`,
+          artwork_url: `${mainUrl}/storage/v1/object/public/artwork/covers/existing.jpg`,
+        },
+      ],
+      'https://nasheed-isolated.supabase.co': [
+        {
+          id: 'ns-song-1',
+          title: 'Dawn Reflection',
+          artist: 'Reciter',
+          genre: 'Nasheed',
+          file_path: 'tracks/dawn.mp3',
+          file_size: 3000,
+          cover_url: 'https://nasheed-isolated.supabase.co/storage/v1/object/public/artwork/covers/ns1.jpg',
+        },
+      ],
+    },
+    artworkUploadsByProjectUrl: {},
+  };
+}
+
+describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrobeat Isolation', () => {
+  test('1. Love & Chill resolves via getMainServerAuthConfig() without MUSIC_ADMIN_LOVE_CHILL_URL or MUSIC_ADMIN_LOVE_CHILL_KEY', () => {
+    const mainUrl = 'https://jtec-main-backend.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: `${mainUrl}/`,
+        MUSIC_ADMIN_MAIN_ANON_KEY: 'main-anon-key',
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role-key',
+        MUSIC_ADMIN_NASHEED_URL: 'https://nasheed-isolated.supabase.co',
+        MUSIC_ADMIN_NASHEED_KEY: 'nasheed-service-role-key',
+        // Explicitly omit MUSIC_ADMIN_LOVE_CHILL_* and MUSIC_ADMIN_AFROBEAT_*
+      },
+      state
+    );
+
+    const mainCfg = runtime.getMainServerAuthConfig();
+    const loveCfg = runtime.getTargetProjectConfig('love_chill');
+    const nasheedCfg = runtime.getTargetProjectConfig('nasheed');
+    const afrobeatCfg = runtime.getTargetProjectConfig('afrobeat');
+
+    assert.equal(loveCfg.isConfigured, true);
+    assert.equal(loveCfg.url, mainCfg.url);
+    assert.equal(loveCfg.adminKey, mainCfg.adminKey);
+    assert.equal(loveCfg.musicBucket, 'music');
+    assert.equal(loveCfg.artworkBucket, 'artwork');
+    assert.equal(loveCfg.tableName, 'songs');
+    assert.deepEqual(loveCfg.missingEnvHints, []);
+
+    assert.equal(nasheedCfg.isConfigured, true);
+    assert.equal(nasheedCfg.url, 'https://nasheed-isolated.supabase.co');
+    assert.equal(nasheedCfg.adminKey, 'nasheed-service-role-key');
+
+    assert.equal(afrobeatCfg.isConfigured, false);
+    assert.equal(afrobeatCfg.url, '');
+    assert.equal(afrobeatCfg.adminKey, '');
+    assert.deepEqual(afrobeatCfg.missingEnvHints, ['MUSIC_ADMIN_AFROBEAT_URL', 'MUSIC_ADMIN_AFROBEAT_KEY']);
+  });
+
+  test('2. Love & Chill also works with standard SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY and preserves custom table/bucket overrides', () => {
+    const mainUrl = 'https://jtec-main-fallback.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        SUPABASE_URL: mainUrl,
+        SUPABASE_ANON_KEY: 'main-anon',
+        SUPABASE_SERVICE_ROLE_KEY: 'main-sr-key',
+        MUSIC_ADMIN_LOVE_CHILL_TABLE: 'love_songs',
+        MUSIC_ADMIN_LOVE_CHILL_BUCKET: 'love_music',
+        MUSIC_ADMIN_LOVE_CHILL_ARTWORK_BUCKET: 'love_artwork',
+      },
+      state
+    );
+
+    const loveCfg = runtime.getTargetProjectConfig('love_chill');
+    const afrobeatCfg = runtime.getTargetProjectConfig('afrobeat');
+
+    assert.equal(loveCfg.isConfigured, true);
+    assert.equal(loveCfg.url, mainUrl);
+    assert.equal(loveCfg.adminKey, 'main-sr-key');
+    assert.equal(loveCfg.tableName, 'love_songs');
+    assert.equal(loveCfg.musicBucket, 'love_music');
+    assert.equal(loveCfg.artworkBucket, 'love_artwork');
+
+    assert.equal(afrobeatCfg.isConfigured, false);
+    assert.equal(afrobeatCfg.url, '');
+  });
+
+  test('3. End-to-end status, list-songs, storage-stats, scan-missing-covers, and artwork queue save covers to JTEC Main while keeping Afrobeat isolated', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_ANON_KEY: 'main-anon',
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+        MUSIC_ADMIN_NASHEED_URL: 'https://nasheed-isolated.supabase.co',
+        MUSIC_ADMIN_NASHEED_KEY: 'nasheed-service-role',
+      },
+      state
+    );
+
+    // a) Status shows love_chill configured & reachable, afrobeat unconfigured & isolated
+    const statusRes = await invokeEdge(runtime.handler, { action: 'status' });
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.json.projects.love_chill.configured, true);
+    assert.equal(statusRes.json.projects.love_chill.dbReachable, true);
+    assert.equal(statusRes.json.projects.love_chill.musicBucketReady, true);
+    assert.equal(statusRes.json.projects.love_chill.artworkBucketReady, true);
+    assert.equal(statusRes.json.projects.love_chill.artworkBucket, 'artwork');
+    assert.equal(statusRes.json.projects.love_chill.tableName, 'songs');
+    assert.equal(statusRes.json.projects.afrobeat.configured, false);
+    assert.equal(statusRes.json.projects.afrobeat.dbReachable, false);
+
+    // b) list-songs works for love_chill and rejects unconfigured afrobeat with 503 PROJECT_NOT_CONFIGURED
+    const listLoveRes = await invokeEdge(runtime.handler, { action: 'list-songs', targetProject: 'love_chill' });
+    assert.equal(listLoveRes.status, 200);
+    assert.equal(listLoveRes.json.rows.length, 2);
+
+    const listAfroRes = await invokeEdge(runtime.handler, { action: 'list-songs', targetProject: 'afrobeat' });
+    assert.equal(listAfroRes.status, 503);
+    assert.equal(listAfroRes.json.code, 'PROJECT_NOT_CONFIGURED');
+
+    // c) storage-stats measures love_chill on JTEC Main and leaves afrobeat unconfigured
+    const statsRes = await invokeEdge(runtime.handler, { action: 'storage-stats' });
+    assert.equal(statsRes.status, 200);
+    assert.equal(statsRes.json.stats.love_chill.isConfigured, true);
+    assert.equal(statsRes.json.stats.love_chill.musicFilesCount, 2);
+    assert.equal(statsRes.json.stats.afrobeat.isConfigured, false);
+
+    // d) scan-missing-covers scans Love & Chill on JTEC Main, queues only the track missing a cover, and skips unconfigured Afrobeat
+    const scanRes = await invokeEdge(runtime.handler, { action: 'scan-missing-covers', targetProject: 'all' });
+    assert.equal(scanRes.status, 200);
+    assert.equal(scanRes.json.catalogs.love_chill.scanned, 2);
+    assert.equal(scanRes.json.catalogs.love_chill.missingCover, 1);
+    assert.equal(scanRes.json.catalogs.love_chill.queued, 1);
+    assert.equal(scanRes.json.catalogs.afrobeat.scanned, 0);
+    assert.match(String(scanRes.json.catalogs.afrobeat.error || ''), /AFROBEAT/);
+
+    // e) process-artwork-queue generates artwork, uploads to JTEC Main 'artwork' bucket, and updates JTEC Main 'songs' table
+    const procRes = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(procRes.status, 200);
+    assert.equal(procRes.json.processed, 1);
+    assert.equal(procRes.json.completed, 1);
+
+    const uploads = state.artworkUploadsByProjectUrl[mainUrl] || [];
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].bucket, 'artwork');
+    assert.ok(uploads[0].path.startsWith('covers/ai_lc-song-1_'));
+
+    const updatedSong = state.songsByProjectUrl[mainUrl].find((s) => s.id === 'lc-song-1')!;
+    const existingSong = state.songsByProjectUrl[mainUrl].find((s) => s.id === 'lc-song-2')!;
+    assert.ok(updatedSong.cover_url.startsWith(`${mainUrl}/storage/v1/object/public/artwork/covers/ai_lc-song-1_`));
+    assert.equal(updatedSong.artwork_url, updatedSong.cover_url);
+    assert.equal(existingSong.cover_url, `${mainUrl}/storage/v1/object/public/artwork/covers/existing.jpg`);
+  });
+
+  test('4. Afrobeat uses only its own credentials once configured and never merges into JTEC Main', () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const afroUrl = 'https://afrobeat-dedicated.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+        MUSIC_ADMIN_AFROBEAT_URL: afroUrl,
+        MUSIC_ADMIN_AFROBEAT_KEY: 'afrobeat-service-role',
+      },
+      state
+    );
+
+    const loveCfg = runtime.getTargetProjectConfig('love_chill');
+    const afroCfg = runtime.getTargetProjectConfig('afrobeat');
+
+    assert.equal(loveCfg.url, mainUrl);
+    assert.equal(loveCfg.adminKey, 'main-service-role');
+    assert.equal(afroCfg.isConfigured, true);
+    assert.equal(afroCfg.url, afroUrl);
+    assert.equal(afroCfg.adminKey, 'afrobeat-service-role');
+    assert.notEqual(afroCfg.url, loveCfg.url);
+  });
+});
