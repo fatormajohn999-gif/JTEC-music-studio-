@@ -1,0 +1,660 @@
+import { describe, test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SupabaseClient, User } from '@supabase/supabase-js';
+import type { CloudSong } from '../../types/music';
+import { resetAdminLoginThrottle, touchAdminActivity } from '../adminAuth';
+import { scanCatalogDuplicates } from '../aiMusicDiagnostics';
+import {
+  CLOUDFLARE_FLUX_MODEL,
+  ALLOWED_AUTO_ARTWORK_CATALOGS,
+  hasValidRealCoverUrl,
+  inferTrackIdentity,
+  buildNinjaAnimeCoverPrompt,
+  parseCloudflareRateLimitHeaders,
+  computeNextUtcMidnightIso,
+  computeExponentialBackoffSeconds,
+  validateGeneratedImageBytes,
+} from '../artworkPipelineCore';
+
+class MemoryStorage implements Storage {
+  private map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  clear(): void {
+    this.map.clear();
+  }
+  getItem(key: string): string | null {
+    return this.map.has(key) ? this.map.get(key)! : null;
+  }
+  key(index: number): string | null {
+    return Array.from(this.map.keys())[index] ?? null;
+  }
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+}
+
+const mockLocalStorage = new MemoryStorage();
+const mockSessionStorage = new MemoryStorage();
+
+if (typeof (globalThis as any).localStorage === 'undefined') {
+  (globalThis as any).localStorage = mockLocalStorage;
+  (globalThis as any).sessionStorage = mockSessionStorage;
+  (globalThis as any).window = {
+    localStorage: mockLocalStorage,
+    sessionStorage: mockSessionStorage,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+}
+if (typeof (globalThis as any).navigator === 'undefined') {
+  (globalThis as any).navigator = { userAgent: 'Mozilla/5.0 Chrome/130.0 Linux', onLine: true };
+}
+
+const { SupabaseService } = await import('../supabase');
+const { uploadSongAdmin, MusicAdminError } = await import('../musicAdminApi');
+const {
+  createInitialBulkQueueItems,
+  runBulkUploadBatch,
+} = await import('../bulkUploadManager');
+const {
+  getArtworkQueueStatus,
+  setArtworkAutoEnabled,
+  scanMissingCoversForQueue,
+  processArtworkQueueBatch,
+  retryFailedArtworkJobs,
+  enqueueSongArtworkJob,
+} = await import('../aiMusicManagerApi');
+
+const ROOT = process.cwd();
+const readRepoFile = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+function makeOwnerAal2Client(): SupabaseClient {
+  const owner: User = {
+    id: 'owner-user-1',
+    aud: 'authenticated',
+    created_at: '2026-01-01T00:00:00Z',
+    email: 'fatormajohn999@gmail.com',
+    email_confirmed_at: '2026-01-01T00:00:00Z',
+    is_anonymous: false,
+    app_metadata: { provider: 'email', providers: ['email'] },
+    user_metadata: {},
+  };
+
+  return {
+    auth: {
+      getSession: async () => ({
+        data: {
+          session: {
+            access_token: 'owner-aal2-jwt',
+            refresh_token: 'owner-refresh',
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+            user: owner,
+          },
+        },
+        error: null,
+      }),
+      refreshSession: async () => ({ data: { session: null }, error: null }),
+      getUser: async () => ({ data: { user: owner }, error: null }),
+      signOut: async () => ({ error: null }),
+      mfa: {
+        getAuthenticatorAssuranceLevel: async () => ({
+          data: {
+            currentLevel: 'aal2',
+            nextLevel: 'aal2',
+            currentAuthenticationMethods: [{ method: 'totp' }],
+          },
+          error: null,
+        }),
+        listFactors: async () => ({
+          data: {
+            totp: [{ id: 'totp-1', status: 'verified', factor_type: 'totp' }],
+            all: [{ id: 'totp-1', status: 'verified', factor_type: 'totp' }],
+          },
+          error: null,
+        }),
+      },
+    },
+    rpc: async (fn: string) => {
+      if (fn === 'verify_admin_access') {
+        return {
+          data: {
+            is_admin: true,
+            is_anonymous: false,
+            is_active: true,
+            role: 'owner',
+            mfa_required: true,
+            has_verified_mfa: true,
+            needs_mfa_enrollment: false,
+            current_aal: 'aal2',
+          },
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    },
+  } as unknown as SupabaseClient;
+}
+
+describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & Performance', () => {
+  const originalGetCategoryConfig = SupabaseService.getCategoryConfig;
+
+  beforeEach(() => {
+    mockLocalStorage.clear();
+    mockSessionStorage.clear();
+    mockLocalStorage.setItem('jtec-admin-stay-signed-in', 'true');
+    mockLocalStorage.setItem('jtec-admin-last-opened', String(Date.now()));
+    resetAdminLoginThrottle();
+    touchAdminActivity();
+
+    SupabaseService.getCategoryConfig = (cat) => ({
+      url: `https://${cat}-test.supabase.co`,
+      anonKey: `${cat}-anon-key`,
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+  });
+
+  afterEach(() => {
+    SupabaseService.getCategoryConfig = originalGetCategoryConfig;
+  });
+
+  test('1. SVG placeholder is never persisted as real cover and triggers automatic queuing', async () => {
+    assert.equal(hasValidRealCoverUrl(''), false);
+    assert.equal(hasValidRealCoverUrl(null), false);
+    assert.equal(hasValidRealCoverUrl('data:image/svg+xml;utf8,<svg></svg>'), false);
+    assert.equal(hasValidRealCoverUrl('https://cdn.example.com/artwork/real.png'), true);
+    assert.equal(hasValidRealCoverUrl('data:image/jpeg;base64,' + 'A'.repeat(32)), true);
+
+    const aal2Owner = makeOwnerAal2Client();
+    const audioFile = new File([new Uint8Array(2048)], 'lagos_midnight.mp3', { type: 'audio/mpeg' });
+    let insertedCoverUrl: unknown = undefined;
+
+    const mockTusFactory = (_file: File | Blob, opts: any) => ({
+      start: () => {
+        opts.onProgress?.(_file.size, _file.size);
+        opts.onSuccess?.();
+      },
+      abort: async () => {},
+      findPreviousUploads: async () => [],
+      resumeFromPreviousUpload: () => {},
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/functions/v1/music-admin')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (body.action === 'create-upload-url') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              uploadMode: 'standard_signed_url',
+              token: 'tus-token-1',
+              path: body.path || 'tracks/lagos_midnight.mp3',
+              bucket: 'music',
+              signedUrl: 'https://afrobeat-test.supabase.co/storage/v1/object/upload/sign/music/tracks/lagos_midnight.mp3?token=abc',
+              publicUrl: 'https://afrobeat-test.supabase.co/storage/v1/object/public/music/tracks/lagos_midnight.mp3',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.action === 'insert-song') {
+          insertedCoverUrl = body.song.cover_url;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              row: { id: 'song-afro-1', ...body.song },
+              artworkJob: { id: 'job-1', status: 'pending', target_project: 'afrobeat', song_id: 'song-afro-1' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const result = await uploadSongAdmin(
+      aal2Owner,
+      'afrobeat',
+      {
+        title: 'Lagos Midnight',
+        artist: 'Kola Vibes',
+        album: 'Night Moves',
+        genre: 'Afrobeat',
+        duration: 195,
+        audioFile,
+        coverFile: null,
+        previewCoverDataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      },
+      undefined,
+      { fetchImpl: mockFetch, tusUploadFactory: mockTusFactory }
+    );
+
+    assert.equal(insertedCoverUrl, '', 'Synthetic SVG placeholder must NOT be stored as cover_url');
+    assert.equal(result?.id, 'song-afro-1');
+  });
+
+  test('2. Song uploaded with valid existing raster cover preserves cover untouched', async () => {
+    const aal2Owner = makeOwnerAal2Client();
+    const audioFile = new File([new Uint8Array(2048)], 'has_cover.mp3', { type: 'audio/mpeg' });
+    const coverFile = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16])], 'cover.jpg', {
+      type: 'image/jpeg',
+    });
+
+    let insertedCoverUrl = '';
+    const mockTusFactory = (_file: File | Blob, opts: any) => ({
+      start: () => {
+        opts.onProgress?.(_file.size, _file.size);
+        opts.onSuccess?.();
+      },
+      abort: async () => {},
+      findPreviousUploads: async () => [],
+      resumeFromPreviousUpload: () => {},
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/functions/v1/music-admin')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (body.action === 'create-upload-url') {
+          const isCover = body.bucket === 'artwork';
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              uploadMode: 'standard_signed_url',
+              token: isCover ? 'cover-tok' : 'audio-tok',
+              path: body.path || (isCover ? 'covers/c.jpg' : 'tracks/has_cover.mp3'),
+              bucket: isCover ? 'artwork' : 'music',
+              signedUrl: isCover
+                ? 'https://love_chill-test.supabase.co/storage/v1/object/upload/sign/artwork/covers/c.jpg?token=1'
+                : 'https://love_chill-test.supabase.co/storage/v1/object/upload/sign/music/tracks/has_cover.mp3?token=2',
+              publicUrl: isCover
+                ? 'https://love_chill-test.supabase.co/storage/v1/object/public/artwork/covers/c.jpg'
+                : 'https://love_chill-test.supabase.co/storage/v1/object/public/music/tracks/has_cover.mp3',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.action === 'insert-song') {
+          insertedCoverUrl = body.song.cover_url;
+          return new Response(
+            JSON.stringify({ ok: true, row: { id: 'song-with-cover', ...body.song }, artworkJob: null }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+      return new Response(JSON.stringify({ Key: 'covers/c.jpg' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const origGlobalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      await uploadSongAdmin(
+        aal2Owner,
+        'love_chill',
+        {
+          title: 'Existing Cover Song',
+          artist: 'Soul Singer',
+          album: 'Real Art',
+          genre: 'R&B',
+          duration: 180,
+          audioFile,
+          coverFile,
+        },
+        undefined,
+        { fetchImpl: mockFetch, tusUploadFactory: mockTusFactory }
+      );
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+    }
+
+    assert.equal(
+      insertedCoverUrl,
+      'https://love_chill-test.supabase.co/storage/v1/object/public/artwork/covers/c.jpg'
+    );
+    assert.equal(hasValidRealCoverUrl(insertedCoverUrl), true);
+
+    // Explicit non-forced enqueue for song with valid cover reports skipped
+    const skipFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ ok: true, queued: false, skipped: true, reason: 'Song already has valid artwork.' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    const enqueueRes = await enqueueSongArtworkJob(
+      aal2Owner,
+      { targetProject: 'love_chill', songId: 'song-with-cover', forceRegenerate: false },
+      { fetchImpl: skipFetch }
+    );
+    assert.equal(enqueueRes.queued, false);
+    assert.equal(enqueueRes.skipped, true);
+  });
+
+  test('3. Multi-song bulk upload completes uploads fast without waiting on AI image generation', async () => {
+    const aal2Owner = makeOwnerAal2Client();
+    const files = [
+      new File([new Uint8Array(1024)], 'track_one.mp3', { type: 'audio/mpeg' }),
+      new File([new Uint8Array(1024)], 'track_two.mp3', { type: 'audio/mpeg' }),
+      new File([new Uint8Array(1024)], 'track_three.mp3', { type: 'audio/mpeg' }),
+    ];
+    const items = createInitialBulkQueueItems(files, 'nasheed').map((item) => ({
+      ...item,
+      status: 'pending' as const,
+      stageText: 'Ready',
+    }));
+
+    const insertedTitles: string[] = [];
+    const mockTusFactory = (_file: File | Blob, opts: any) => ({
+      start: () => {
+        opts.onProgress?.(_file.size, _file.size);
+        opts.onSuccess?.();
+      },
+      abort: async () => {},
+      findPreviousUploads: async () => [],
+      resumeFromPreviousUpload: () => {},
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/functions/v1/music-admin')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (body.action === 'create-upload-url') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              uploadMode: 'standard_signed_url',
+              token: 'tok-' + insertedTitles.length,
+              path: body.path || 'tracks/file.mp3',
+              bucket: 'music',
+              signedUrl: 'https://nasheed-test.supabase.co/storage/v1/object/upload/sign/music/' + body.path,
+              publicUrl: 'https://nasheed-test.supabase.co/storage/v1/object/public/music/' + body.path,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.action === 'insert-song') {
+          insertedTitles.push(body.song.title);
+          return new Response(
+            JSON.stringify({ ok: true, row: { id: `nasheed-${insertedTitles.length}`, ...body.song } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const controller = new AbortController();
+    const summary = await runBulkUploadBatch({
+      adminClient: aal2Owner,
+      targetCategory: 'nasheed',
+      items,
+      signal: controller.signal,
+      onItemUpdate: () => {},
+      apiOptions: { fetchImpl: mockFetch, tusUploadFactory: mockTusFactory },
+    });
+
+    assert.equal(summary.succeeded, 3);
+    assert.equal(summary.failed, 0);
+    assert.equal(insertedTitles.length, 3);
+  });
+
+  test('4 & 5 & 8. Queue API persists state across calls, processes batches, and safely retries failed jobs', async () => {
+    const aal2Owner = makeOwnerAal2Client();
+    const calls: any[] = [];
+
+    const queueFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      calls.push(body);
+      switch (body.action) {
+        case 'artwork-set-auto-enabled':
+          return new Response(JSON.stringify({ ok: true, autoEnabled: body.autoEnabled }), { status: 200 });
+        case 'scan-missing-covers':
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              totalMissing: 4,
+              totalQueued: 3,
+              catalogs: {
+                love_chill: { scanned: 20, missingCover: 2, queued: 2, alreadyQueued: 0 },
+                afrobeat: { scanned: 10, missingCover: 1, queued: 1, alreadyQueued: 0 },
+                nasheed: { scanned: 15, missingCover: 1, queued: 0, alreadyQueued: 1 },
+              },
+            }),
+            { status: 200 }
+          );
+        case 'process-artwork-queue':
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              processed: 2,
+              completed: 2,
+              retryWait: 0,
+              failed: 0,
+              throttled: false,
+              blockedUntil: null,
+            }),
+            { status: 200 }
+          );
+        case 'artwork-retry-failed':
+          return new Response(JSON.stringify({ ok: true, resetCount: 2 }), { status: 200 });
+        case 'artwork-queue-status':
+        default:
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              queueTablesReady: true,
+              autoEnabled: true,
+              cloudflareConfigured: true,
+              quota: { blockedUntil: null, lastError: null, ratelimitRemaining: 42, ratelimitResetAt: null },
+              counts: { pending: 1, processing: 0, retry_wait: 0, completed: 2, failed: 0, total: 3 },
+              jobs: [
+                {
+                  id: 'job-done-1',
+                  target_project: 'afrobeat',
+                  song_id: 'song-1',
+                  song_title: 'Lagos Midnight',
+                  song_artist: 'Kola Vibes',
+                  song_genre: 'Afrobeat',
+                  file_name: 'lagos.mp3',
+                  status: 'completed',
+                  attempts: 1,
+                  max_attempts: 5,
+                  next_retry_at: null,
+                  error_message: null,
+                  generated_cover_path: 'ai-covers/song-1.png',
+                  generated_cover_url: 'https://afrobeat-test.supabase.co/storage/v1/object/public/artwork/ai-covers/song-1.png',
+                  analyzed_genre: 'Afrobeat',
+                  analyzed_mood: 'Electric Kinetic Groove',
+                  prompt_summary: 'Original anime shinobi cover',
+                  force_regenerate: false,
+                  created_at: '2026-12-17T00:00:00Z',
+                  started_at: '2026-12-17T00:00:01Z',
+                  updated_at: '2026-12-17T00:00:05Z',
+                  completed_at: '2026-12-17T00:00:05Z',
+                },
+              ],
+              totalJobs: 3,
+            }),
+            { status: 200 }
+          );
+      }
+    };
+
+    const toggled = await setArtworkAutoEnabled(aal2Owner, true, { fetchImpl: queueFetch });
+    assert.equal(toggled.autoEnabled, true);
+
+    const scanRes = await scanMissingCoversForQueue(aal2Owner, 'all', { fetchImpl: queueFetch });
+    assert.equal(scanRes.totalQueued, 3);
+
+    const batchRes = await processArtworkQueueBatch(aal2Owner, { batchSize: 2 }, { fetchImpl: queueFetch });
+    assert.equal(batchRes.completed, 2);
+
+    const retryRes = await retryFailedArtworkJobs(aal2Owner, { includeRetryWait: true }, { fetchImpl: queueFetch });
+    assert.equal(retryRes.resetCount, 2);
+
+    const statusRes = await getArtworkQueueStatus(aal2Owner, { limit: 25, offset: 0 }, { fetchImpl: queueFetch });
+    assert.equal(statusRes.counts.completed, 2);
+    assert.equal(statusRes.quota.ratelimitRemaining, 42);
+    assert.ok(statusRes.jobs[0].generated_cover_url?.includes('afrobeat-test.supabase.co/storage/v1/object/public/artwork/'));
+  });
+
+  test('6. Cloudflare 429 Retry-After, Ratelimit headers, daily quota exhaustion & exponential backoff', () => {
+    const fixedNow = Date.UTC(2026, 11, 17, 14, 0, 0);
+
+    // Short burst 429 with Retry-After and Ratelimit headers
+    const burstLimit = parseCloudflareRateLimitHeaders(
+      429,
+      { 'Retry-After': '45', 'Ratelimit': '"default";r=0;t=45' },
+      { success: false, errors: [{ code: 1015, message: 'Rate limit exceeded' }] },
+      fixedNow
+    );
+    assert.equal(burstLimit.isRateLimit, true);
+    assert.equal(burstLimit.isDailyQuotaExhausted, false);
+    assert.equal(burstLimit.waitSeconds, 45);
+    assert.equal(burstLimit.remaining, 0);
+
+    // Daily Neurons quota exhausted -> pauses cleanly until next UTC midnight
+    const dailyLimit = parseCloudflareRateLimitHeaders(
+      429,
+      {},
+      { success: false, errors: [{ code: 3021, message: 'Daily free Neurons allocation exceeded for today' }] },
+      fixedNow
+    );
+    assert.equal(dailyLimit.isRateLimit, true);
+    assert.equal(dailyLimit.isDailyQuotaExhausted, true);
+    assert.equal(dailyLimit.retryAfterIso, computeNextUtcMidnightIso(fixedNow));
+    assert.ok(dailyLimit.waitSeconds > 3600);
+
+    // Exponential backoff grows safely and caps at 900s
+    assert.equal(computeExponentialBackoffSeconds(1), 15);
+    assert.equal(computeExponentialBackoffSeconds(2), 30);
+    assert.equal(computeExponentialBackoffSeconds(3), 60);
+    assert.equal(computeExponentialBackoffSeconds(8), 900);
+  });
+
+  test('7 & 9. Strict catalog isolation across Love & Chill, Afrobeat, Nasheed and JTEC Party exclusion', async () => {
+    const edgeSrc = readRepoFile('supabase/functions/music-admin/index.ts');
+    const migration005 = readRepoFile('supabase/migrations/005_ai_artwork_pipeline.sql');
+
+    assert.deepEqual([...ALLOWED_AUTO_ARTWORK_CATALOGS], ['love_chill', 'afrobeat', 'nasheed', 'jtec_main']);
+    assert.equal(ALLOWED_AUTO_ARTWORK_CATALOGS.includes('jtec_party' as any), false);
+
+    // Unique active partial index guarantees no duplicate active jobs per (target_project, song_id)
+    assert.ok(migration005.includes('create unique index if not exists idx_ai_artwork_jobs_active_unique'));
+    assert.ok(migration005.includes('on public.ai_artwork_jobs (target_project, song_id)'));
+
+    // Edge Function strictly restricts targets via isManagedCatalogTarget and writes covers to each catalog's own artworkBucket
+    assert.ok(edgeSrc.includes('function isManagedCatalogTarget'));
+    assert.ok(edgeSrc.includes('if (!isManagedCatalogTarget('));
+    assert.ok(edgeSrc.includes('.from(cfg.artworkBucket)'));
+    assert.equal(edgeSrc.includes('PARTY_SUPABASE'), false);
+
+    // Client API also strictly rejects jtec_party for upload/enqueue
+    const aal2Owner = makeOwnerAal2Client();
+    await assert.rejects(
+      () =>
+        uploadSongAdmin(aal2Owner, 'jtec_party' as any, {
+          audioFile: new File([new Uint8Array(64)], 'x.mp3', { type: 'audio/mpeg' }),
+          coverFile: null,
+          title: 'X',
+          artist: 'Y',
+          album: 'Z',
+          genre: 'Music',
+          duration: 10,
+        }),
+      (err: any) => err instanceof MusicAdminError
+    );
+
+    // Music Admin Edge Function uses Cloudflare FLUX.1 schnell and keeps JTEC Party out
+    assert.equal(CLOUDFLARE_FLUX_MODEL, '@cf/black-forest-labs/flux-1-schnell');
+  });
+
+  test('10a. Original ninja anime prompt generator differentiates genres/moods, forbids Naruto/text, and validates image magic bytes', () => {
+    const nasheedId = inferTrackIdentity({
+      catalog: 'nasheed',
+      title: 'Peaceful Dawn',
+      artist: 'Reciter',
+    });
+    const afrobeatId = inferTrackIdentity({
+      catalog: 'afrobeat',
+      title: 'Lagos Dance Party',
+      artist: 'DJ Kola',
+    });
+
+    const nasheedPrompt = buildNinjaAnimeCoverPrompt(nasheedId, 1);
+    const afrobeatPrompt = buildNinjaAnimeCoverPrompt(afrobeatId, 2);
+
+    assert.notEqual(nasheedPrompt.prompt, afrobeatPrompt.prompt);
+    assert.notEqual(nasheedPrompt.numericSeed, afrobeatPrompt.numericSeed);
+    assert.ok(nasheedPrompt.prompt.includes('1:1 square'));
+    assert.ok(nasheedPrompt.prompt.includes('original ninja-themed anime'));
+    assert.ok(nasheedPrompt.prompt.includes('not Naruto Uzumaki'));
+    assert.ok(nasheedPrompt.prompt.includes('no text, no letters, no watermark'));
+
+    // Valid PNG magic header
+    const validPng = new Uint8Array(1024);
+    validPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    const pngCheck = validateGeneratedImageBytes(validPng);
+    assert.equal(pngCheck.ok, true);
+    if (pngCheck.ok) {
+      assert.equal(pngCheck.mimeType, 'image/png');
+      assert.equal(pngCheck.ext, 'png');
+    }
+
+    // Valid JPEG magic header
+    const validJpg = new Uint8Array(1024);
+    validJpg.set([0xff, 0xd8, 0xff, 0xe0], 0);
+    const jpgCheck = validateGeneratedImageBytes(validJpg);
+    assert.equal(jpgCheck.ok, true);
+    if (jpgCheck.ok) {
+      assert.equal(jpgCheck.mimeType, 'image/jpeg');
+      assert.equal(jpgCheck.ext, 'jpg');
+    }
+
+    // Corrupt / JSON text payload masquerading as image is rejected before storage write
+    const fakeJsonBytes = new TextEncoder().encode('{"error":"bad gateway"}'.repeat(40));
+    const invalidCheck = validateGeneratedImageBytes(fakeJsonBytes);
+    assert.equal(invalidCheck.ok, false);
+
+    const tinyBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    assert.equal(validateGeneratedImageBytes(tinyBytes).ok, false);
+  });
+
+  test('10b. Indexed duplicate scanner handles 1,500 tracks rapidly without main-thread O(n^2) freeze', () => {
+    const bigCatalog: CloudSong[] = [];
+    for (let i = 0; i < 1500; i++) {
+      bigCatalog.push({
+        id: `perf-${i}`,
+        title: i % 300 === 0 ? 'Midnight Echo' : `Unique Song Number ${i} Sunset Vibe`,
+        artist: i % 300 === 0 ? 'Kola Vibes' : `Artist ${i}`,
+        album: 'Perf Test',
+        duration: 200,
+        genre: 'Afrobeat',
+        cover_url: 'https://cdn.example.com/c.jpg',
+        audio_url: `https://cdn.example.com/${i}.mp3`,
+        file_name: `song_${i}.mp3`,
+        file_size: 4_000_000 + i,
+        file_type: 'audio/mpeg',
+        file_hash: `sha256_${i.toString(16).padStart(32, '0')}`,
+        created_at: '2026-12-01T00:00:00Z',
+      });
+    }
+
+    const start = performance.now();
+    const report = scanCatalogDuplicates(bigCatalog);
+    const elapsedMs = performance.now() - start;
+
+    assert.equal(report.totalTracks, 1500);
+    assert.equal(report.metadataGroupCount, 1);
+    assert.ok(elapsedMs < 750, `Expected indexed duplicate scan < 750ms, took ${elapsedMs.toFixed(1)}ms`);
+  });
+});

@@ -42,7 +42,8 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-17-ai-music-manager-v3';
+const EDGE_FUNCTION_VERSION = '2026-12-17-ai-artwork-cloudflare-v4';
+const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 function isManagedCatalogTarget(value: unknown): value is ManagedCatalogTarget {
   return typeof value === 'string' && (ALLOWED_PROJECTS.has(value as TargetProject) || value === 'afrobeat');
@@ -517,7 +518,40 @@ async function measureBucketRecursive(
   }
 }
 
-async function listAllSongs(client: SupabaseClient, tableName: string) {
+async function listAllSongs(
+  client: SupabaseClient,
+  tableName: string,
+  opts?: { limit?: number; offset?: number; search?: string }
+): Promise<{ rows: any[]; totalCount: number | null }> {
+  const cleanSearch = String(opts?.search || '').trim();
+  if (typeof opts?.limit === 'number' && opts.limit > 0) {
+    const safeLimit = Math.min(Math.max(Math.floor(opts.limit), 1), 250);
+    const safeOffset = Math.max(Math.floor(Number(opts.offset) || 0), 0);
+
+    const buildQuery = (withOrder: boolean) => {
+      let q = client.from(tableName).select('*', { count: 'exact' });
+      if (cleanSearch) {
+        const escaped = cleanSearch.replace(/[,%()]/g, ' ').trim();
+        if (escaped) {
+          q = q.or(`title.ilike.%${escaped}%,artist.ilike.%${escaped}%,genre.ilike.%${escaped}%`);
+        }
+      }
+      if (withOrder) q = q.order('created_at', { ascending: false });
+      return q.range(safeOffset, safeOffset + safeLimit - 1);
+    };
+
+    let res = await buildQuery(true);
+    if (res.error) {
+      const code = String(res.error.code || '').toUpperCase();
+      const msg = String(res.error.message || '').toLowerCase();
+      if (code === '42703' || msg.includes('created_at')) {
+        res = await buildQuery(false);
+      }
+    }
+    if (res.error) throw new Error(res.error.message);
+    return { rows: res.data || [], totalCount: typeof res.count === 'number' ? res.count : null };
+  }
+
   const pageSize = 1000;
   const allRows: any[] = [];
   let offset = 0;
@@ -544,7 +578,7 @@ async function listAllSongs(client: SupabaseClient, tableName: string) {
     offset += pageSize;
   }
 
-  return allRows;
+  return { rows: allRows, totalCount: allRows.length };
 }
 
 function extractArtworkPath(url: string | null | undefined, artworkBucket: string): string | null {
@@ -726,8 +760,10 @@ async function probeProjectStatus(cfg: ProjectServerConfig): Promise<Record<stri
 }
 
 const GEMINI_SECRET_KEY_NAME = 'gemini_api_key';
+const CF_ACCOUNT_KEY_NAME = 'cloudflare_account_id';
+const CF_TOKEN_KEY_NAME = 'cloudflare_api_token';
 
-function sanitizeSecretMessage(input: unknown, knownSecret?: string): string {
+function sanitizeSecretMessage(input: unknown, ...knownSecrets: (string | null | undefined)[]): string {
   let msg =
     typeof input === 'string'
       ? input
@@ -737,8 +773,10 @@ function sanitizeSecretMessage(input: unknown, knownSecret?: string): string {
       ? String((input as any).message)
       : String(input || 'Unknown error');
 
-  if (knownSecret && knownSecret.length >= 6) {
-    msg = msg.split(knownSecret).join('[REDACTED_KEY]');
+  for (const s of knownSecrets) {
+    if (s && s.length >= 6) {
+      msg = msg.split(s).join('[REDACTED_KEY]');
+    }
   }
   msg = msg.replace(/AIza[0-9A-Za-z\-_]{16,}/g, '[REDACTED_KEY]');
   return msg;
@@ -806,6 +844,79 @@ async function resolveServerGeminiKey(mainAdminClient: SupabaseClient): Promise<
   };
 }
 
+async function resolveCloudflareConfig(mainAdminClient: SupabaseClient): Promise<{
+  accountId: string | null;
+  apiToken: string | null;
+  configured: boolean;
+  source: 'database' | 'env' | 'none';
+  hasDatabaseConfig: boolean;
+  hasEnvConfig: boolean;
+  accountIdHint: string | null;
+  tokenHint: string | null;
+  updatedAt: string | null;
+  secretsTableReady: boolean;
+}> {
+  const envAccountId = String(Deno.env.get('CLOUDFLARE_ACCOUNT_ID') || '').trim();
+  const envToken = String(Deno.env.get('CLOUDFLARE_API_TOKEN') || '').trim();
+  let dbAccountId = '';
+  let dbToken = '';
+  let dbAccountHint: string | null = null;
+  let dbTokenHint: string | null = null;
+  let dbUpdatedAt: string | null = null;
+  let secretsTableReady = true;
+
+  try {
+    const { data, error } = await mainAdminClient
+      .from('admin_server_secrets')
+      .select('key_name, secret_value, key_hint, updated_at')
+      .in('key_name', [CF_ACCOUNT_KEY_NAME, CF_TOKEN_KEY_NAME]);
+
+    if (error) {
+      const code = String(error.code || '').toUpperCase();
+      const msg = String(error.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('does not exist')) {
+        secretsTableReady = false;
+      }
+    } else if (Array.isArray(data)) {
+      for (const row of data) {
+        const val = typeof row?.secret_value === 'string' ? row.secret_value.trim() : '';
+        if (!val) continue;
+        if (row.key_name === CF_ACCOUNT_KEY_NAME) {
+          dbAccountId = val;
+          dbAccountHint = row.key_hint || buildMaskedKeyHint(val);
+        } else if (row.key_name === CF_TOKEN_KEY_NAME) {
+          dbToken = val;
+          dbTokenHint = row.key_hint || buildMaskedKeyHint(val);
+        }
+        if (row.updated_at && (!dbUpdatedAt || row.updated_at > dbUpdatedAt)) {
+          dbUpdatedAt = row.updated_at;
+        }
+      }
+    }
+  } catch {
+    secretsTableReady = false;
+  }
+
+  const hasDatabaseConfig = Boolean(dbAccountId && dbToken);
+  const hasEnvConfig = Boolean(envAccountId && envToken);
+  const accountId = dbAccountId || envAccountId || null;
+  const apiToken = dbToken || envToken || null;
+  const source: 'database' | 'env' | 'none' = hasDatabaseConfig ? 'database' : hasEnvConfig ? 'env' : 'none';
+
+  return {
+    accountId,
+    apiToken,
+    configured: Boolean(accountId && apiToken),
+    source,
+    hasDatabaseConfig,
+    hasEnvConfig,
+    accountIdHint: dbAccountHint || (envAccountId ? buildMaskedKeyHint(envAccountId) : null),
+    tokenHint: dbTokenHint || (envToken ? buildMaskedKeyHint(envToken) : null),
+    updatedAt: dbUpdatedAt,
+    secretsTableReady,
+  };
+}
+
 function createServerGeminiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
@@ -813,24 +924,1036 @@ function createServerGeminiClient(apiKey: string): GoogleGenAI {
   });
 }
 
-function extractGeneratedImageDataUrl(interaction: any): { dataUrl: string; mimeType: string } | null {
-  const out = interaction?.output_image;
-  if (out?.data) {
-    const mimeType = out.mime_type || 'image/png';
-    return { dataUrl: `data:${mimeType};base64,${out.data}`, mimeType };
+function hasValidRealCoverUrl(rawUrl: unknown): boolean {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  if (/^data:image\/svg\+xml/i.test(clean)) return false;
+  if (/^data:image\/(png|jpeg|jpg|webp|avif);base64,[a-z0-9+/=]{16,}/i.test(clean)) {
+    return true;
   }
-  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
-  for (const step of steps) {
-    if (step?.type === 'model_output' && Array.isArray(step.content)) {
-      for (const block of step.content) {
-        if (block?.type === 'image' && block?.data) {
-          const mimeType = block.mime_type || 'image/png';
-          return { dataUrl: `data:${mimeType};base64,${block.data}`, mimeType };
-        }
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function cleanTrackNoise(raw: string): string {
+  return String(raw || '')
+    .replace(/^\d{10,16}_[a-z0-9]{4,12}_/i, '')
+    .replace(/\.(mp3|m4a|wav|flac|ogg|opus|aac|webm)$/i, '')
+    .replace(/\[(official\s*(music\s*)?(video|audio|visualizer)?|lyrics?|hd|hq|320kbps|128kbps)\]/gi, ' ')
+    .replace(/\((official\s*(music\s*)?(video|audio|visualizer)?|lyrics?|audio)\)/gi, ' ')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stableHashInt(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+const NINJA_ARCHETYPES = [
+  'a nimble hooded shadow-shinobi runner with flowing silk scarf and luminous headband',
+  'a serene moonlit kunoichi warrior with twin katana scabbards and wind-tousled hair',
+  'a young mystic shinobi musician carrying a lacquered flute and etched scroll',
+  'an agile rooftop phantom ninja in sleek indigo cloak with glowing chakram runes',
+  'a lone wandering desert-wind shinobi with draped cloak and woven mask at half-draw',
+  'a spirited street-style cyber-ninja youth wearing modern acoustic headphones over ninja wraps',
+  'a disciplined temple-guard shinobi meditating with floating origami paper talismans',
+  'a swift forest-canopy scout ninja crouched on ancient cedar limbs with mist-wreathed blade',
+];
+
+const NINJA_POSES = [
+  'medium three-quarter portrait pausing mid-stride across wind-swept tiles, calm determined gaze',
+  'dynamic angled silhouette leaping cleanly across glowing silhouettes against sky light',
+  'relaxed meditative side-profile sitting gracefully on a lantern-lit ledge',
+  'expressive emotional close-to-mid shot turning slightly over shoulder as petals drift past',
+  'kinetic balanced stance holding a resonant instrument beside sheathed steel',
+  'warm intimate gaze looking up toward floating paper lanterns under soft rim lighting',
+];
+
+const MOOD_PROFILES = [
+  {
+    match: /(nasheed|spiritual|prayer|quran|devotion|peace|dua|dhikr|sabr|hymn|acoustic|faith|ramadan)/i,
+    mood: 'Peaceful Devotion',
+    atmosphere: 'serene moonlit contemplation, quiet spiritual warmth, drifting golden dust motes',
+    palette: 'deep midnight indigo, soft crescent silver, antique warm gold, ivory highlights',
+    setting: 'high cliffside stone sanctuary overlooking silver clouds and calm reflective water',
+  },
+  {
+    match: /(love|romance|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|rain)/i,
+    mood: 'Warm Velvet Midnight',
+    atmosphere: 'intimate lo-fi twilight romance, gentle lantern bokeh, drifting cherry blossoms in soft breeze',
+    palette: 'velvet plum, dusky rose-coral, twilight teal, warm amber lantern glow',
+    setting: 'quiet lantern-lit wooden veranda beside misty mirror-lake under violet dusk sky',
+  },
+  {
+    match: /(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|vibe|bass|trap|hip\s*hop|drum|festival)/i,
+    mood: 'Electric Kinetic Groove',
+    atmosphere: 'vibrant rhythmic kinetic energy, glowing ink-brush motion trails and dynamic beat waves',
+    palette: 'electric cyan, sunset tangerine, royal violet, deep obsidian shadows',
+    setting: 'neon-lit rain-slicked pagoda skyline blending ancestral eaves with futuristic horizon light',
+  },
+  {
+    match: /(sad|pain|tears|lonely|broken|alone|memory|ghost|shadow|dark|drill|storm|thunder)/i,
+    mood: 'Stormy Melancholy',
+    atmosphere: 'cinematic rainfall reflections, lone wind-blown cloak, brooding dramatic rim light',
+    palette: 'stormy slate blue, cold silver rain, subtle crimson ember accent, charcoal contrast',
+    setting: 'rain-drenched bamboo grove and mist-shrouded stone bridge at blue hour',
+  },
+];
+
+function buildOriginalNinjaPromptFromMetadata(input: {
+  catalog: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  genre?: string;
+  mood?: string;
+  fileName?: string;
+  geminiTheme?: string;
+  variationSeed?: string | number;
+}): {
+  cleanTitle: string;
+  cleanArtist: string;
+  genre: string;
+  mood: string;
+  prompt: string;
+  numericSeed: number;
+  promptSummary: string;
+} {
+  const fileClean = cleanTrackNoise(input.fileName || '');
+  const titleClean = cleanTrackNoise(input.title || '');
+  const cleanTitle =
+    titleClean && !/^(untitled|track|audio|song|unknown)$/i.test(titleClean)
+      ? titleClean
+      : fileClean || 'Untitled Track';
+
+  const rawArtist = String(input.artist || '').trim();
+  const cleanArtist =
+    rawArtist && !/^(unknown|unknown artist)$/i.test(rawArtist) ? rawArtist : 'Independent Artist';
+
+  const defaultGenre =
+    input.catalog === 'nasheed'
+      ? 'Nasheed'
+      : input.catalog === 'afrobeat'
+      ? 'Afrobeat'
+      : input.catalog === 'love_chill'
+      ? 'Love & Chill'
+      : 'Music';
+
+  const rawGenre = String(input.genre || '').trim();
+  const genre =
+    rawGenre && !/^(music|unknown|other|general)$/i.test(rawGenre) ? rawGenre : defaultGenre;
+
+  const combined = `${cleanTitle} ${cleanArtist} ${input.album || ''} ${genre} ${input.mood || ''} ${input.geminiTheme || ''} ${input.catalog}`;
+  let profile =
+    input.catalog === 'nasheed'
+      ? MOOD_PROFILES[0]
+      : input.catalog === 'love_chill'
+      ? MOOD_PROFILES[1]
+      : MOOD_PROFILES[2];
+  for (const candidate of MOOD_PROFILES) {
+    if (candidate.match.test(combined)) {
+      profile = candidate;
+      break;
+    }
+  }
+
+  const mood = String(input.mood || '').trim() || profile.mood;
+  const seedKey = `${input.catalog}:${cleanTitle}:${cleanArtist}:${genre}:${mood}:${input.variationSeed ?? 1}`;
+  const hash = stableHashInt(seedKey);
+  const archetype = NINJA_ARCHETYPES[hash % NINJA_ARCHETYPES.length];
+  const pose = NINJA_POSES[(hash >>> 3) % NINJA_POSES.length];
+  const numericSeed = (hash % 2147483000) + 1;
+
+  const atmosphere = input.geminiTheme ? `${profile.atmosphere}, ${input.geminiTheme}` : profile.atmosphere;
+  const negativeGuard =
+    'completely original character design, not Naruto Uzumaki, not Sasuke, not Kakashi, not any copyrighted anime franchise character, no movie screenshots, no official anime promo posters, no text, no letters, no watermark, no typography';
+
+  const prompt = [
+    `High-craft original modern 2D anime album cover illustration in 1:1 square format inspired by ${genre} song moods (${mood}).`,
+    `Subject: ${archetype}, ${pose}.`,
+    `Environment & Composition: ${profile.setting}, clean focal silhouette designed for crystal-clear mobile thumbnail legibility, expressive shading and painted anime sky.`,
+    `Lighting & Palette: ${atmosphere}; color harmony of ${profile.palette}.`,
+    `Visual Craft: rich cel-shaded linework paired with painterly atmospheric depth, dramatic rim lighting, original ninja-themed anime aesthetics.`,
+    `Strict Constraints: ${negativeGuard}.`,
+  ].join(' ');
+
+  return {
+    cleanTitle,
+    cleanArtist,
+    genre,
+    mood,
+    prompt,
+    numericSeed,
+    promptSummary: `${genre} · ${mood}`,
+  };
+}
+
+function validateGeneratedImageBytesServer(bytes: Uint8Array): {
+  ok: true;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  ext: 'png' | 'jpg' | 'webp';
+} | {
+  ok: false;
+  error: string;
+} {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 512) {
+    return { ok: false, error: 'Generated image payload is empty or corrupted.' };
+  }
+  if (bytes.byteLength > 6 * 1024 * 1024) {
+    return { ok: false, error: 'Generated image exceeds 6 MB size limit.' };
+  }
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { ok: true, mimeType: 'image/png', ext: 'png' };
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ok: true, mimeType: 'image/jpeg', ext: 'jpg' };
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { ok: true, mimeType: 'image/webp', ext: 'webp' };
+  }
+  return { ok: false, error: 'Cloudflare response bytes did not match PNG, JPEG, or WebP header.' };
+}
+
+function parseCloudflareRateLimitServer(status: number, headers: Headers, errBody: any): {
+  isRateLimit: boolean;
+  isDailyQuotaExhausted: boolean;
+  waitSeconds: number;
+  retryAfterIso: string;
+  remaining: number | null;
+  reason: string;
+} {
+  const nowMs = Date.now();
+  const retryAfterRaw = (headers.get('retry-after') || '').trim();
+  const rateLimitRaw = (headers.get('ratelimit') || '').trim();
+
+  let remaining: number | null = null;
+  let resetDeltaSeconds: number | null = null;
+  if (rateLimitRaw) {
+    const rM = rateLimitRaw.match(/(?:^|[;\s,])r\s*=\s*(\d+)/i);
+    const tM = rateLimitRaw.match(/(?:^|[;\s,])t\s*=\s*(\d+)/i);
+    if (rM?.[1]) remaining = Number(rM[1]);
+    if (tM?.[1]) resetDeltaSeconds = Number(tM[1]);
+  }
+
+  let retryAfterSeconds: number | null = null;
+  if (retryAfterRaw) {
+    if (/^\d+$/.test(retryAfterRaw)) {
+      retryAfterSeconds = Number(retryAfterRaw);
+    } else {
+      const parsed = Date.parse(retryAfterRaw);
+      if (Number.isFinite(parsed)) {
+        retryAfterSeconds = Math.max(1, Math.ceil((parsed - nowMs) / 1000));
       }
     }
   }
-  return null;
+
+  const errList = Array.isArray(errBody?.errors) ? errBody.errors : [];
+  const errCodes = errList.map((e: any) => Number(e?.code)).filter((n: number) => Number.isFinite(n));
+  const rawMessage = [errBody?.error, ...errList.map((e: any) => e?.message)].filter(Boolean).join(' ');
+
+  const isDailyText = /(daily|neurons?|free\s*tier|quota\s*exceeded|day\s*limit|allocation)/i.test(rawMessage);
+  const isRateLimit =
+    status === 429 ||
+    errCodes.includes(1015) ||
+    errCodes.includes(3021) ||
+    /rate\s*limit|too\s*many\s*requests/i.test(rawMessage) ||
+    remaining === 0;
+
+  const isDailyQuotaExhausted =
+    isDailyText ||
+    (isRateLimit && (retryAfterSeconds !== null && retryAfterSeconds > 1800)) ||
+    (isRateLimit && (resetDeltaSeconds !== null && resetDeltaSeconds > 1800));
+
+  let waitSeconds = retryAfterSeconds ?? resetDeltaSeconds ?? (isRateLimit ? 60 : 0);
+  let retryAfterIso = new Date(nowMs + Math.max(1, waitSeconds) * 1000).toISOString();
+
+  if (isDailyQuotaExhausted && waitSeconds < 600) {
+    const now = new Date(nowMs);
+    const utcMid = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 1, 0, 0);
+    retryAfterIso = new Date(utcMid).toISOString();
+    waitSeconds = Math.max(60, Math.ceil((utcMid - nowMs) / 1000));
+  }
+
+  const reason =
+    rawMessage ||
+    (isDailyQuotaExhausted
+      ? 'Cloudflare Workers AI daily free limit reached; queued jobs will resume automatically after quota reset.'
+      : isRateLimit
+      ? `Cloudflare Workers AI rate limit active; retrying after ${waitSeconds}s.`
+      : '');
+
+  return { isRateLimit, isDailyQuotaExhausted, waitSeconds, retryAfterIso, remaining, reason };
+}
+
+function decodeBase64ToBytes(base64: string): Uint8Array {
+  const clean = base64.replace(/^data:image\/[a-zA-Z+.-]+;base64,/, '').replace(/\s+/g, '');
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function fetchMusicBrainzTagHintBestEffort(title: string, artist: string): Promise<string | null> {
+  const cleanT = cleanTrackNoise(title);
+  if (!cleanT || /^(untitled|track|audio|song)$/i.test(cleanT)) return null;
+  const parts = [`recording:"${cleanT.replace(/"/g, '')}"`];
+  if (artist && !/^(unknown|unknown artist|independent artist)$/i.test(artist)) {
+    parts.push(`artist:"${artist.replace(/"/g, '')}"`);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const res = await fetch(
+      `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(parts.join(' AND '))}&fmt=json&limit=1`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'JTEC-Music-Catalog-Artwork/1.0',
+        },
+        signal: ctrl.signal,
+      }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const rec = Array.isArray(json?.recordings) ? json.recordings[0] : null;
+    if (!rec) return null;
+    const tags = Array.isArray(rec.tags) ? rec.tags : [];
+    const topTag = tags.sort((a: any, b: any) => (Number(b?.count) || 0) - (Number(a?.count) || 0))[0]?.name;
+    return typeof topTag === 'string' && topTag.trim() ? topTag.trim() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function analyzeSongIdentityForArtwork(
+  song: Record<string, any>,
+  catalog: string,
+  mainAdminClient: SupabaseClient
+): Promise<{
+  genre: string;
+  mood: string;
+  prompt: string;
+  numericSeed: number;
+  promptSummary: string;
+}> {
+  const rawTitle = String(song.title || '').trim();
+  const rawArtist = String(song.artist || '').trim();
+  const rawGenre = String(song.genre || '').trim();
+  const rawMood = String(song.mood || '').trim();
+  const fileName = String(song.file_name || '').trim();
+
+  const mbGenre = await fetchMusicBrainzTagHintBestEffort(rawTitle || fileName, rawArtist);
+
+  let geminiGenre = '';
+  let geminiMood = '';
+  let geminiTheme = '';
+  try {
+    const gemini = await resolveServerGeminiKey(mainAdminClient);
+    if (gemini.apiKey) {
+      const ai = createServerGeminiClient(gemini.apiKey);
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction:
+            'Extract concise genre, 2-word mood, and 4-word visual atmospheric theme for album cover art. Return strict JSON only.',
+          input: `Catalog: ${catalog}\nTitle: ${rawTitle}\nArtist: ${rawArtist}\nGenre: ${rawGenre}\nFile: ${fileName}\nMusicBrainz Tag: ${mbGenre || 'none'}`,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                genre: { type: 'string' },
+                mood: { type: 'string' },
+                visual_theme: { type: 'string' },
+              },
+              required: ['genre', 'mood', 'visual_theme'],
+            },
+          },
+        }),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5500)),
+      ]);
+      if (interaction && (interaction as any).output_text) {
+        const parsed = JSON.parse(String((interaction as any).output_text).trim());
+        geminiGenre = String(parsed?.genre || '').trim().slice(0, 60);
+        geminiMood = String(parsed?.mood || '').trim().slice(0, 60);
+        geminiTheme = String(parsed?.visual_theme || '').trim().slice(0, 100);
+      }
+    }
+  } catch {
+    // Gemini enrichment is strictly optional; fall back cleanly without blocking
+  }
+
+  return buildOriginalNinjaPromptFromMetadata({
+    catalog,
+    title: rawTitle,
+    artist: rawArtist,
+    album: String(song.album || '').trim(),
+    genre: geminiGenre || mbGenre || rawGenre,
+    mood: geminiMood || rawMood,
+    fileName,
+    geminiTheme,
+    variationSeed: `${song.id || ''}_${Date.now()}`,
+  });
+}
+
+async function generateCoverWithCloudflareFlux(params: {
+  accountId: string;
+  apiToken: string;
+  prompt: string;
+  seed: number;
+}): Promise<{
+  ok: true;
+  bytes: Uint8Array;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  ext: 'png' | 'jpg' | 'webp';
+  remaining: number | null;
+} | {
+  ok: false;
+  rateLimited: boolean;
+  dailyExhausted: boolean;
+  retryAfterIso: string | null;
+  remaining: number | null;
+  error: string;
+}> {
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/ai/run/${CLOUDFLARE_FLUX_MODEL}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${params.apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        prompt: params.prompt,
+        num_steps: 4,
+        width: 768,
+        height: 768,
+        seed: params.seed,
+      }),
+      signal: controller.signal,
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rateHeaderInfo = parseCloudflareRateLimitServer(res.status, res.headers, null);
+
+    if (!res.ok) {
+      let errBody: any = null;
+      try {
+        errBody = contentType.includes('json') ? await res.json() : { error: await res.text() };
+      } catch {
+        errBody = null;
+      }
+      const rateInfo = parseCloudflareRateLimitServer(res.status, res.headers, errBody);
+      return {
+        ok: false,
+        rateLimited: rateInfo.isRateLimit,
+        dailyExhausted: rateInfo.isDailyQuotaExhausted,
+        retryAfterIso: rateInfo.isRateLimit || rateInfo.isDailyQuotaExhausted ? rateInfo.retryAfterIso : null,
+        remaining: rateInfo.remaining,
+        error: sanitizeSecretMessage(
+          rateInfo.reason || `Cloudflare Workers AI returned HTTP ${res.status}.`,
+          params.apiToken,
+          params.accountId
+        ),
+      };
+    }
+
+    let rawBytes: Uint8Array;
+    if (contentType.startsWith('image/')) {
+      rawBytes = new Uint8Array(await res.arrayBuffer());
+    } else {
+      const json = await res.json();
+      const b64 = json?.result?.image || json?.image || '';
+      if (typeof b64 !== 'string' || !b64) {
+        const errMsg = Array.isArray(json?.errors)
+          ? json.errors.map((e: any) => e?.message).filter(Boolean).join('; ')
+          : 'Cloudflare returned empty image output.';
+        return {
+          ok: false,
+          rateLimited: false,
+          dailyExhausted: false,
+          retryAfterIso: null,
+          remaining: rateHeaderInfo.remaining,
+          error: sanitizeSecretMessage(errMsg, params.apiToken, params.accountId),
+        };
+      }
+      rawBytes = decodeBase64ToBytes(b64);
+    }
+
+    const valid = validateGeneratedImageBytesServer(rawBytes);
+    if (!valid.ok) {
+      return {
+        ok: false,
+        rateLimited: false,
+        dailyExhausted: false,
+        retryAfterIso: null,
+        remaining: rateHeaderInfo.remaining,
+        error: valid.error,
+      };
+    }
+
+    return {
+      ok: true,
+      bytes: rawBytes,
+      mimeType: valid.mimeType,
+      ext: valid.ext,
+      remaining: rateHeaderInfo.remaining,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      rateLimited: false,
+      dailyExhausted: false,
+      retryAfterIso: null,
+      remaining: null,
+      error: sanitizeSecretMessage(
+        err?.name === 'AbortError' ? 'Cloudflare FLUX.1 schnell request timed out.' : err?.message || 'Cloudflare request failed.',
+        params.apiToken,
+        params.accountId
+      ),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readArtworkSettings(mainAdminClient: SupabaseClient): Promise<{
+  tableReady: boolean;
+  autoEnabled: boolean;
+  cloudflareDailyBlockedUntil: string | null;
+  cloudflareLastError: string | null;
+  cloudflareRatelimitRemaining: number | null;
+  cloudflareRatelimitResetAt: string | null;
+  updatedAt: string | null;
+}> {
+  try {
+    const { data, error } = await mainAdminClient
+      .from('ai_artwork_settings')
+      .select('*')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    if (error) {
+      const code = String(error.code || '').toUpperCase();
+      const msg = String(error.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('ai_artwork_settings') || msg.includes('does not exist')) {
+        return {
+          tableReady: false,
+          autoEnabled: true,
+          cloudflareDailyBlockedUntil: null,
+          cloudflareLastError: null,
+          cloudflareRatelimitRemaining: null,
+          cloudflareRatelimitResetAt: null,
+          updatedAt: null,
+        };
+      }
+      throw new Error(error.message);
+    }
+
+    return {
+      tableReady: true,
+      autoEnabled: data ? data.auto_enabled !== false : true,
+      cloudflareDailyBlockedUntil: data?.cloudflare_daily_blocked_until || null,
+      cloudflareLastError: data?.cloudflare_last_error || null,
+      cloudflareRatelimitRemaining:
+        typeof data?.cloudflare_ratelimit_remaining === 'number' ? data.cloudflare_ratelimit_remaining : null,
+      cloudflareRatelimitResetAt: data?.cloudflare_ratelimit_reset_at || null,
+      updatedAt: data?.updated_at || null,
+    };
+  } catch {
+    return {
+      tableReady: false,
+      autoEnabled: true,
+      cloudflareDailyBlockedUntil: null,
+      cloudflareLastError: null,
+      cloudflareRatelimitRemaining: null,
+      cloudflareRatelimitResetAt: null,
+      updatedAt: null,
+    };
+  }
+}
+
+async function enqueueSongArtworkJobIfNeeded(params: {
+  mainAdminClient: SupabaseClient;
+  targetProject: ManagedCatalogTarget;
+  song: Record<string, any>;
+  forceRegenerate?: boolean;
+}): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: Record<string, any> | null }> {
+  const { mainAdminClient, targetProject, song, forceRegenerate } = params;
+  const songId = String(song?.id || '').trim();
+  if (!songId) return { queued: false, skipped: true, reason: 'missing_song_id' };
+
+  const currentCover = String(song.artwork_url || song.cover_url || '').trim();
+  if (!forceRegenerate && hasValidRealCoverUrl(currentCover)) {
+    return { queued: false, skipped: true, reason: 'already_has_valid_cover' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload = {
+    target_project: targetProject,
+    song_id: songId,
+    song_title: String(song.title || 'Untitled').trim().slice(0, 200),
+    song_artist: String(song.artist || 'Unknown Artist').trim().slice(0, 200),
+    song_genre: String(song.genre || 'Music').trim().slice(0, 100),
+    file_name: String(song.file_name || '').trim().slice(0, 240),
+    status: 'pending',
+    attempts: 0,
+    next_retry_at: null,
+    error_message: null,
+    force_regenerate: Boolean(forceRegenerate),
+    updated_at: nowIso,
+  };
+
+  const { data: inserted, error } = await mainAdminClient
+    .from('ai_artwork_jobs')
+    .insert(payload)
+    .select('*')
+    .maybeSingle();
+
+  if (!error && inserted) {
+    return { queued: true, job: inserted };
+  }
+
+  // Unique active index conflict (23505) -> return existing active job safely
+  const code = String(error?.code || '').toUpperCase();
+  if (code === '23505' || String(error?.message || '').toLowerCase().includes('duplicate')) {
+    const { data: existing } = await mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*')
+      .eq('target_project', targetProject)
+      .eq('song_id', songId)
+      .in('status', ['pending', 'analyzing', 'generating', 'saving', 'retry_wait'])
+      .maybeSingle();
+    return { queued: false, skipped: true, reason: 'already_queued', job: existing || null };
+  }
+
+  return { queued: false, skipped: true, reason: error?.message || 'enqueue_error' };
+}
+
+async function processArtworkQueueBatch(params: {
+  mainAdminClient: SupabaseClient;
+  mainUserClient: SupabaseClient;
+  batchSize: number;
+  targetProjectFilter?: ManagedCatalogTarget | null;
+}): Promise<{
+  processed: number;
+  completed: number;
+  retryWait: number;
+  failed: number;
+  throttled: boolean;
+  blockedUntil: string | null;
+  reason?: string;
+}> {
+  const { mainAdminClient, mainUserClient, targetProjectFilter } = params;
+  const safeBatchSize = Math.min(Math.max(Math.floor(params.batchSize || 2), 1), 3);
+
+  const settings = await readArtworkSettings(mainAdminClient);
+  if (!settings.tableReady) {
+    return {
+      processed: 0,
+      completed: 0,
+      retryWait: 0,
+      failed: 0,
+      throttled: false,
+      blockedUntil: null,
+      reason: 'Artwork queue tables missing. Apply 005_ai_artwork_pipeline.sql first.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (settings.cloudflareDailyBlockedUntil && settings.cloudflareDailyBlockedUntil > nowIso) {
+    return {
+      processed: 0,
+      completed: 0,
+      retryWait: 0,
+      failed: 0,
+      throttled: true,
+      blockedUntil: settings.cloudflareDailyBlockedUntil,
+      reason: settings.cloudflareLastError || 'Cloudflare quota cooldown active.',
+    };
+  }
+
+  const cf = await resolveCloudflareConfig(mainAdminClient);
+  if (!cf.configured || !cf.accountId || !cf.apiToken) {
+    return {
+      processed: 0,
+      completed: 0,
+      retryWait: 0,
+      failed: 0,
+      throttled: false,
+      blockedUntil: null,
+      reason: 'CLOUDFLARE_NOT_CONFIGURED',
+    };
+  }
+
+  let candidateQuery = mainAdminClient
+    .from('ai_artwork_jobs')
+    .select('*')
+    .or(`status.eq.pending,and(status.eq.retry_wait,next_retry_at.is.null),and(status.eq.retry_wait,next_retry_at.lte.${nowIso})`)
+    .order('created_at', { ascending: true })
+    .limit(safeBatchSize * 2);
+
+  if (targetProjectFilter) {
+    candidateQuery = candidateQuery.eq('target_project', targetProjectFilter);
+  }
+
+  const { data: candidates, error: candErr } = await candidateQuery;
+  if (candErr) {
+    throw new Error(`Failed reading artwork job queue: ${candErr.message}`);
+  }
+
+  const queueCandidates = Array.isArray(candidates) ? candidates : [];
+  let processed = 0;
+  let completed = 0;
+  let retryWait = 0;
+  let failed = 0;
+  let throttled = false;
+  let blockedUntil: string | null = null;
+  let stopReason: string | undefined;
+
+  for (const cand of queueCandidates) {
+    if (processed >= safeBatchSize) break;
+
+    // Optimistic atomic claim so overlapping runs never double-process a job
+    const nextAttempts = (Number(cand.attempts) || 0) + 1;
+    const { data: claimed } = await mainAdminClient
+      .from('ai_artwork_jobs')
+      .update({
+        status: 'analyzing',
+        attempts: nextAttempts,
+        started_at: cand.started_at || new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        error_message: null,
+      })
+      .eq('id', cand.id)
+      .in('status', ['pending', 'retry_wait'])
+      .select('*')
+      .maybeSingle();
+
+    if (!claimed) continue;
+    processed += 1;
+
+    const project = claimed.target_project as ManagedCatalogTarget;
+    if (!isManagedCatalogTarget(project)) {
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({
+          status: 'failed',
+          error_message: `Unsupported target project "${claimed.target_project}".`,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id);
+      failed += 1;
+      continue;
+    }
+
+    const cfg = getTargetProjectConfig(project);
+    if (!cfg.isConfigured) {
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({
+          status: 'retry_wait',
+          next_retry_at: new Date(Date.now() + 300_000).toISOString(),
+          error_message: `Target catalog "${cfg.label}" server credentials not configured.`,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id);
+      retryWait += 1;
+      continue;
+    }
+
+    const targetClient = makeTargetClient(cfg);
+
+    try {
+      // 1. Re-fetch song row strictly from its target catalog (never cross-catalog)
+      const { data: songRow, error: songErr } = await targetClient
+        .from(cfg.tableName)
+        .select('*')
+        .eq('id', claimed.song_id)
+        .maybeSingle();
+
+      if (songErr) {
+        throw new Error(`Target catalog read error: ${songErr.message}`);
+      }
+      if (!songRow) {
+        await mainAdminClient
+          .from('ai_artwork_jobs')
+          .update({
+            status: 'failed',
+            error_message: 'Song record no longer exists in target catalog.',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', claimed.id);
+        failed += 1;
+        continue;
+      }
+
+      const currentCover = String(songRow.artwork_url || songRow.cover_url || '').trim();
+      if (!claimed.force_regenerate && hasValidRealCoverUrl(currentCover)) {
+        await mainAdminClient
+          .from('ai_artwork_jobs')
+          .update({
+            status: 'completed',
+            generated_cover_url: currentCover,
+            error_message: null,
+            completed_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', claimed.id);
+        completed += 1;
+        continue;
+      }
+
+      // 2. Analyze track identity & build original anime ninja prompt
+      const analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient);
+
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({
+          status: 'generating',
+          analyzed_genre: analysis.genre,
+          analyzed_mood: analysis.mood,
+          prompt_summary: analysis.promptSummary,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id);
+
+      // 3. Call Cloudflare Workers AI FLUX.1 schnell
+      const gen = await generateCoverWithCloudflareFlux({
+        accountId: cf.accountId,
+        apiToken: cf.apiToken,
+        prompt: analysis.prompt,
+        seed: analysis.numericSeed,
+      });
+
+      if (!gen.ok) {
+        if (gen.rateLimited || gen.dailyExhausted) {
+          const retryIso = gen.retryAfterIso || new Date(Date.now() + 120_000).toISOString();
+          await mainAdminClient
+            .from('ai_artwork_settings')
+            .upsert(
+              {
+                id: 'default',
+                cloudflare_daily_blocked_until: retryIso,
+                cloudflare_last_error: gen.error,
+                cloudflare_ratelimit_remaining: gen.remaining,
+                cloudflare_ratelimit_reset_at: retryIso,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'id' }
+            );
+
+          await mainAdminClient
+            .from('ai_artwork_jobs')
+            .update({
+              status: 'retry_wait',
+              attempts: Math.max(0, nextAttempts - 1),
+              next_retry_at: retryIso,
+              error_message: gen.error,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', claimed.id);
+
+          retryWait += 1;
+          throttled = true;
+          blockedUntil = retryIso;
+          stopReason = gen.error;
+          break;
+        }
+
+        const maxAttempts = Number(claimed.max_attempts) || 5;
+        if (nextAttempts < maxAttempts) {
+          const delaySec = Math.min(900, 15 * Math.pow(2, nextAttempts - 1));
+          const retryIso = new Date(Date.now() + delaySec * 1000).toISOString();
+          await mainAdminClient
+            .from('ai_artwork_jobs')
+            .update({
+              status: 'retry_wait',
+              next_retry_at: retryIso,
+              error_message: gen.error,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', claimed.id);
+          retryWait += 1;
+        } else {
+          await mainAdminClient
+            .from('ai_artwork_jobs')
+            .update({
+              status: 'failed',
+              error_message: gen.error,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', claimed.id);
+          failed += 1;
+        }
+        continue;
+      }
+
+      // Clear any stale cooldown and record remaining header count if available
+      await mainAdminClient
+        .from('ai_artwork_settings')
+        .upsert(
+          {
+            id: 'default',
+            cloudflare_daily_blocked_until: null,
+            cloudflare_last_error: null,
+            cloudflare_ratelimit_remaining: gen.remaining,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'id' }
+        );
+
+      // 4. Transition to 'saving': upload to target catalog's artwork bucket
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({ status: 'saving', updated_at: new Date().toISOString() })
+        .eq('id', claimed.id);
+
+      const safeId = String(claimed.song_id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+      const coverPath = `covers/ai_${safeId}_${Date.now()}.${gen.ext}`;
+
+      const { error: uploadErr } = await targetClient.storage
+        .from(cfg.artworkBucket)
+        .upload(coverPath, gen.bytes, {
+          contentType: gen.mimeType,
+          cacheControl: '31536000',
+          upsert: true,
+        });
+
+      if (uploadErr) {
+        throw new Error(`Target storage upload failed: ${uploadErr.message}`);
+      }
+
+      const { data: pubData } = targetClient.storage.from(cfg.artworkBucket).getPublicUrl(coverPath);
+      const trustedPublicUrl = String(pubData?.publicUrl || '').trim();
+      if (!trustedPublicUrl || !trustedPublicUrl.startsWith(cfg.url)) {
+        await targetClient.storage.from(cfg.artworkBucket).remove([coverPath]).catch(() => {});
+        throw new Error('Generated cover URL failed target project origin validation.');
+      }
+
+      // Final race guard: ensure song didn't receive a valid cover while generating
+      const { data: recheckedRow } = await targetClient
+        .from(cfg.tableName)
+        .select('id, cover_url, artwork_url')
+        .eq('id', claimed.song_id)
+        .maybeSingle();
+
+      const recheckedCover = String(recheckedRow?.artwork_url || recheckedRow?.cover_url || '').trim();
+      if (!claimed.force_regenerate && hasValidRealCoverUrl(recheckedCover)) {
+        await targetClient.storage.from(cfg.artworkBucket).remove([coverPath]).catch(() => {});
+        await mainAdminClient
+          .from('ai_artwork_jobs')
+          .update({
+            status: 'completed',
+            generated_cover_url: recheckedCover,
+            completed_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', claimed.id);
+        completed += 1;
+        continue;
+      }
+
+      const updatePayload: Record<string, unknown> = {
+        cover_url: trustedPublicUrl,
+        artwork_url: trustedPublicUrl,
+        updated_at: new Date().toISOString(),
+      };
+      const { error: dbUpdateErr } = await executeAdaptiveDbOp(updatePayload, (candPayload) =>
+        targetClient.from(cfg.tableName).update(candPayload).eq('id', claimed.song_id).select('id').maybeSingle()
+      );
+
+      if (dbUpdateErr) {
+        await targetClient.storage.from(cfg.artworkBucket).remove([coverPath]).catch(() => {});
+        throw new Error(`Song cover update failed: ${dbUpdateErr.message}`);
+      }
+
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({
+          status: 'completed',
+          generated_cover_path: coverPath,
+          generated_cover_url: trustedPublicUrl,
+          error_message: null,
+          completed_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id);
+
+      await writeAuditLogBestEffort(mainUserClient, 'ai_artwork_auto_saved', {
+        project,
+        song_id: claimed.song_id,
+        cover_path: coverPath,
+      });
+
+      completed += 1;
+    } catch (jobErr: any) {
+      const msg = sanitizeSecretMessage(jobErr, cf.apiToken, cf.accountId);
+      const maxAttempts = Number(claimed.max_attempts) || 5;
+      if (nextAttempts < maxAttempts) {
+        const delaySec = Math.min(900, 15 * Math.pow(2, nextAttempts - 1));
+        await mainAdminClient
+          .from('ai_artwork_jobs')
+          .update({
+            status: 'retry_wait',
+            next_retry_at: new Date(Date.now() + delaySec * 1000).toISOString(),
+            error_message: msg,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', claimed.id);
+        retryWait += 1;
+      } else {
+        await mainAdminClient
+          .from('ai_artwork_jobs')
+          .update({
+            status: 'failed',
+            error_message: msg,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', claimed.id);
+        failed += 1;
+      }
+    }
+  }
+
+  return {
+    processed,
+    completed,
+    retryWait,
+    failed,
+    throttled,
+    blockedUntil,
+    reason: stopReason,
+  };
 }
 
 Deno.serve(async (req: Request) => {
@@ -1160,76 +2283,232 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  // 1d. Server-side AI Cover Art Preview Generator (never writes to storage without explicit approval)
-  if (action === 'ai-generate-cover') {
-    const resolved = await resolveServerGeminiKey(auth.mainAdminClient);
-    if (!resolved.apiKey) {
+  // 1d. Cloudflare Workers AI Credentials & Connection Test (stored strictly server-side)
+  if (action === 'cloudflare-status') {
+    const [cf, settings] = await Promise.all([
+      resolveCloudflareConfig(auth.mainAdminClient),
+      readArtworkSettings(auth.mainAdminClient),
+    ]);
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        model: CLOUDFLARE_FLUX_MODEL,
+        configured: cf.configured,
+        source: cf.source,
+        hasDatabaseConfig: cf.hasDatabaseConfig,
+        hasEnvConfig: cf.hasEnvConfig,
+        accountIdHint: cf.accountIdHint,
+        tokenHint: cf.tokenHint,
+        updatedAt: cf.updatedAt,
+        secretsTableReady: cf.secretsTableReady,
+        queueTablesReady: settings.tableReady,
+        autoEnabled: settings.autoEnabled,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'cloudflare-save-config') {
+    const accountId = typeof body?.accountId === 'string' ? body.accountId.trim() : '';
+    const apiToken = typeof body?.apiToken === 'string' ? body.apiToken.trim() : '';
+
+    if (!accountId || accountId.length < 16 || /\s/.test(accountId)) {
+      return jsonResponse(
+        400,
+        { error: 'Please enter a valid Cloudflare Account ID (at least 16 characters, no spaces).', code: 'INVALID_CLOUDFLARE_CONFIG' },
+        corsHeaders
+      );
+    }
+    if (!apiToken || apiToken.length < 20 || /\s/.test(apiToken)) {
+      return jsonResponse(
+        400,
+        { error: 'Please enter a valid Cloudflare Workers AI API Token (at least 20 characters, no spaces).', code: 'INVALID_CLOUDFLARE_CONFIG' },
+        corsHeaders
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const accountHint = buildMaskedKeyHint(accountId);
+    const tokenHint = buildMaskedKeyHint(apiToken);
+
+    const { error: upsertErr } = await auth.mainAdminClient
+      .from('admin_server_secrets')
+      .upsert(
+        [
+          {
+            key_name: CF_ACCOUNT_KEY_NAME,
+            secret_value: accountId,
+            key_hint: accountHint,
+            updated_at: nowIso,
+            updated_by: auth.owner.userId,
+          },
+          {
+            key_name: CF_TOKEN_KEY_NAME,
+            secret_value: apiToken,
+            key_hint: tokenHint,
+            updated_at: nowIso,
+            updated_by: auth.owner.userId,
+          },
+        ],
+        { onConflict: 'key_name' }
+      );
+
+    if (upsertErr) {
+      const code = String(upsertErr.code || '').toUpperCase();
+      const msg = String(upsertErr.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('check') || msg.includes('does not exist')) {
+        return jsonResponse(
+          400,
+          {
+            error: 'Server artwork migration is missing or outdated. Run supabase/migrations/005_ai_artwork_pipeline.sql in JTEC Main SQL Editor first.',
+            code: 'SECRETS_TABLE_MISSING',
+          },
+          corsHeaders
+        );
+      }
+      return jsonResponse(
+        400,
+        { error: sanitizeSecretMessage(upsertErr.message, apiToken, accountId) },
+        corsHeaders
+      );
+    }
+
+    // Default automatic cover generation to ON once provider is configured, and clear old cooldown
+    await auth.mainAdminClient
+      .from('ai_artwork_settings')
+      .upsert(
+        {
+          id: 'default',
+          auto_enabled: true,
+          cloudflare_daily_blocked_until: null,
+          cloudflare_last_error: null,
+          updated_at: nowIso,
+          updated_by: auth.owner.userId,
+        },
+        { onConflict: 'id' }
+      )
+      .then(() => {}, () => {});
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_saved', {
+      account_hint: accountHint,
+      token_hint: tokenHint,
+    });
+
+    const [refreshed, settings] = await Promise.all([
+      resolveCloudflareConfig(auth.mainAdminClient),
+      readArtworkSettings(auth.mainAdminClient),
+    ]);
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        model: CLOUDFLARE_FLUX_MODEL,
+        configured: refreshed.configured,
+        source: refreshed.source,
+        hasDatabaseConfig: refreshed.hasDatabaseConfig,
+        hasEnvConfig: refreshed.hasEnvConfig,
+        accountIdHint: refreshed.accountIdHint,
+        tokenHint: refreshed.tokenHint,
+        updatedAt: refreshed.updatedAt,
+        secretsTableReady: refreshed.secretsTableReady,
+        queueTablesReady: settings.tableReady,
+        autoEnabled: settings.autoEnabled,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'cloudflare-remove-config') {
+    await auth.mainAdminClient
+      .from('admin_server_secrets')
+      .delete()
+      .in('key_name', [CF_ACCOUNT_KEY_NAME, CF_TOKEN_KEY_NAME]);
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_removed', {});
+    const [refreshed, settings] = await Promise.all([
+      resolveCloudflareConfig(auth.mainAdminClient),
+      readArtworkSettings(auth.mainAdminClient),
+    ]);
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        model: CLOUDFLARE_FLUX_MODEL,
+        configured: refreshed.configured,
+        source: refreshed.source,
+        hasDatabaseConfig: refreshed.hasDatabaseConfig,
+        hasEnvConfig: refreshed.hasEnvConfig,
+        accountIdHint: refreshed.accountIdHint,
+        tokenHint: refreshed.tokenHint,
+        updatedAt: refreshed.updatedAt,
+        secretsTableReady: refreshed.secretsTableReady,
+        queueTablesReady: settings.tableReady,
+        autoEnabled: settings.autoEnabled,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'cloudflare-test-connection') {
+    const cf = await resolveCloudflareConfig(auth.mainAdminClient);
+    if (!cf.configured || !cf.accountId || !cf.apiToken) {
       return jsonResponse(
         503,
         {
           ok: false,
-          code: 'GEMINI_NOT_CONFIGURED',
-          error: 'Gemini API is not configured. Configure a Gemini API key in Developer Options -> AI Music Manager -> Gemini API Settings before generating cover artwork.',
+          code: 'CLOUDFLARE_NOT_CONFIGURED',
+          error: 'Cloudflare Workers AI credentials are not configured yet.',
         },
         corsHeaders
       );
     }
 
-    const song = body?.song;
-    if (!song || typeof song !== 'object' || !String(song.title || '').trim()) {
-      return jsonResponse(400, { error: 'Song title and metadata are required to generate artwork.' }, corsHeaders);
-    }
-
-    const title = String(song.title || '').trim().slice(0, 120);
-    const artist = String(song.artist || 'Unknown Artist').trim().slice(0, 120);
-    const genre = String(song.genre || 'Music').trim().slice(0, 80);
-    const mood = String(song.mood || '').trim().slice(0, 80);
-    const styleNote = String(body?.stylePrompt || '').trim().slice(0, 240);
-    const variationSeed = String(body?.variationHint || Date.now()).slice(0, 40);
-
-    const artPrompt = [
-      `Design original square album cover artwork inspired by the song "${title}" by ${artist} in the ${genre} genre.`,
-      mood ? `Musical mood and atmosphere: ${mood}.` : '',
-      styleNote ? `Art direction note: ${styleNote}.` : '',
-      'Rich studio-grade lighting, cohesive color palette, modern editorial record sleeve aesthetic, purely visual composition with NO text, NO letters, NO artist name typography, NO logos, and NO watermarks.',
-      `Creative variation seed: ${variationSeed}.`,
-    ]
-      .filter(Boolean)
-      .join(' ');
-
+    const startedAt = Date.now();
     try {
-      const ai = createServerGeminiClient(resolved.apiKey);
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.1-flash-lite-image',
-        input: artPrompt,
-        response_format: {
-          type: 'image',
-          aspect_ratio: '1:1',
-        },
-        store: false,
-      });
+      const res = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cf.accountId)}/ai/models/search?search=flux-1-schnell`,
+        {
+          method: 'GET',
+          headers: { 'Authorization': `Bearer ${cf.apiToken}` },
+        }
+      );
+      const data = await res.json();
+      const latencyMs = Date.now() - startedAt;
 
-      const generated = extractGeneratedImageDataUrl(interaction);
-      if (!generated) {
+      if (!res.ok || data?.success === false) {
+        const errMsg = Array.isArray(data?.errors)
+          ? data.errors.map((e: any) => e?.message).filter(Boolean).join('; ')
+          : `Cloudflare API returned HTTP ${res.status}`;
         return jsonResponse(
           502,
-          { ok: false, code: 'GEMINI_EMPTY_IMAGE', error: 'Gemini returned no image output. Try regenerating.' },
+          {
+            ok: false,
+            code: 'CLOUDFLARE_REQUEST_FAILED',
+            error: `Cloudflare connection failed: ${sanitizeSecretMessage(errMsg, cf.apiToken, cf.accountId)}`,
+          },
           corsHeaders
         );
       }
 
-      await writeAuditLogBestEffort(auth.mainUserClient, 'ai_cover_generated', {
-        song_id: song.id || null,
-        title,
+      const models = Array.isArray(data?.result) ? data.result : [];
+      const foundFlux = models.some((m: any) => String(m?.name || '').includes('flux-1-schnell'));
+      await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_tested', {
+        ok: true,
+        found_flux: foundFlux,
+        latency_ms: latencyMs,
       });
 
       return jsonResponse(
         200,
         {
           ok: true,
-          model: 'gemini-3.1-flash-lite-image',
-          imageDataUrl: generated.dataUrl,
-          mimeType: generated.mimeType,
+          model: CLOUDFLARE_FLUX_MODEL,
+          modelAvailable: foundFlux,
+          source: cf.source,
+          accountIdHint: cf.accountIdHint,
+          tokenHint: cf.tokenHint,
+          latencyMs,
         },
         corsHeaders
       );
@@ -1238,12 +2517,345 @@ Deno.serve(async (req: Request) => {
         502,
         {
           ok: false,
-          code: 'GEMINI_REQUEST_FAILED',
-          error: `AI cover generation failed: ${sanitizeSecretMessage(err, resolved.apiKey)}`,
+          code: 'CLOUDFLARE_REQUEST_FAILED',
+          error: `Cloudflare connection error: ${sanitizeSecretMessage(err, cf.apiToken, cf.accountId)}`,
         },
         corsHeaders
       );
     }
+  }
+
+  // 1e. Automatic AI Artwork Queue Controls & Worker Actions
+  if (action === 'artwork-set-auto-enabled') {
+    const enabled = Boolean(body?.autoEnabled);
+    const nowIso = new Date().toISOString();
+    const { error } = await auth.mainAdminClient
+      .from('ai_artwork_settings')
+      .upsert(
+        {
+          id: 'default',
+          auto_enabled: enabled,
+          updated_at: nowIso,
+          updated_by: auth.owner.userId,
+        },
+        { onConflict: 'id' }
+      );
+
+    if (error) {
+      return jsonResponse(400, { error: error.message }, corsHeaders);
+    }
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'ai_artwork_auto_toggled', { auto_enabled: enabled });
+    return jsonResponse(200, { ok: true, autoEnabled: enabled }, corsHeaders);
+  }
+
+  if (action === 'artwork-queue-status') {
+    const [cf, settings] = await Promise.all([
+      resolveCloudflareConfig(auth.mainAdminClient),
+      readArtworkSettings(auth.mainAdminClient),
+    ]);
+
+    const limit = Math.min(Math.max(Number(body?.limit) || 25, 1), 100);
+    const offset = Math.max(Number(body?.offset) || 0, 0);
+    const statusFilter = typeof body?.statusFilter === 'string' && body.statusFilter.trim() ? body.statusFilter.trim() : null;
+    const catalogFilter = typeof body?.catalogFilter === 'string' && isManagedCatalogTarget(body.catalogFilter) ? body.catalogFilter : null;
+
+    if (!settings.tableReady) {
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          queueTablesReady: false,
+          autoEnabled: settings.autoEnabled,
+          cloudflareConfigured: cf.configured,
+          quota: {
+            blockedUntil: null,
+            lastError: null,
+            ratelimitRemaining: null,
+            ratelimitResetAt: null,
+          },
+          counts: {
+            pending: 0,
+            processing: 0,
+            retry_wait: 0,
+            completed: 0,
+            failed: 0,
+            total: 0,
+          },
+          jobs: [],
+          totalJobs: 0,
+        },
+        corsHeaders
+      );
+    }
+
+    const countStatus = async (statuses: string[]): Promise<number> => {
+      let q = auth.mainAdminClient
+        .from('ai_artwork_jobs')
+        .select('id', { count: 'exact', head: true })
+        .in('status', statuses);
+      if (catalogFilter) q = q.eq('target_project', catalogFilter);
+      const { count } = await q;
+      return Number(count) || 0;
+    };
+
+    let jobsQuery = auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (catalogFilter) jobsQuery = jobsQuery.eq('target_project', catalogFilter);
+    if (statusFilter === 'processing') {
+      jobsQuery = jobsQuery.in('status', ['analyzing', 'generating', 'saving']);
+    } else if (statusFilter && statusFilter !== 'all') {
+      jobsQuery = jobsQuery.eq('status', statusFilter);
+    }
+
+    const [pendingCount, processingCount, retryWaitCount, completedCount, failedCount, jobsRes] = await Promise.all([
+      countStatus(['pending']),
+      countStatus(['analyzing', 'generating', 'saving']),
+      countStatus(['retry_wait']),
+      countStatus(['completed']),
+      countStatus(['failed']),
+      jobsQuery,
+    ]);
+
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        queueTablesReady: true,
+        autoEnabled: settings.autoEnabled,
+        cloudflareConfigured: cf.configured,
+        quota: {
+          blockedUntil: settings.cloudflareDailyBlockedUntil,
+          lastError: settings.cloudflareLastError,
+          ratelimitRemaining: settings.cloudflareRatelimitRemaining,
+          ratelimitResetAt: settings.cloudflareRatelimitResetAt,
+        },
+        counts: {
+          pending: pendingCount,
+          processing: processingCount,
+          retry_wait: retryWaitCount,
+          completed: completedCount,
+          failed: failedCount,
+          total: pendingCount + processingCount + retryWaitCount + completedCount + failedCount,
+        },
+        jobs: jobsRes.data || [],
+        totalJobs: Number(jobsRes.count) || 0,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'scan-missing-covers') {
+    const settings = await readArtworkSettings(auth.mainAdminClient);
+    if (!settings.tableReady) {
+      return jsonResponse(
+        400,
+        {
+          error: 'Artwork queue tables missing on JTEC Main. Run supabase/migrations/005_ai_artwork_pipeline.sql first.',
+          code: 'QUEUE_TABLE_MISSING',
+        },
+        corsHeaders
+      );
+    }
+
+    const requestedTarget = body?.targetProject;
+    const targetsToScan: ManagedCatalogTarget[] =
+      requestedTarget === 'all' || !requestedTarget
+        ? ['love_chill', 'afrobeat', 'nasheed']
+        : isManagedCatalogTarget(requestedTarget)
+        ? [requestedTarget]
+        : [];
+
+    if (targetsToScan.length === 0) {
+      return jsonResponse(403, { error: 'Invalid or protected target project.', code: 'INVALID_PROJECT' }, corsHeaders);
+    }
+
+    const perCatalogSummary: Record<string, { scanned: number; missingCover: number; queued: number; alreadyQueued: number; error?: string }> = {};
+    let totalQueued = 0;
+    let totalMissing = 0;
+
+    for (const catalogKey of targetsToScan) {
+      const targetCfg = getTargetProjectConfig(catalogKey);
+      if (!targetCfg.isConfigured) {
+        perCatalogSummary[catalogKey] = {
+          scanned: 0,
+          missingCover: 0,
+          queued: 0,
+          alreadyQueued: 0,
+          error: `Server secrets missing for ${targetCfg.label}`,
+        };
+        continue;
+      }
+
+      try {
+        const targetClient = makeTargetClient(targetCfg);
+        const { rows } = await listAllSongs(targetClient, targetCfg.tableName);
+        let missing = 0;
+        let queued = 0;
+        let alreadyQueued = 0;
+
+        for (const row of rows) {
+          const cover = row?.artwork_url || row?.cover_url || '';
+          if (hasValidRealCoverUrl(cover)) continue;
+          missing += 1;
+          const res = await enqueueSongArtworkJobIfNeeded({
+            mainAdminClient: auth.mainAdminClient,
+            targetProject: catalogKey,
+            song: row,
+          });
+          if (res.queued) queued += 1;
+          else if (res.reason === 'already_queued') alreadyQueued += 1;
+        }
+
+        totalMissing += missing;
+        totalQueued += queued;
+        perCatalogSummary[catalogKey] = {
+          scanned: rows.length,
+          missingCover: missing,
+          queued,
+          alreadyQueued,
+        };
+      } catch (err: any) {
+        perCatalogSummary[catalogKey] = {
+          scanned: 0,
+          missingCover: 0,
+          queued: 0,
+          alreadyQueued: 0,
+          error: err?.message || 'Catalog scan failed.',
+        };
+      }
+    }
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'ai_artwork_catalog_scanned', {
+      targets: targetsToScan,
+      total_missing: totalMissing,
+      total_queued: totalQueued,
+    });
+
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        totalMissing,
+        totalQueued,
+        catalogs: perCatalogSummary,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'process-artwork-queue') {
+    const batchSize = Number(body?.batchSize) || 2;
+    const targetProjectFilter = isManagedCatalogTarget(body?.targetProject) ? body.targetProject : null;
+    try {
+      const result = await processArtworkQueueBatch({
+        mainAdminClient: auth.mainAdminClient,
+        mainUserClient: auth.mainUserClient,
+        batchSize,
+        targetProjectFilter,
+      });
+
+      if (result.reason === 'CLOUDFLARE_NOT_CONFIGURED') {
+        return jsonResponse(
+          503,
+          {
+            ok: false,
+            code: 'CLOUDFLARE_NOT_CONFIGURED',
+            error: 'Cloudflare Workers AI is not configured. Add Account ID & API Token first.',
+          },
+          corsHeaders
+        );
+      }
+
+      return jsonResponse(200, { ok: true, ...result }, corsHeaders);
+    } catch (err: any) {
+      return jsonResponse(500, { error: err?.message || 'Queue processing error.' }, corsHeaders);
+    }
+  }
+
+  if (action === 'artwork-retry-failed') {
+    const includeRetryWait = Boolean(body?.includeRetryWait ?? true);
+    const catalogFilter = isManagedCatalogTarget(body?.targetProject) ? body.targetProject : null;
+    const statuses = includeRetryWait ? ['failed', 'retry_wait'] : ['failed'];
+
+    let q = auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .update({
+        status: 'pending',
+        attempts: 0,
+        next_retry_at: null,
+        error_message: null,
+        updated_at: new Date().toISOString(),
+      })
+      .in('status', statuses);
+    if (catalogFilter) q = q.eq('target_project', catalogFilter);
+
+    const { data, error } = await q.select('id');
+    if (error) {
+      return jsonResponse(400, { error: error.message }, corsHeaders);
+    }
+
+    // Clear daily cooldown override only when admin explicitly retries
+    await auth.mainAdminClient
+      .from('ai_artwork_settings')
+      .upsert(
+        {
+          id: 'default',
+          cloudflare_daily_blocked_until: null,
+          cloudflare_last_error: null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+      .then(() => {}, () => {});
+
+    return jsonResponse(
+      200,
+      { ok: true, resetCount: Array.isArray(data) ? data.length : 0 },
+      corsHeaders
+    );
+  }
+
+  if (action === 'enqueue-artwork-job') {
+    const targetProject = body?.targetProject as ManagedCatalogTarget;
+    const songId = String(body?.songId || '').trim();
+    const forceRegenerate = Boolean(body?.forceRegenerate);
+    if (!isManagedCatalogTarget(targetProject) || !songId) {
+      return jsonResponse(400, { error: 'Valid targetProject and songId are required.' }, corsHeaders);
+    }
+
+    const targetCfg = getTargetProjectConfig(targetProject);
+    if (!targetCfg.isConfigured) {
+      return jsonResponse(
+        503,
+        { error: `Server credentials missing for ${targetCfg.label}.`, code: 'PROJECT_NOT_CONFIGURED' },
+        corsHeaders
+      );
+    }
+
+    const targetClient = makeTargetClient(targetCfg);
+    const { data: songRow, error: songErr } = await targetClient
+      .from(targetCfg.tableName)
+      .select('*')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (songErr || !songRow) {
+      return jsonResponse(404, { error: songErr?.message || 'Song not found in target catalog.' }, corsHeaders);
+    }
+
+    const res = await enqueueSongArtworkJobIfNeeded({
+      mainAdminClient: auth.mainAdminClient,
+      targetProject,
+      song: songRow,
+      forceRegenerate,
+    });
+
+    return jsonResponse(200, { ok: true, ...res }, corsHeaders);
   }
 
   // 2. Privileged recursive Storage Monitor stats across the 3 music projects
@@ -1353,15 +2965,24 @@ Deno.serve(async (req: Request) => {
 
   try {
     if (action === 'list-songs') {
-      const rows = await listAllSongs(targetClient, cfg.tableName);
-      const storageAudit = await measureBucketRecursive(targetClient, cfg.musicBucket);
+      const limit = typeof body?.limit === 'number' && body.limit > 0 ? body.limit : undefined;
+      const offset = typeof body?.offset === 'number' && body.offset >= 0 ? body.offset : 0;
+      const search = typeof body?.search === 'string' ? body.search : undefined;
+      const includeStorageAudit = body?.includeStorageAudit === true;
+
+      const listRes = await listAllSongs(targetClient, cfg.tableName, { limit, offset, search });
+      const storageAudit = includeStorageAudit
+        ? await measureBucketRecursive(targetClient, cfg.musicBucket)
+        : null;
+
       return jsonResponse(
         200,
         {
           ok: true,
-          rows,
-          storageAudioCount: storageAudit.error ? null : storageAudit.count,
-          storageAuditError: storageAudit.error || null,
+          rows: listRes.rows,
+          totalCount: listRes.totalCount,
+          storageAudioCount: storageAudit ? (storageAudit.error ? null : storageAudit.count) : null,
+          storageAuditError: storageAudit ? storageAudit.error || null : null,
         },
         corsHeaders
       );
@@ -1431,7 +3052,9 @@ Deno.serve(async (req: Request) => {
 
       const filePath = validateSafeObjectPath(String(song.storage_path || song.file_path || '').trim(), 'music');
       const audioUrl = String(song.public_url || song.audio_url || '').trim();
-      const coverUrl = String(song.artwork_url || song.cover_url || '').trim();
+      const rawCoverUrl = String(song.artwork_url || song.cover_url || '').trim();
+      // Never persist synthetic SVG placeholders as real artwork; leave empty so pipeline generates cover
+      const coverUrl = hasValidRealCoverUrl(rawCoverUrl) ? rawCoverUrl : '';
       const fileHash = String(song.file_hash || `sha256_${Date.now()}`).trim();
       const uploadedCoverPath = body?.uploadedCoverPath
         ? validateSafeObjectPath(String(body.uploadedCoverPath), 'artwork')
@@ -1494,7 +3117,36 @@ Deno.serve(async (req: Request) => {
         file_path: filePath,
       });
 
-      return jsonResponse(200, { ok: true, row: inserted }, corsHeaders);
+      // Automatically enqueue AI artwork job when uploaded track has no valid cover (never blocks upload)
+      let artworkJob: Record<string, any> | null = null;
+      if (inserted && !hasValidRealCoverUrl(coverUrl)) {
+        try {
+          const settings = await readArtworkSettings(auth.mainAdminClient);
+          if (settings.tableReady && settings.autoEnabled) {
+            const enq = await enqueueSongArtworkJobIfNeeded({
+              mainAdminClient: auth.mainAdminClient,
+              targetProject,
+              song: inserted,
+            });
+            artworkJob = enq.job || null;
+            const runtime = (globalThis as any).EdgeRuntime;
+            if (enq.queued && runtime && typeof runtime.waitUntil === 'function') {
+              runtime.waitUntil(
+                processArtworkQueueBatch({
+                  mainAdminClient: auth.mainAdminClient,
+                  mainUserClient: auth.mainUserClient,
+                  batchSize: 1,
+                  targetProjectFilter: targetProject,
+                }).catch(() => {})
+              );
+            }
+          }
+        } catch {
+          // Artwork automation failure must never block or fail music upload
+        }
+      }
+
+      return jsonResponse(200, { ok: true, row: inserted, artworkJob }, corsHeaders);
     }
 
     if (action === 'update-song') {

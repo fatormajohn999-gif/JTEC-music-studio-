@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { SupabaseClient } from '@supabase/supabase-js';
 import {
   Sparkles,
@@ -22,6 +22,13 @@ import {
   Radio,
   FileWarning,
   Globe,
+  Play,
+  RotateCcw,
+  Clock,
+  Cloud,
+  Power,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import {
   SupabaseService,
@@ -33,18 +40,29 @@ import {
   MusicAdminError,
   listProjectSongsAdmin,
   updateSongMetadataAdmin,
-  replaceSongCoverAdmin,
 } from '../../services/musicAdminApi';
 import {
+  CloudflareConfigStatus,
+  CloudflareConnectionTestResult,
   GeminiKeyStatus,
   GeminiConnectionTestResult,
+  ArtworkQueueStatusResponse,
   AiMetadataSuggestion,
+  getCloudflareConfigStatus,
+  saveCloudflareConfig,
+  removeCloudflareConfig,
+  testCloudflareConnection,
+  getArtworkQueueStatus,
+  setArtworkAutoEnabled,
+  scanMissingCoversForQueue,
+  processArtworkQueueBatch,
+  retryFailedArtworkJobs,
+  enqueueSongArtworkJob,
   getGeminiKeyStatus,
   saveGeminiKey,
   removeGeminiKey,
   testGeminiConnection,
   suggestSongMetadataWithAi,
-  generateSongCoverPreviewWithAi,
 } from '../../services/aiMusicManagerApi';
 import {
   scanCatalogDuplicates,
@@ -53,11 +71,11 @@ import {
   QualityAuditReport,
   QualityIssueCategory,
 } from '../../services/aiMusicDiagnostics';
+import { hasValidRealCoverUrl } from '../../services/artworkPipelineCore';
 import {
   MusicBrainzCandidate,
   searchMusicBrainzRecordings,
 } from '../../services/musicBrainz';
-import { resizeImageToJpegDataUrl } from '../../services/imageUtils';
 import { CloudSong } from '../../types/music';
 
 interface AiMusicManagerPanelProps {
@@ -66,20 +84,30 @@ interface AiMusicManagerPanelProps {
 }
 
 type AiManagerSubTab =
-  | 'cover_generator'
+  | 'artwork_pipeline'
   | 'metadata_assistant'
   | 'duplicate_scanner'
   | 'quality_checker'
-  | 'gemini_settings';
+  | 'provider_settings';
 
 type QualityFilterType = 'all_issues' | QualityIssueCategory | 'healthy';
+type JobFilterType = 'all' | 'pending' | 'processing' | 'retry_wait' | 'completed' | 'failed';
+
+const DIAGNOSTICS_PAGE_SIZE = 20;
+const QUEUE_PAGE_SIZE = 20;
+const PICKER_MAX_OPTIONS = 80;
 
 export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   adminClient,
   onUnauthorized,
 }) => {
-  const [subTab, setSubTab] = useState<AiManagerSubTab>('cover_generator');
+  const [subTab, setSubTab] = useState<AiManagerSubTab>('artwork_pipeline');
   const [activeCategory, setActiveCategory] = useState<CloudCategoryKey>('love_chill');
+
+  const isMountedRef = useRef(true);
+  const catalogAbortRef = useRef<AbortController | null>(null);
+  const auditAbortRef = useRef<AbortController | null>(null);
+  const workerRunningRef = useRef(false);
 
   // Catalog song state (strictly isolated per selected category)
   const [songs, setSongs] = useState<CloudSong[]>([]);
@@ -92,12 +120,33 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
-  // Server-side Gemini configuration status (raw keys NEVER stored on client)
+  // Cloudflare Workers AI (primary artwork generator) state
+  const [cfStatus, setCfStatus] = useState<CloudflareConfigStatus | null>(null);
+  const [isLoadingCfStatus, setIsLoadingCfStatus] = useState(false);
+  const [cfAccountInput, setCfAccountInput] = useState('');
+  const [cfTokenInput, setCfTokenInput] = useState('');
+  const [showCfToken, setShowCfToken] = useState(false);
+  const [isSavingCf, setIsSavingCf] = useState(false);
+  const [isTestingCf, setIsTestingCf] = useState(false);
+  const [isRemovingCf, setIsRemovingCf] = useState(false);
+  const [confirmRemoveCf, setConfirmRemoveCf] = useState(false);
+  const [cfTestResult, setCfTestResult] = useState<CloudflareConnectionTestResult | null>(null);
+
+  // Automatic Artwork Queue state
+  const [queueStatus, setQueueStatus] = useState<ArtworkQueueStatusResponse | null>(null);
+  const [isLoadingQueue, setIsLoadingQueue] = useState(false);
+  const [isTogglingAuto, setIsTogglingAuto] = useState(false);
+  const [isScanningCovers, setIsScanningCovers] = useState(false);
+  const [isProcessingQueue, setIsProcessingQueue] = useState(false);
+  const [isRetryingFailed, setIsRetryingFailed] = useState(false);
+  const [jobFilter, setJobFilter] = useState<JobFilterType>('all');
+  const [queuePage, setQueuePage] = useState(0);
+  const [forceSingleOverwrite, setForceSingleOverwrite] = useState(false);
+  const [isQueueingSingle, setIsQueueingSingle] = useState(false);
+
+  // Optional Gemini Text Settings state
   const [geminiStatus, setGeminiStatus] = useState<GeminiKeyStatus | null>(null);
   const [isLoadingGeminiStatus, setIsLoadingGeminiStatus] = useState(false);
-  const [geminiStatusError, setGeminiStatusError] = useState<string | null>(null);
-
-  // Gemini Settings form states
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showApiKeyInput, setShowApiKeyInput] = useState(false);
   const [isSavingKey, setIsSavingKey] = useState(false);
@@ -105,13 +154,6 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [isRemovingKey, setIsRemovingKey] = useState(false);
   const [confirmRemoveKey, setConfirmRemoveKey] = useState(false);
   const [testResult, setTestResult] = useState<GeminiConnectionTestResult | null>(null);
-
-  // AI Cover Generator states
-  const [coverStylePrompt, setCoverStylePrompt] = useState('');
-  const [isGeneratingCover, setIsGeneratingCover] = useState(false);
-  const [generatedCoverPreview, setGeneratedCoverPreview] = useState<string | null>(null);
-  const [confirmOverwriteExistingCover, setConfirmOverwriteExistingCover] = useState(false);
-  const [isSavingCover, setIsSavingCover] = useState(false);
 
   // AI Metadata Assistant & MusicBrainz states
   const [isAnalyzingMetadata, setIsAnalyzingMetadata] = useState(false);
@@ -131,15 +173,24 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [mbResults, setMbResults] = useState<MusicBrainzCandidate[]>([]);
   const [selectedMbMatch, setSelectedMbMatch] = useState<MusicBrainzCandidate | null>(null);
 
-  // Duplicate Scanner states
+  // Duplicate Scanner & Quality Checker paginated states
   const [duplicateReport, setDuplicateReport] = useState<DuplicateScanReport | null>(null);
-
-  // Quality Checker states
+  const [duplicatePage, setDuplicatePage] = useState(0);
   const [checkLiveAudioUrls, setCheckLiveAudioUrls] = useState(false);
   const [isAuditingQuality, setIsAuditingQuality] = useState(false);
   const [qualityProgress, setQualityProgress] = useState<{ done: number; total: number } | null>(null);
   const [qualityReport, setQualityReport] = useState<QualityAuditReport | null>(null);
   const [qualityFilter, setQualityFilter] = useState<QualityFilterType>('all_issues');
+  const [qualityPage, setQualityPage] = useState(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      catalogAbortRef.current?.abort();
+      auditAbortRef.current?.abort();
+    };
+  }, []);
 
   const activeCategoryMeta = useMemo(
     () => CLOUD_CATEGORIES.find((c) => c.key === activeCategory) || CLOUD_CATEGORIES[0],
@@ -153,19 +204,33 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
 
   const filteredPickerSongs = useMemo(() => {
     const q = songPickerSearch.trim().toLowerCase();
-    if (!q) return songs;
-    return songs.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        s.artist.toLowerCase().includes(q) ||
-        (s.genre || '').toLowerCase().includes(q) ||
-        (s.album || '').toLowerCase().includes(q) ||
-        s.file_name.toLowerCase().includes(q)
-    );
+    const list = !q
+      ? songs
+      : songs.filter(
+          (s) =>
+            s.title.toLowerCase().includes(q) ||
+            s.artist.toLowerCase().includes(q) ||
+            (s.genre || '').toLowerCase().includes(q) ||
+            (s.album || '').toLowerCase().includes(q) ||
+            s.file_name.toLowerCase().includes(q)
+        );
+    return list;
   }, [songs, songPickerSearch]);
+
+  const pickerDisplaySongs = useMemo(
+    () => filteredPickerSongs.slice(0, PICKER_MAX_OPTIONS),
+    [filteredPickerSongs]
+  );
+
+  const missingCoversInSelectedCatalog = useMemo(
+    () => songs.reduce((acc, s) => (hasValidRealCoverUrl(s.cover_url) ? acc : acc + 1), 0),
+    [songs]
+  );
 
   const handleFailure = useCallback(
     (err: unknown, fallback: string) => {
+      if (!isMountedRef.current) return;
+      if (err instanceof MusicAdminError && err.code === 'cancelled') return;
       if (err instanceof MusicAdminError && err.code === 'unauthorized') {
         onUnauthorized();
       }
@@ -174,34 +239,71 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     [onUnauthorized]
   );
 
-  const refreshGeminiStatus = useCallback(async () => {
+  const refreshProviderStatuses = useCallback(async () => {
+    setIsLoadingCfStatus(true);
     setIsLoadingGeminiStatus(true);
-    setGeminiStatusError(null);
     try {
-      const status = await getGeminiKeyStatus(adminClient);
-      setGeminiStatus(status);
-    } catch (err) {
-      if (err instanceof MusicAdminError && err.code === 'unauthorized') {
+      const [cfRes, gemRes] = await Promise.allSettled([
+        getCloudflareConfigStatus(adminClient),
+        getGeminiKeyStatus(adminClient),
+      ]);
+      if (!isMountedRef.current) return;
+      if (cfRes.status === 'fulfilled') setCfStatus(cfRes.value);
+      else if (cfRes.reason instanceof MusicAdminError && cfRes.reason.code === 'unauthorized') {
         onUnauthorized();
-      } else {
-        setGeminiStatusError(
-          sanitizeSecretText(
-            err instanceof Error ? err.message : 'Unable to check server Gemini configuration status.'
-          )
-        );
       }
+      if (gemRes.status === 'fulfilled') setGeminiStatus(gemRes.value);
     } finally {
-      setIsLoadingGeminiStatus(false);
+      if (isMountedRef.current) {
+        setIsLoadingCfStatus(false);
+        setIsLoadingGeminiStatus(false);
+      }
     }
   }, [adminClient, onUnauthorized]);
 
+  const refreshQueueStatus = useCallback(
+    async (silent = false) => {
+      if (!silent) setIsLoadingQueue(true);
+      try {
+        const res = await getArtworkQueueStatus(adminClient, {
+          limit: QUEUE_PAGE_SIZE,
+          offset: queuePage * QUEUE_PAGE_SIZE,
+          statusFilter: jobFilter,
+        });
+        if (isMountedRef.current) {
+          setQueueStatus(res);
+        }
+      } catch (err) {
+        if (!silent) {
+          handleFailure(err, 'Unable to load artwork job queue.');
+        }
+      } finally {
+        if (isMountedRef.current && !silent) {
+          setIsLoadingQueue(false);
+        }
+      }
+    },
+    [adminClient, handleFailure, jobFilter, queuePage]
+  );
+
   const loadCatalogSongs = useCallback(async () => {
+    catalogAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    catalogAbortRef.current = ctrl;
+
     setIsLoadingSongs(true);
     setCatalogError(null);
     setDuplicateReport(null);
     setQualityReport(null);
+    setDuplicatePage(0);
+    setQualityPage(0);
+
     try {
-      const res = await listProjectSongsAdmin(adminClient, activeCategory);
+      const res = await listProjectSongsAdmin(adminClient, activeCategory, {
+        includeStorageAudit: false,
+        signal: ctrl.signal,
+      });
+      if (!isMountedRef.current || ctrl.signal.aborted) return;
       setSongs(res.songs);
       if (res.songs.length > 0) {
         setSelectedSongId((prev) =>
@@ -211,6 +313,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         setSelectedSongId('');
       }
     } catch (err) {
+      if (!isMountedRef.current || (err instanceof MusicAdminError && err.code === 'cancelled')) {
+        return;
+      }
       if (err instanceof MusicAdminError && err.code === 'unauthorized') {
         onUnauthorized();
       }
@@ -224,22 +329,27 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         )
       );
     } finally {
-      setIsLoadingSongs(false);
+      if (isMountedRef.current && !ctrl.signal.aborted) {
+        setIsLoadingSongs(false);
+      }
     }
   }, [adminClient, activeCategory, activeCategoryMeta.title, onUnauthorized]);
 
   useEffect(() => {
-    refreshGeminiStatus();
-  }, [refreshGeminiStatus]);
+    refreshProviderStatuses();
+  }, [refreshProviderStatuses]);
+
+  useEffect(() => {
+    refreshQueueStatus(false);
+  }, [refreshQueueStatus]);
 
   useEffect(() => {
     loadCatalogSongs();
   }, [loadCatalogSongs]);
 
-  // Synchronize editor & generator state cleanly whenever selectedSong changes
+  // Synchronize editor state cleanly when selectedSong changes
   useEffect(() => {
-    setGeneratedCoverPreview(null);
-    setConfirmOverwriteExistingCover(false);
+    setForceSingleOverwrite(false);
     setAiSuggestion(null);
     setMbResults([]);
     setMbError(null);
@@ -264,7 +374,227 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     }
   }, [selectedSong]);
 
-  // --- Handlers: Gemini API Settings ---
+  // Gentle low-memory background worker tick when auto-generation is ON and ready jobs exist
+  useEffect(() => {
+    const autoOn = queueStatus?.autoEnabled ?? cfStatus?.autoEnabled ?? false;
+    const cfReady = queueStatus?.cloudflareConfigured ?? cfStatus?.configured ?? false;
+    const blockedUntil = queueStatus?.quota?.blockedUntil;
+    const isQuotaBlocked = Boolean(blockedUntil && Date.parse(blockedUntil) > Date.now());
+    const hasPendingWork = (queueStatus?.counts?.pending || 0) > 0;
+
+    if (!autoOn || !cfReady || isQuotaBlocked || !hasPendingWork) return;
+
+    const timer = setInterval(async () => {
+      if (!isMountedRef.current || workerRunningRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+      workerRunningRef.current = true;
+      try {
+        const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
+        if (isMountedRef.current) {
+          await refreshQueueStatus(true);
+          if (res.completed > 0) {
+            void loadCatalogSongs();
+          }
+        }
+      } catch {
+        // Silent background loop never crashes UI
+      } finally {
+        workerRunningRef.current = false;
+      }
+    }, 6500);
+
+    return () => clearInterval(timer);
+  }, [
+    adminClient,
+    cfStatus?.autoEnabled,
+    cfStatus?.configured,
+    loadCatalogSongs,
+    queueStatus?.autoEnabled,
+    queueStatus?.cloudflareConfigured,
+    queueStatus?.counts?.pending,
+    queueStatus?.quota?.blockedUntil,
+    refreshQueueStatus,
+  ]);
+
+  // --- Handlers: Cloudflare Workers AI Config ---
+  const handleSaveCloudflareConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBannerError(null);
+    setBannerSuccess(null);
+    setCfTestResult(null);
+    setIsSavingCf(true);
+    try {
+      const updated = await saveCloudflareConfig(adminClient, cfAccountInput, cfTokenInput);
+      setCfAccountInput('');
+      setCfTokenInput('');
+      setShowCfToken(false);
+      setCfStatus(updated);
+      setBannerSuccess('Cloudflare Workers AI credentials saved on server. Automatic cover generation is ON.');
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Could not save Cloudflare Workers AI credentials.');
+    } finally {
+      if (isMountedRef.current) setIsSavingCf(false);
+    }
+  };
+
+  const handleTestCloudflareConnection = async () => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setCfTestResult(null);
+    setIsTestingCf(true);
+    try {
+      const res = await testCloudflareConnection(adminClient);
+      setCfTestResult(res);
+      setBannerSuccess(`Cloudflare Workers AI connected (${res.model}, ${res.latencyMs} ms).`);
+      await refreshProviderStatuses();
+    } catch (err) {
+      handleFailure(err, 'Cloudflare Workers AI connection test failed.');
+    } finally {
+      if (isMountedRef.current) setIsTestingCf(false);
+    }
+  };
+
+  const handleRemoveCloudflareConfig = async () => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setCfTestResult(null);
+    setIsRemovingCf(true);
+    try {
+      const updated = await removeCloudflareConfig(adminClient);
+      setCfStatus(updated);
+      setConfirmRemoveCf(false);
+      setBannerSuccess('Stored Cloudflare Workers AI credentials removed from server.');
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Failed to remove Cloudflare credentials.');
+    } finally {
+      if (isMountedRef.current) setIsRemovingCf(false);
+    }
+  };
+
+  // --- Handlers: Automatic Artwork Queue ---
+  const handleToggleAutoGeneration = async () => {
+    const nextValue = !(queueStatus?.autoEnabled ?? cfStatus?.autoEnabled ?? true);
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsTogglingAuto(true);
+    try {
+      const res = await setArtworkAutoEnabled(adminClient, nextValue);
+      setBannerSuccess(
+        res.autoEnabled
+          ? 'Automatic Cover Generation turned ON for new uploads and background queue.'
+          : 'Automatic Cover Generation paused (OFF). Queued jobs remain safely saved.'
+      );
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Could not update automatic artwork toggle.');
+    } finally {
+      if (isMountedRef.current) setIsTogglingAuto(false);
+    }
+  };
+
+  const handleScanExistingSongs = async (scope: 'current' | 'all') => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsScanningCovers(true);
+    try {
+      const res = await scanMissingCoversForQueue(
+        adminClient,
+        scope === 'all' ? 'all' : activeCategory
+      );
+      setBannerSuccess(
+        res.totalQueued > 0
+          ? `Found ${res.totalMissing} track(s) missing real artwork and queued ${res.totalQueued} new job(s).`
+          : res.totalMissing > 0
+          ? `${res.totalMissing} track(s) missing artwork are already in the background queue.`
+          : 'All scanned songs already have valid cover artwork.'
+      );
+      setQueuePage(0);
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Failed to scan catalogs for missing covers.');
+    } finally {
+      if (isMountedRef.current) setIsScanningCovers(false);
+    }
+  };
+
+  const handleProcessQueueBatch = async () => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsProcessingQueue(true);
+    try {
+      const res = await processArtworkQueueBatch(adminClient, { batchSize: 2 });
+      if (res.throttled) {
+        setBannerError(
+          res.reason ||
+            `Cloudflare quota pause active until ${res.blockedUntil ? new Date(res.blockedUntil).toLocaleString() : 'reset'}.`
+        );
+      } else if (res.processed === 0) {
+        setBannerSuccess('No eligible artwork jobs waiting right now.');
+      } else {
+        setBannerSuccess(
+          `Processed ${res.processed} job(s): ${res.completed} completed, ${res.retryWait} waiting retry, ${res.failed} failed.`
+        );
+        if (res.completed > 0) {
+          void loadCatalogSongs();
+        }
+      }
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Queue batch run failed.');
+    } finally {
+      if (isMountedRef.current) setIsProcessingQueue(false);
+    }
+  };
+
+  const handleRetryFailedJobs = async () => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsRetryingFailed(true);
+    try {
+      const res = await retryFailedArtworkJobs(adminClient, { includeRetryWait: true });
+      setBannerSuccess(`Reset ${res.resetCount} failed / waiting job(s) back to Pending.`);
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Could not retry failed artwork jobs.');
+    } finally {
+      if (isMountedRef.current) setIsRetryingFailed(false);
+    }
+  };
+
+  const handleEnqueueSelectedSong = async () => {
+    if (!selectedSong) return;
+    const hasReal = hasValidRealCoverUrl(selectedSong.cover_url);
+    if (hasReal && !forceSingleOverwrite) {
+      setBannerError('This song already has a real cover. Check "Allow regenerating existing cover" to override explicitly.');
+      return;
+    }
+
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsQueueingSingle(true);
+    try {
+      const res = await enqueueSongArtworkJob(adminClient, {
+        targetProject: activeCategory,
+        songId: selectedSong.id,
+        forceRegenerate: hasReal && forceSingleOverwrite,
+      });
+      if (res.queued) {
+        setBannerSuccess(`Queued automatic ninja anime artwork generation for "${selectedSong.title}".`);
+      } else {
+        setBannerSuccess(`Track status: ${res.reason || 'Already queued or has cover'}.`);
+      }
+      await refreshQueueStatus(true);
+    } catch (err) {
+      handleFailure(err, 'Failed to queue song artwork job.');
+    } finally {
+      if (isMountedRef.current) setIsQueueingSingle(false);
+    }
+  };
+
+  // --- Handlers: Optional Gemini Settings ---
   const handleSaveGeminiKey = async (e: React.FormEvent) => {
     e.preventDefault();
     setBannerError(null);
@@ -276,11 +606,11 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       setApiKeyInput('');
       setShowApiKeyInput(false);
       setGeminiStatus(updated);
-      setBannerSuccess('Gemini API key saved securely on the server.');
+      setBannerSuccess('Gemini API key saved securely on the server for optional metadata enrichment.');
     } catch (err) {
       handleFailure(err, 'Could not save Gemini API key on server.');
     } finally {
-      setIsSavingKey(false);
+      if (isMountedRef.current) setIsSavingKey(false);
     }
   };
 
@@ -293,11 +623,11 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       const res = await testGeminiConnection(adminClient);
       setTestResult(res);
       setBannerSuccess(`Gemini API connected (${res.model}, ${res.latencyMs} ms).`);
-      await refreshGeminiStatus();
+      await refreshProviderStatuses();
     } catch (err) {
       handleFailure(err, 'Gemini API connection test failed.');
     } finally {
-      setIsTestingKey(false);
+      if (isMountedRef.current) setIsTestingKey(false);
     }
   };
 
@@ -314,56 +644,11 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     } catch (err) {
       handleFailure(err, 'Failed to remove Gemini API key.');
     } finally {
-      setIsRemovingKey(false);
+      if (isMountedRef.current) setIsRemovingKey(false);
     }
   };
 
-  // --- Handlers: AI Cover Generator ---
-  const handleGenerateCover = async () => {
-    if (!selectedSong) return;
-    setBannerError(null);
-    setBannerSuccess(null);
-    setIsGeneratingCover(true);
-    try {
-      const result = await generateSongCoverPreviewWithAi(adminClient, {
-        song: selectedSong,
-        stylePrompt: coverStylePrompt.trim(),
-        variationHint: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      });
-      setGeneratedCoverPreview(result.imageDataUrl);
-      setConfirmOverwriteExistingCover(false);
-    } catch (err) {
-      handleFailure(err, 'Could not generate cover artwork preview.');
-    } finally {
-      setIsGeneratingCover(false);
-    }
-  };
-
-  const handleApproveAndSaveCover = async () => {
-    if (!selectedSong || !generatedCoverPreview) return;
-    if (selectedSong.cover_url && !confirmOverwriteExistingCover) {
-      setBannerError('Confirm overwriting existing cover artwork before saving.');
-      return;
-    }
-
-    setBannerError(null);
-    setBannerSuccess(null);
-    setIsSavingCover(true);
-    try {
-      const normalizedJpeg = await resizeImageToJpegDataUrl(generatedCoverPreview, 900, 0.9);
-      await replaceSongCoverAdmin(adminClient, activeCategory, selectedSong, normalizedJpeg);
-      setBannerSuccess(`Saved approved artwork for "${selectedSong.title}" to ${activeCategoryMeta.title}.`);
-      setGeneratedCoverPreview(null);
-      setConfirmOverwriteExistingCover(false);
-      await loadCatalogSongs();
-    } catch (err) {
-      handleFailure(err, 'Failed to save generated cover artwork to Supabase.');
-    } finally {
-      setIsSavingCover(false);
-    }
-  };
-
-  // --- Handlers: MusicBrainz Lookup & AI Metadata Assistant ---
+  // --- Handlers: MusicBrainz & Gemini Text Metadata Assistant ---
   const handleMusicBrainzSearch = async () => {
     if (!selectedSong) return;
     setMbError(null);
@@ -377,14 +662,17 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         durationSeconds: selectedSong.duration,
         limit: 6,
       });
+      if (!isMountedRef.current) return;
       setMbResults(matches);
       if (matches.length === 0) {
         setMbError('No matching MusicBrainz recordings found for this query.');
       }
     } catch (err) {
-      setMbError(err instanceof Error ? err.message : 'MusicBrainz lookup failed.');
+      if (isMountedRef.current) {
+        setMbError(err instanceof Error ? err.message : 'MusicBrainz lookup failed.');
+      }
     } finally {
-      setIsSearchingMb(false);
+      if (isMountedRef.current) setIsSearchingMb(false);
     }
   };
 
@@ -410,6 +698,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         song: selectedSong,
         musicBrainzMatch: selectedMbMatch,
       });
+      if (!isMountedRef.current) return;
       setAiSuggestion(suggestion);
       setEditTitle(suggestion.title);
       setEditArtist(suggestion.artist);
@@ -419,7 +708,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     } catch (err) {
       handleFailure(err, 'AI metadata analysis failed.');
     } finally {
-      setIsAnalyzingMetadata(false);
+      if (isMountedRef.current) setIsAnalyzingMetadata(false);
     }
   };
 
@@ -448,7 +737,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     } catch (err) {
       handleFailure(err, 'Failed to save track metadata.');
     } finally {
-      setIsSavingMetadata(false);
+      if (isMountedRef.current) setIsSavingMetadata(false);
     }
   };
 
@@ -456,29 +745,48 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const handleRunDuplicateScan = () => {
     setBannerError(null);
     setBannerSuccess(null);
+    setDuplicatePage(0);
     const report = scanCatalogDuplicates(songs);
     setDuplicateReport(report);
   };
 
   const handleRunQualityAudit = async () => {
+    auditAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    auditAbortRef.current = ctrl;
+
     setBannerError(null);
     setBannerSuccess(null);
     setIsAuditingQuality(true);
+    setQualityPage(0);
     setQualityProgress(checkLiveAudioUrls ? { done: 0, total: songs.length } : null);
     try {
       const report = await auditCatalogQuality(songs, {
         checkAudioReachability: checkLiveAudioUrls,
-        concurrency: 4,
-        onProgress: (done, total) => setQualityProgress({ done, total }),
+        concurrency: 3,
+        signal: ctrl.signal,
+        onProgress: (done, total) => {
+          if (isMountedRef.current) setQualityProgress({ done, total });
+        },
       });
-      setQualityReport(report);
+      if (isMountedRef.current && !ctrl.signal.aborted) {
+        setQualityReport(report);
+      }
     } catch (err) {
       handleFailure(err, 'Catalog quality check encountered an error.');
     } finally {
-      setIsAuditingQuality(false);
-      setQualityProgress(null);
+      if (isMountedRef.current) {
+        setIsAuditingQuality(false);
+        setQualityProgress(null);
+      }
     }
   };
+
+  const paginatedDuplicateGroups = useMemo(() => {
+    if (!duplicateReport) return [];
+    const start = duplicatePage * DIAGNOSTICS_PAGE_SIZE;
+    return duplicateReport.groups.slice(start, start + DIAGNOSTICS_PAGE_SIZE);
+  }, [duplicateReport, duplicatePage]);
 
   const filteredQualityItems = useMemo(() => {
     if (!qualityReport) return [];
@@ -493,30 +801,17 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     );
   }, [qualityReport, qualityFilter]);
 
-  const isGeminiConfigured = Boolean(geminiStatus?.configured);
+  const paginatedQualityItems = useMemo(() => {
+    const start = qualityPage * DIAGNOSTICS_PAGE_SIZE;
+    return filteredQualityItems.slice(start, start + DIAGNOSTICS_PAGE_SIZE);
+  }, [filteredQualityItems, qualityPage]);
 
-  const renderGeminiUnconfiguredBanner = (featureName: string) => (
-    <div className="p-4 rounded-xl bg-amber-950/35 border border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-      <div className="flex items-start gap-3">
-        <KeyRound className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-        <div className="text-xs space-y-1">
-          <p className="font-semibold text-amber-100">
-            Gemini API not configured — {featureName} requires a server key
-          </p>
-          <p className="text-amber-200/80 leading-relaxed">
-            Configure your Gemini API key securely on the server under Gemini API Settings to enable AI generation. Duplicate Scanner, Quality Checker, and MusicBrainz remain available immediately.
-          </p>
-        </div>
-      </div>
-      <button
-        type="button"
-        onClick={() => setSubTab('gemini_settings')}
-        className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs shrink-0 cursor-pointer transition"
-      >
-        Open Gemini API Settings
-      </button>
-    </div>
-  );
+  const isCfConfigured = Boolean(cfStatus?.configured);
+  const isGeminiConfigured = Boolean(geminiStatus?.configured);
+  const autoEnabled = queueStatus?.autoEnabled ?? cfStatus?.autoEnabled ?? true;
+  const quotaBlockedUntil = queueStatus?.quota?.blockedUntil || null;
+  const isQuotaBlocked = Boolean(quotaBlockedUntil && Date.parse(quotaBlockedUntil) > Date.now());
+  const totalQueuePages = Math.max(1, Math.ceil((queueStatus?.totalJobs || 0) / QUEUE_PAGE_SIZE));
 
   const renderSongSelectorCard = () => (
     <div className="p-4 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3">
@@ -525,7 +820,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
           Selected Track ({activeCategoryMeta.title})
         </label>
         <span className="text-xs font-mono tabular-nums text-slate-400">
-          {filteredPickerSongs.length} / {songs.length} tracks
+          {filteredPickerSongs.length > PICKER_MAX_OPTIONS
+            ? `Showing ${PICKER_MAX_OPTIONS} of ${filteredPickerSongs.length} (refine search)`
+            : `${filteredPickerSongs.length} / ${songs.length} tracks`}
         </span>
       </div>
 
@@ -546,13 +843,13 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
             id="ai-song-select"
             value={selectedSong?.id || ''}
             onChange={(e) => setSelectedSongId(e.target.value)}
-            disabled={isLoadingSongs || filteredPickerSongs.length === 0}
+            disabled={isLoadingSongs || pickerDisplaySongs.length === 0}
             className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400 disabled:opacity-50"
           >
-            {filteredPickerSongs.length === 0 ? (
+            {pickerDisplaySongs.length === 0 ? (
               <option value="">No tracks available in {activeCategoryMeta.title}</option>
             ) : (
-              filteredPickerSongs.map((s) => (
+              pickerDisplaySongs.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.title} — {s.artist} ({s.genre || 'Music'})
                 </option>
@@ -572,8 +869,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
               Duration: {Math.floor((selectedSong.duration || 0) / 60)}:
               {String(Math.floor((selectedSong.duration || 0) % 60)).padStart(2, '0')}
             </span>
-            <span>
-              Cover: {selectedSong.cover_url ? 'Present' : 'Missing'}
+            <span className={hasValidRealCoverUrl(selectedSong.cover_url) ? 'text-emerald-300' : 'text-amber-300'}>
+              Cover: {hasValidRealCoverUrl(selectedSong.cover_url) ? 'Valid' : 'Missing'}
             </span>
           </div>
         </div>
@@ -590,9 +887,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
             <Sparkles className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base sm:text-lg font-bold text-white">AI Music Manager</h2>
+            <h2 className="text-base sm:text-lg font-bold text-white">AI Music Manager &amp; Automatic Artwork</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Cover generation, metadata enrichment, MusicBrainz matching, duplicate scanning, quality audits, and server-side Gemini settings.
+              Automatic original ninja anime cover generation via Cloudflare FLUX.1 schnell, persistent background queue, metadata enrichment, and catalog audits.
             </p>
           </div>
         </div>
@@ -600,33 +897,36 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <span
             className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 ${
-              isLoadingGeminiStatus
+              isLoadingCfStatus
                 ? 'bg-slate-950 border-slate-800 text-slate-400'
-                : isGeminiConfigured
+                : isCfConfigured
                 ? 'bg-emerald-950/50 border-emerald-500/30 text-emerald-300'
                 : 'bg-amber-950/40 border-amber-500/30 text-amber-200'
             }`}
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                isGeminiConfigured ? 'bg-emerald-400' : 'bg-amber-400'
+                isCfConfigured ? 'bg-emerald-400' : 'bg-amber-400'
               }`}
             />
-            {isLoadingGeminiStatus
-              ? 'Checking Gemini API...'
-              : isGeminiConfigured
-              ? `Gemini API Ready (${geminiStatus?.keyHint || 'Server'})`
-              : 'Gemini API Not Configured'}
+            {isLoadingCfStatus
+              ? 'Checking Cloudflare AI...'
+              : isCfConfigured
+              ? `Cloudflare FLUX.1 Ready (${cfStatus?.accountIdHint || 'Server'})`
+              : 'Cloudflare AI Not Configured'}
           </span>
 
           <button
             type="button"
-            onClick={loadCatalogSongs}
-            disabled={isLoadingSongs}
+            onClick={() => {
+              loadCatalogSongs();
+              refreshQueueStatus(false);
+            }}
+            disabled={isLoadingSongs || isLoadingQueue}
             className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer transition"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSongs ? 'animate-spin text-cyan-400' : ''}`} />
-            <span>Reload Catalog</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSongs || isLoadingQueue ? 'animate-spin text-cyan-400' : ''}`} />
+            <span>Reload</span>
           </button>
         </div>
       </div>
@@ -656,7 +956,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   cfg.isConfigured ? 'text-emerald-400' : 'text-amber-400'
                 }`}
               >
-                {cfg.isConfigured ? 'Ready' : 'Unset'}
+                {cfg.isConfigured ? 'Isolated' : 'Unset'}
               </span>
             </button>
           );
@@ -666,11 +966,11 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       {/* Sub-navigation tabs */}
       <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 pb-0.5">
         {[
-          { id: 'cover_generator' as const, label: 'AI Cover Generator', icon: ImageIcon },
+          { id: 'artwork_pipeline' as const, label: 'Auto Artwork Queue', icon: ImageIcon },
           { id: 'metadata_assistant' as const, label: 'AI Metadata & MusicBrainz', icon: Wand2 },
           { id: 'duplicate_scanner' as const, label: 'Duplicate Scanner', icon: CopyCheck },
           { id: 'quality_checker' as const, label: 'Music Quality Checker', icon: ShieldCheck },
-          { id: 'gemini_settings' as const, label: 'Gemini API Settings', icon: KeyRound },
+          { id: 'provider_settings' as const, label: 'AI Providers & API', icon: KeyRound },
         ].map((item) => {
           const Icon = item.icon;
           const active = subTab === item.id;
@@ -710,16 +1010,15 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         </div>
       )}
 
-      {(bannerError || catalogError || geminiStatusError) && (
+      {(bannerError || catalogError) && (
         <div className="p-3.5 rounded-xl bg-rose-950/45 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2.5">
           <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-          <span className="flex-1">{bannerError || catalogError || geminiStatusError}</span>
+          <span className="flex-1">{bannerError || catalogError}</span>
           <button
             type="button"
             onClick={() => {
               setBannerError(null);
               setCatalogError(null);
-              setGeminiStatusError(null);
             }}
             className="text-rose-300 hover:text-white px-1 cursor-pointer"
           >
@@ -729,155 +1028,340 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       )}
 
       {/* =========================================================================
-          TOOL 1: AI COVER GENERATOR
+          TOOL 1: AUTOMATIC AI ARTWORK PIPELINE & QUEUE
          ========================================================================= */}
-      {subTab === 'cover_generator' && (
+      {subTab === 'artwork_pipeline' && (
         <div className="space-y-4">
-          {!isLoadingGeminiStatus && !isGeminiConfigured && renderGeminiUnconfiguredBanner('AI Cover Generator')}
-          {renderSongSelectorCard()}
+          {!isLoadingCfStatus && !isCfConfigured && (
+            <div className="p-4 rounded-xl bg-amber-950/35 border border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <Cloud className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="text-xs space-y-1">
+                  <p className="font-semibold text-amber-100">
+                    Cloudflare Workers AI not configured yet
+                  </p>
+                  <p className="text-amber-200/80 leading-relaxed">
+                    Add your Cloudflare Account ID &amp; API Token under AI Providers &amp; API to enable free-tier FLUX.1 schnell automatic ninja anime cover generation (no Google billing required).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubTab('provider_settings')}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs shrink-0 cursor-pointer transition"
+              >
+                Configure Cloudflare AI
+              </button>
+            </div>
+          )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Controls & Prompt */}
-            <div className="lg:col-span-5 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-              <div>
-                <h3 className="text-sm font-bold text-white">Generate Original Cover Artwork</h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Generates a square artwork preview from track title, artist, and genre. Saved artwork is never overwritten without explicit approval.
+          {cfStatus && !cfStatus.queueTablesReady && (
+            <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/35 text-xs text-rose-200 space-y-1">
+              <p className="font-semibold">Artwork Queue Database Migration Needed</p>
+              <p>
+                Run <code className="font-mono text-rose-100">supabase/migrations/005_ai_artwork_pipeline.sql</code> on JTEC Main SQL Editor and redeploy <code className="font-mono text-rose-100">music-admin</code>.
+              </p>
+            </div>
+          )}
+
+          {isQuotaBlocked && (
+            <div className="p-4 rounded-xl bg-amber-950/45 border border-amber-500/40 text-xs text-amber-100 flex items-start gap-3">
+              <Clock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold">Cloudflare Rate / Daily Quota Cooldown Active</p>
+                <p className="text-amber-200/85">
+                  {queueStatus?.quota?.lastError || 'Workers AI limit reached.'} Waiting jobs are preserved safely in <span className="font-mono">retry_wait</span> and will resume automatically after{' '}
+                  <span className="font-mono font-semibold">{new Date(quotaBlockedUntil!).toLocaleString()}</span>.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Automation Master Switch & Scan Controls */}
+          <div className="p-4 sm:p-5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2.5">
+                  <h3 className="text-sm font-bold text-white">Automatic Cover Artwork Engine</h3>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
+                      autoEnabled
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-300 border border-slate-700'
+                    }`}
+                  >
+                    {autoEnabled ? 'AUTO ON' : 'AUTO OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Uploads missing real artwork are automatically analyzed, illustrated as original 1:1 ninja anime art via <span className="font-mono text-slate-300">@cf/black-forest-labs/flux-1-schnell</span>, saved to the song&apos;s own catalog bucket, and attached without overwriting existing covers.
                 </p>
               </div>
 
-              {selectedSong && (
-                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs space-y-1">
-                  <p className="text-slate-200 font-semibold truncate">{selectedSong.title}</p>
-                  <p className="text-slate-400 truncate">
-                    {selectedSong.artist} · {selectedSong.genre || 'Music'}
-                  </p>
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={handleToggleAutoGeneration}
+                disabled={isTogglingAuto}
+                className={`min-h-[42px] px-4 py-2 rounded-lg font-bold text-xs flex items-center gap-2 shrink-0 cursor-pointer transition ${
+                  autoEnabled
+                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                }`}
+              >
+                <Power className="w-4 h-4" />
+                <span>{isTogglingAuto ? 'Updating...' : autoEnabled ? 'Auto Generation: ON' : 'Auto Generation: OFF'}</span>
+              </button>
+            </div>
 
-              <div className="space-y-1.5">
-                <label htmlFor="cover-style-note" className="text-xs font-medium text-slate-300 block">
-                  Optional Visual Direction
-                </label>
-                <textarea
-                  id="cover-style-note"
-                  rows={3}
-                  value={coverStylePrompt}
-                  onChange={(e) => setCoverStylePrompt(e.target.value)}
-                  placeholder="Optional mood/palette notes (e.g. warm sunset vinyl texture, minimalist twilight ocean, vibrant neon Lagos night)..."
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                />
-              </div>
+            <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => handleScanExistingSongs('current')}
+                disabled={isScanningCovers}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+              >
+                <Search className={`w-3.5 h-3.5 ${isScanningCovers ? 'animate-spin' : ''}`} />
+                <span>
+                  Scan {activeCategoryMeta.title} ({missingCoversInSelectedCatalog} missing)
+                </span>
+              </button>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => handleScanExistingSongs('all')}
+                disabled={isScanningCovers}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Scan All Catalogs (Love &amp; Chill, Afrobeat, Nasheed)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleProcessQueueBatch}
+                disabled={isProcessingQueue || !isCfConfigured}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+              >
+                <Play className={`w-3.5 h-3.5 ${isProcessingQueue ? 'animate-pulse' : ''}`} />
+                <span>{isProcessingQueue ? 'Processing Batch...' : 'Run Queue Batch'}</span>
+              </button>
+
+              {((queueStatus?.counts?.failed || 0) + (queueStatus?.counts?.retry_wait || 0)) > 0 && (
                 <button
                   type="button"
-                  onClick={handleGenerateCover}
-                  disabled={!selectedSong || isGeneratingCover || isSavingCover}
-                  className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                  onClick={handleRetryFailedJobs}
+                  disabled={isRetryingFailed}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-semibold text-amber-200 flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
                 >
-                  <Sparkles className={`w-4 h-4 ${isGeneratingCover ? 'animate-spin' : ''}`} />
-                  <span>
-                    {isGeneratingCover
-                      ? 'Generating...'
-                      : generatedCoverPreview
-                      ? 'Regenerate Preview'
-                      : 'Generate Cover Preview'}
-                  </span>
+                  <RotateCcw className={`w-3.5 h-3.5 ${isRetryingFailed ? 'animate-spin' : ''}`} />
+                  <span>Retry Failed / Waiting</span>
                 </button>
-              </div>
-            </div>
-
-            {/* Side-by-side Preview & Explicit Approval */}
-            <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <span className="text-xs font-semibold text-slate-400 block">Current Artwork</span>
-                  <div className="aspect-square rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center">
-                    {selectedSong?.cover_url ? (
-                      <img
-                        src={selectedSong.cover_url}
-                        alt={selectedSong.title}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="text-center p-4 space-y-1.5">
-                        <ImageIcon className="w-8 h-8 text-slate-600 mx-auto" />
-                        <p className="text-xs text-slate-500">No saved cover</p>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <span className="text-xs font-semibold text-slate-400 block">Generated Preview</span>
-                  <div className="aspect-square rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center">
-                    {isGeneratingCover ? (
-                      <div className="text-center p-4 space-y-2">
-                        <RefreshCw className="w-7 h-7 text-cyan-400 animate-spin mx-auto" />
-                        <p className="text-xs text-slate-400">Creating cover artwork...</p>
-                      </div>
-                    ) : generatedCoverPreview ? (
-                      <img
-                        src={generatedCoverPreview}
-                        alt="AI generated cover preview"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="text-center p-4 space-y-1.5">
-                        <Sparkles className="w-8 h-8 text-slate-600 mx-auto" />
-                        <p className="text-xs text-slate-500">Preview appears here before saving</p>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {generatedCoverPreview && selectedSong && (
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                  {selectedSong.cover_url && (
-                    <label className="flex items-start gap-2.5 text-xs text-amber-200 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={confirmOverwriteExistingCover}
-                        onChange={(e) => setConfirmOverwriteExistingCover(e.target.checked)}
-                        className="mt-0.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-400"
-                      />
-                      <span>
-                        This song already has cover artwork. I approve overwriting the existing artwork in {activeCategoryMeta.title} storage.
-                      </span>
-                    </label>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={handleApproveAndSaveCover}
-                      disabled={
-                        isSavingCover ||
-                        (Boolean(selectedSong.cover_url) && !confirmOverwriteExistingCover)
-                      }
-                      className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                    >
-                      <Check className="w-4 h-4" />
-                      <span>{isSavingCover ? 'Saving to Bucket...' : 'Approve & Save Cover'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGeneratedCoverPreview(null);
-                        setConfirmOverwriteExistingCover(false);
-                      }}
-                      disabled={isSavingCover}
-                      className="min-h-[42px] px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-300 cursor-pointer"
-                    >
-                      Discard Preview
-                    </button>
-                  </div>
-                </div>
               )}
             </div>
+          </div>
+
+          {/* Live Job Queue Counts */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+              <span className="text-[11px] text-slate-400 block">Pending Jobs</span>
+              <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
+                {queueStatus?.counts?.pending ?? 0}
+              </strong>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+              <span className="text-[11px] text-slate-400 block">Currently Processing</span>
+              <strong className="text-lg font-bold text-sky-300 font-mono tabular-nums">
+                {queueStatus?.counts?.processing ?? 0}
+              </strong>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+              <span className="text-[11px] text-slate-400 block">Retry Wait / Quota</span>
+              <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
+                {queueStatus?.counts?.retry_wait ?? 0}
+              </strong>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+              <span className="text-[11px] text-slate-400 block">Completed Covers</span>
+              <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
+                {queueStatus?.counts?.completed ?? 0}
+              </strong>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+              <span className="text-[11px] text-slate-400 block">Failed Jobs</span>
+              <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
+                {queueStatus?.counts?.failed ?? 0}
+              </strong>
+            </div>
+          </div>
+
+          {/* Queue Filter & Paginated Table */}
+          <div className="p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: 'All Jobs' },
+                    { id: 'pending', label: 'Pending' },
+                    { id: 'processing', label: 'Processing' },
+                    { id: 'retry_wait', label: 'Retry Wait' },
+                    { id: 'completed', label: 'Completed' },
+                    { id: 'failed', label: 'Failed' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setJobFilter(f.id);
+                      setQueuePage(0);
+                    }}
+                    className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                      jobFilter === f.id
+                        ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              <span className="text-xs font-mono tabular-nums text-slate-400">
+                Page {queuePage + 1} / {totalQueuePages} ({queueStatus?.totalJobs ?? 0} total)
+              </span>
+            </div>
+
+            {!queueStatus || queueStatus.jobs.length === 0 ? (
+              <div className="p-8 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
+                <p className="font-semibold text-slate-200">No Artwork Jobs in This View</p>
+                <p>New music uploads without a cover enqueue automatically, or click &quot;Scan&quot; above to recover existing songs.</p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                {queueStatus.jobs.map((job) => {
+                  const statusTone =
+                    job.status === 'completed'
+                      ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
+                      : job.status === 'failed'
+                      ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
+                      : job.status === 'retry_wait'
+                      ? 'text-amber-200 bg-amber-500/15 border-amber-500/30'
+                      : job.status === 'pending'
+                      ? 'text-cyan-200 bg-cyan-500/15 border-cyan-500/30'
+                      : 'text-sky-200 bg-sky-500/15 border-sky-500/30';
+
+                  return (
+                    <div
+                      key={job.id}
+                      className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center">
+                          {job.generated_cover_url ? (
+                            <img
+                              src={job.generated_cover_url}
+                              alt={job.song_title || 'Cover'}
+                              loading="lazy"
+                              decoding="async"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <ImageIcon className="w-4 h-4 text-slate-600" />
+                          )}
+                        </div>
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="font-semibold text-white truncate">
+                            {job.song_title || 'Untitled'}{' '}
+                            <span className="font-normal text-slate-400">· {job.song_artist || 'Unknown'}</span>
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-400 truncate">
+                            Catalog: {job.target_project}
+                            {job.prompt_summary ? ` · ${job.prompt_summary}` : ''}
+                            {job.attempts > 0 ? ` · Attempt ${job.attempts}/${job.max_attempts}` : ''}
+                          </p>
+                          {job.error_message && (
+                            <p className="text-[11px] text-amber-300/90 truncate">{job.error_message}</p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        {job.next_retry_at && job.status === 'retry_wait' && (
+                          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                            Retry: {new Date(job.next_retry_at).toLocaleTimeString()}
+                          </span>
+                        )}
+                        <span className={`px-2 py-0.5 rounded border text-[11px] font-mono uppercase ${statusTone}`}>
+                          {job.status}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {totalQueuePages > 1 && (
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setQueuePage((p) => Math.max(0, p - 1))}
+                  disabled={queuePage === 0}
+                  className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueuePage((p) => Math.min(totalQueuePages - 1, p + 1))}
+                  disabled={queuePage >= totalQueuePages - 1}
+                  className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Optional Single-Track Explicit Enqueue / Regenerate Override */}
+          <div className="space-y-3">
+            {renderSongSelectorCard()}
+            {selectedSong && (
+              <div className="p-4 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <p className="font-semibold text-white">Single-Track Queue Override ({selectedSong.title})</p>
+                  <p className="text-slate-400">
+                    Existing valid artwork is protected automatically. Check override only if you explicitly want to replace this track&apos;s current cover.
+                  </p>
+                  {hasValidRealCoverUrl(selectedSong.cover_url) && (
+                    <label className="inline-flex items-center gap-2 text-amber-200 pt-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={forceSingleOverwrite}
+                        onChange={(e) => setForceSingleOverwrite(e.target.checked)}
+                        className="rounded border-slate-600 bg-slate-950 text-cyan-500"
+                      />
+                      <span>Allow regenerating and replacing existing cover for this song</span>
+                    </label>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleEnqueueSelectedSong}
+                  disabled={
+                    isQueueingSingle ||
+                    (hasValidRealCoverUrl(selectedSong.cover_url) && !forceSingleOverwrite)
+                  }
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{isQueueingSingle ? 'Queueing...' : 'Queue Selected Track'}</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -887,7 +1371,24 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
          ========================================================================= */}
       {subTab === 'metadata_assistant' && (
         <div className="space-y-4">
-          {!isLoadingGeminiStatus && !isGeminiConfigured && renderGeminiUnconfiguredBanner('AI Metadata Assistant')}
+          {!isLoadingGeminiStatus && !isGeminiConfigured && (
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div>
+                <p className="font-semibold text-slate-200">Gemini Text Assistant Optional</p>
+                <p className="text-slate-400 mt-0.5">
+                  MusicBrainz lookup and manual metadata saving work immediately. Add a Gemini API key only if you want optional AI title/mood suggestions.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubTab('provider_settings')}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 font-semibold shrink-0 cursor-pointer"
+              >
+                Open API Settings
+              </button>
+            </div>
+          )}
+
           {renderSongSelectorCard()}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -970,7 +1471,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                     type="text"
                     value={editMood}
                     onChange={(e) => setEditMood(e.target.value)}
-                    placeholder="e.g. Warm Acoustic, Upbeat Groove"
+                    placeholder="e.g. Warm Acoustic, Electric Groove"
                     className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-400"
                   />
                 </div>
@@ -1007,16 +1508,14 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
 
             {/* MusicBrainz Identification Panel */}
             <div className="lg:col-span-6 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Disc3 className="w-4 h-4 text-cyan-400" />
-                    <span>MusicBrainz Track Identification</span>
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Look up canonical recording metadata and release tags directly via MusicBrainz API.
-                  </p>
-                </div>
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Disc3 className="w-4 h-4 text-cyan-400" />
+                  <span>MusicBrainz Track Identification</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Look up canonical recording metadata and release tags directly via MusicBrainz API.
+                </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1113,7 +1612,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       )}
 
       {/* =========================================================================
-          TOOL 3: DUPLICATE SCANNER (SHA-256 + METADATA)
+          TOOL 3: INDEXED DUPLICATE SCANNER
          ========================================================================= */}
       {subTab === 'duplicate_scanner' && (
         <div className="space-y-4">
@@ -1121,7 +1620,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
             <div className="space-y-1">
               <h3 className="text-sm font-bold text-white">Catalog Duplicate Scanner ({activeCategoryMeta.title})</h3>
               <p className="text-xs text-slate-400">
-                Inspects SHA-256 file hashes, normalized track titles, artists, filenames, and file sizes. Read-only: never deletes tracks automatically.
+                Uses indexed SHA-256 hashes, inverted title-token matching, and exact filename+size buckets. Read-only: never deletes tracks automatically.
               </p>
             </div>
             <button
@@ -1174,7 +1673,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {duplicateReport.groups.map((group) => (
+                  {paginatedDuplicateGroups.map((group) => (
                     <div
                       key={group.id}
                       className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-3"
@@ -1226,6 +1725,36 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                       </div>
                     </div>
                   ))}
+
+                  {duplicateReport.groups.length > DIAGNOSTICS_PAGE_SIZE && (
+                    <div className="flex items-center justify-between pt-2 text-xs text-slate-400">
+                      <span className="font-mono">
+                        Page {duplicatePage + 1} / {Math.ceil(duplicateReport.groups.length / DIAGNOSTICS_PAGE_SIZE)}
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDuplicatePage((p) => Math.max(0, p - 1))}
+                          disabled={duplicatePage === 0}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          Prev
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDuplicatePage((p) =>
+                              Math.min(Math.ceil(duplicateReport.groups.length / DIAGNOSTICS_PAGE_SIZE) - 1, p + 1)
+                            )
+                          }
+                          disabled={(duplicatePage + 1) * DIAGNOSTICS_PAGE_SIZE >= duplicateReport.groups.length}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1234,7 +1763,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       )}
 
       {/* =========================================================================
-          TOOL 4: MUSIC QUALITY CHECKER
+          TOOL 4: PAGINATED MUSIC QUALITY CHECKER
          ========================================================================= */}
       {subTab === 'quality_checker' && (
         <div className="space-y-4">
@@ -1254,7 +1783,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   disabled={isAuditingQuality}
                   className="rounded border-slate-600 bg-slate-950 text-cyan-500"
                 />
-                <span>Probe live audio file URL reachability (HTTP HEAD/Range)</span>
+                <span>Probe live audio file URL reachability (HTTP HEAD/Range, concurrency 3)</span>
               </label>
             </div>
 
@@ -1310,31 +1839,48 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 </div>
               </div>
 
-              {/* Category Filter Strip */}
-              <div className="flex flex-wrap items-center gap-2">
-                {(
-                  [
-                    { id: 'all_issues', label: `All With Issues (${qualityReport.tracksWithIssuesCount})` },
-                    { id: 'missing_cover', label: `Missing Cover (${qualityReport.countsByCategory.missing_cover})` },
-                    { id: 'missing_metadata', label: `Missing Metadata (${qualityReport.countsByCategory.missing_metadata})` },
-                    { id: 'inaccessible_audio', label: `Inaccessible Audio (${qualityReport.countsByCategory.inaccessible_audio})` },
-                    { id: 'invalid_format', label: `Invalid Format (${qualityReport.countsByCategory.invalid_format})` },
-                    { id: 'healthy', label: `Healthy (${qualityReport.healthyTracks})` },
-                  ] as const
-                ).map((f) => (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      { id: 'all_issues', label: `All With Issues (${qualityReport.tracksWithIssuesCount})` },
+                      { id: 'missing_cover', label: `Missing Cover (${qualityReport.countsByCategory.missing_cover})` },
+                      { id: 'missing_metadata', label: `Missing Metadata (${qualityReport.countsByCategory.missing_metadata})` },
+                      { id: 'inaccessible_audio', label: `Inaccessible Audio (${qualityReport.countsByCategory.inaccessible_audio})` },
+                      { id: 'invalid_format', label: `Invalid Format (${qualityReport.countsByCategory.invalid_format})` },
+                      { id: 'healthy', label: `Healthy (${qualityReport.healthyTracks})` },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        setQualityFilter(f.id);
+                        setQualityPage(0);
+                      }}
+                      className={`min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                        qualityFilter === f.id
+                          ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                {qualityReport.countsByCategory.missing_cover > 0 && (
                   <button
-                    key={f.id}
                     type="button"
-                    onClick={() => setQualityFilter(f.id)}
-                    className={`min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
-                      qualityFilter === f.id
-                        ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
+                    onClick={() => {
+                      void handleScanExistingSongs('current');
+                      setSubTab('artwork_pipeline');
+                    }}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer"
                   >
-                    {f.label}
+                    Queue Missing Covers Automatically
                   </button>
-                ))}
+                )}
               </div>
 
               {filteredQualityItems.length === 0 ? (
@@ -1344,7 +1890,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {filteredQualityItems.map((entry) => (
+                  {paginatedQualityItems.map((entry) => (
                     <div
                       key={entry.song.id}
                       className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3"
@@ -1387,19 +1933,39 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                         >
                           Edit Metadata
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedSongId(entry.song.id);
-                            setSubTab('cover_generator');
-                          }}
-                          className="min-h-[34px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
-                        >
-                          Generate Cover
-                        </button>
                       </div>
                     </div>
                   ))}
+
+                  {filteredQualityItems.length > DIAGNOSTICS_PAGE_SIZE && (
+                    <div className="flex items-center justify-between pt-2 text-xs text-slate-400">
+                      <span className="font-mono">
+                        Page {qualityPage + 1} / {Math.ceil(filteredQualityItems.length / DIAGNOSTICS_PAGE_SIZE)} ({filteredQualityItems.length} tracks)
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setQualityPage((p) => Math.max(0, p - 1))}
+                          disabled={qualityPage === 0}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          Prev
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQualityPage((p) =>
+                              Math.min(Math.ceil(filteredQualityItems.length / DIAGNOSTICS_PAGE_SIZE) - 1, p + 1)
+                            )
+                          }
+                          disabled={(qualityPage + 1) * DIAGNOSTICS_PAGE_SIZE >= filteredQualityItems.length}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1408,169 +1974,318 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       )}
 
       {/* =========================================================================
-          TOOL 5: GEMINI API SETTINGS (STRICTLY SERVER-SIDE)
+          TOOL 5: AI PROVIDERS & SERVER API SETTINGS (CLOUDFLARE + OPTIONAL GEMINI)
          ========================================================================= */}
-      {subTab === 'gemini_settings' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-            <div className="flex items-start justify-between gap-3">
+      {subTab === 'provider_settings' && (
+        <div className="space-y-6">
+          {/* Primary Artwork Provider: Cloudflare Workers AI */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Lock className="w-4 h-4 text-cyan-400" />
-                  <span>Server-Side Gemini API Configuration</span>
+                  <Cloud className="w-4 h-4 text-cyan-400" />
+                  <span>Cloudflare Workers AI — Cover Generation (@cf/black-forest-labs/flux-1-schnell)</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Enter a Gemini API key when ready. The key is transmitted over HTTPS with your verified AAL2 owner session and stored strictly server-side inside JTEC Main. It is never stored in browser storage, APK bundles, logs, or commits.
+                  Primary square cover generator using Cloudflare&apos;s free Neurons tier (no Google billing required). Credentials are saved strictly server-side inside <code className="font-mono text-slate-300">jtec_main</code> Edge Functions / <code className="font-mono text-slate-300">admin_server_secrets</code>.
                 </p>
               </div>
-            </div>
 
-            {geminiStatus && !geminiStatus.secretsTableReady && (
-              <div className="p-3.5 rounded-lg bg-amber-950/40 border border-amber-500/35 text-xs text-amber-200 space-y-1">
-                <p className="font-semibold">Database Setup Required Before Saving Key</p>
-                <p className="text-amber-200/85">
-                  Run <code className="font-mono text-amber-100">supabase/migrations/004_ai_music_manager_secrets.sql</code> in the JTEC Main Supabase SQL Editor and redeploy <code className="font-mono text-amber-100">music-admin</code>.
-                </p>
-              </div>
-            )}
+              {cfStatus && (!cfStatus.secretsTableReady || !cfStatus.queueTablesReady) && (
+                <div className="p-3.5 rounded-lg bg-amber-950/40 border border-amber-500/35 text-xs text-amber-200 space-y-1">
+                  <p className="font-semibold">Database Migration Required Before Saving</p>
+                  <p className="text-amber-200/85">
+                    Run <code className="font-mono text-amber-100">supabase/migrations/005_ai_artwork_pipeline.sql</code> in JTEC Main SQL Editor and redeploy <code className="font-mono text-amber-100">music-admin</code>.
+                  </p>
+                </div>
+              )}
 
-            <form onSubmit={handleSaveGeminiKey} className="space-y-3">
-              <div className="space-y-1.5">
-                <label htmlFor="gemini-api-key-input" className="text-xs font-medium text-slate-300 block">
-                  Gemini API Key
-                </label>
-                <div className="relative flex items-center">
+              <form onSubmit={handleSaveCloudflareConfig} className="space-y-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="cf-account-id-input" className="text-xs font-medium text-slate-300 block">
+                    CLOUDFLARE_ACCOUNT_ID
+                  </label>
                   <input
-                    id="gemini-api-key-input"
-                    type={showApiKeyInput ? 'text' : 'password'}
-                    value={apiKeyInput}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    id="cf-account-id-input"
+                    type="text"
+                    value={cfAccountInput}
+                    onChange={(e) => setCfAccountInput(e.target.value)}
                     placeholder={
-                      geminiStatus?.hasDatabaseKey
-                        ? `Enter new key to replace (${geminiStatus.keyHint || 'saved'})`
-                        : 'Paste Gemini API key (stored server-side only)...'
+                      cfStatus?.accountIdHint
+                        ? `Enter Account ID to replace (${cfStatus.accountIdHint})`
+                        : 'Paste Cloudflare Account ID (32-char hex)...'
                     }
                     autoComplete="off"
                     spellCheck={false}
-                    className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                   />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="cf-api-token-input" className="text-xs font-medium text-slate-300 block">
+                    CLOUDFLARE_API_TOKEN
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      id="cf-api-token-input"
+                      type={showCfToken ? 'text' : 'password'}
+                      value={cfTokenInput}
+                      onChange={(e) => setCfTokenInput(e.target.value)}
+                      placeholder={
+                        cfStatus?.tokenHint
+                          ? `Enter API Token to replace (${cfStatus.tokenHint})`
+                          : 'Paste Workers AI API Token...'
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCfToken((v) => !v)}
+                      className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                      aria-label={showCfToken ? 'Hide token' : 'Show token'}
+                    >
+                      {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={!cfAccountInput.trim() || !cfTokenInput.trim() || isSavingCf || isTestingCf || isRemovingCf}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>{isSavingCf ? 'Saving...' : 'Save Cloudflare Config'}</span>
+                  </button>
+
                   <button
                     type="button"
-                    onClick={() => setShowApiKeyInput((v) => !v)}
-                    className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
-                    aria-label={showApiKeyInput ? 'Hide API key' : 'Show API key'}
+                    onClick={handleTestCloudflareConnection}
+                    disabled={isTestingCf || isSavingCf || isRemovingCf}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
                   >
-                    {showApiKeyInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    <Radio className={`w-4 h-4 text-cyan-400 ${isTestingCf ? 'animate-pulse' : ''}`} />
+                    <span>{isTestingCf ? 'Testing...' : 'Test Connection'}</span>
                   </button>
+
+                  {cfStatus?.hasDatabaseConfig && !confirmRemoveCf && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemoveCf(true)}
+                      disabled={isRemovingCf || isSavingCf}
+                      className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove</span>
+                    </button>
+                  )}
+
+                  {confirmRemoveCf && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRemoveCloudflareConfig}
+                        disabled={isRemovingCf}
+                        className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
+                      >
+                        {isRemovingCf ? 'Removing...' : 'Confirm Remove'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveCf(false)}
+                        className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </form>
+
+              {cfTestResult && (
+                <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200 space-y-1">
+                  <p className="font-semibold text-emerald-300">Cloudflare Connection Succeeded</p>
+                  <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums">
+                    Model: {cfTestResult.model} · Available: {cfTestResult.modelAvailable ? 'Yes' : 'Verified Token'} · Latency: {cfTestResult.latencyMs} ms
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-5 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-white">Cloudflare Server Status</h4>
+                <button
+                  type="button"
+                  onClick={refreshProviderStatuses}
+                  disabled={isLoadingCfStatus}
+                  className="text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCfStatus ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Status</span>
+                  <span className={isCfConfigured ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
+                    {isCfConfigured ? 'Configured' : 'Not Configured'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Model</span>
+                  <span className="font-mono text-slate-200">@cf/black-forest-labs/flux-1-schnell</span>
+                </div>
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Source</span>
+                  <span className="font-mono text-slate-200">{cfStatus?.source || 'none'}</span>
+                </div>
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Account / Token</span>
+                  <span className="font-mono text-slate-200">
+                    {cfStatus?.accountIdHint || 'None'} / {cfStatus?.tokenHint || 'None'}
+                  </span>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="submit"
-                  disabled={!apiKeyInput.trim() || isSavingKey || isTestingKey || isRemovingKey}
-                  className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{isSavingKey ? 'Saving...' : 'Save Key'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleTestGeminiConnection}
-                  disabled={isTestingKey || isSavingKey || isRemovingKey}
-                  className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                >
-                  <Radio className={`w-4 h-4 text-cyan-400 ${isTestingKey ? 'animate-pulse' : ''}`} />
-                  <span>{isTestingKey ? 'Testing Connection...' : 'Test Connection'}</span>
-                </button>
-
-                {geminiStatus?.hasDatabaseKey && !confirmRemoveKey && (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmRemoveKey(true)}
-                    disabled={isRemovingKey || isSavingKey}
-                    className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Remove Key</span>
-                  </button>
-                )}
-
-                {confirmRemoveKey && (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleRemoveGeminiKey}
-                      disabled={isRemovingKey}
-                      className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
-                    >
-                      {isRemovingKey ? 'Removing...' : 'Confirm Remove'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRemoveKey(false)}
-                      className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
+              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400 space-y-1.5 leading-relaxed">
+                <p className="font-semibold text-slate-200">Security Isolation</p>
+                <p>• Stored only in <code className="text-slate-300">public.admin_server_secrets</code> / Edge Function secrets (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`).</p>
+                <p>• Never exposed in frontend code, Vite env vars, browser storage, logs, or Android APKs.</p>
               </div>
-            </form>
-
-            {testResult && (
-              <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200 space-y-1">
-                <p className="font-semibold text-emerald-300">Connection Test Succeeded</p>
-                <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums">
-                  Model: {testResult.model} · Source: {testResult.source} · Latency: {testResult.latencyMs} ms
-                </p>
-              </div>
-            )}
+            </div>
           </div>
 
-          <div className="lg:col-span-5 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
-              <h4 className="font-bold text-white">Server Key Status</h4>
-              <button
-                type="button"
-                onClick={refreshGeminiStatus}
-                disabled={isLoadingGeminiStatus}
-                className="text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingGeminiStatus ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
-              </button>
+          {/* Optional Gemini Text Analysis Settings */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-cyan-400" />
+                  <span>Gemini API Settings (Optional Text Metadata &amp; Mood Analysis)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Used strictly for text metadata cleanup and optional mood enrichment during song analysis. Cover generation uses Cloudflare FLUX.1 schnell and never requires Gemini or Google billing.
+                </p>
+              </div>
+
+              <form onSubmit={handleSaveGeminiKey} className="space-y-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="gemini-api-key-input" className="text-xs font-medium text-slate-300 block">
+                    Gemini API Key (Optional)
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      id="gemini-api-key-input"
+                      type={showApiKeyInput ? 'text' : 'password'}
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder={
+                        geminiStatus?.hasDatabaseKey
+                          ? `Enter new key to replace (${geminiStatus.keyHint || 'saved'})`
+                          : 'Paste optional Gemini API key (server-side only)...'
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKeyInput((v) => !v)}
+                      className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                      aria-label={showApiKeyInput ? 'Hide API key' : 'Show API key'}
+                    >
+                      {showApiKeyInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={!apiKeyInput.trim() || isSavingKey || isTestingKey || isRemovingKey}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>{isSavingKey ? 'Saving...' : 'Save Gemini Key'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleTestGeminiConnection}
+                    disabled={isTestingKey || isSavingKey || isRemovingKey}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                  >
+                    <Radio className={`w-4 h-4 text-cyan-400 ${isTestingKey ? 'animate-pulse' : ''}`} />
+                    <span>{isTestingKey ? 'Testing Connection...' : 'Test Gemini'}</span>
+                  </button>
+
+                  {geminiStatus?.hasDatabaseKey && !confirmRemoveKey && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemoveKey(true)}
+                      disabled={isRemovingKey || isSavingKey}
+                      className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove Key</span>
+                    </button>
+                  )}
+
+                  {confirmRemoveKey && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRemoveGeminiKey}
+                        disabled={isRemovingKey}
+                        className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
+                      >
+                        {isRemovingKey ? 'Removing...' : 'Confirm Remove'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveKey(false)}
+                        className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </form>
+
+              {testResult && (
+                <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200 space-y-1">
+                  <p className="font-semibold text-emerald-300">Gemini Connection Test Succeeded</p>
+                  <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums">
+                    Model: {testResult.model} · Source: {testResult.source} · Latency: {testResult.latencyMs} ms
+                  </p>
+                </div>
+              )}
             </div>
 
-            <div className="space-y-2 pt-1 border-t border-slate-800">
-              <div className="flex items-center justify-between py-1">
-                <span className="text-slate-400">Status</span>
-                <span className={isGeminiConfigured ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
-                  {isGeminiConfigured ? 'Configured' : 'Not Configured'}
-                </span>
+            <div className="lg:col-span-5 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs">
+              <h4 className="font-bold text-white">Gemini Text Server Status</h4>
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Status</span>
+                  <span className={isGeminiConfigured ? 'text-emerald-300 font-semibold' : 'text-slate-300 font-semibold'}>
+                    {isGeminiConfigured ? 'Configured' : 'Optional (Not Set)'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Source</span>
+                  <span className="font-mono text-slate-200">{geminiStatus?.source || 'none'}</span>
+                </div>
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-slate-400">Masked Hint</span>
+                  <span className="font-mono text-slate-200">{geminiStatus?.keyHint || 'None'}</span>
+                </div>
               </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-slate-400">Server Source</span>
-                <span className="font-mono text-slate-200">{geminiStatus?.source || 'none'}</span>
-              </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-slate-400">Masked Hint</span>
-                <span className="font-mono text-slate-200">{geminiStatus?.keyHint || 'None'}</span>
-              </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-slate-400">Last Updated</span>
-                <span className="font-mono text-slate-300 tabular-nums">
-                  {geminiStatus?.updatedAt ? new Date(geminiStatus.updatedAt).toLocaleString() : 'Never'}
-                </span>
-              </div>
-            </div>
-
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400 space-y-1.5 leading-relaxed">
-              <p className="font-semibold text-slate-200">Security Isolation</p>
-              <p>• Stored in `public.admin_server_secrets` with RLS blocking all client roles (`anon` and `authenticated`).</p>
-              <p>• Readable solely by `service_role` inside the AAL2-protected `music-admin` Edge Function.</p>
-              <p>• Raw keys are never returned after saving and never bundled in frontend builds or Android APKs.</p>
             </div>
           </div>
         </div>

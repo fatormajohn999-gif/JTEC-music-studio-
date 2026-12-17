@@ -1,15 +1,16 @@
 // ==============================================================================
-// JTEC MUSIC — SERVER-BACKED AI MUSIC MANAGER & GEMINI SETTINGS CLIENT API
+// JTEC MUSIC — SERVER-BACKED AI MUSIC MANAGER, CLOUDFLARE FLUX & ARTWORK QUEUE API
 // ==============================================================================
-// All Gemini API keys and Gemini SDK calls live strictly server-side inside
-// the privileged AAL2 `music-admin` Edge Function (`jtec_main`).
-// Never stores, caches, or logs raw API keys on the client.
+// All provider secrets (Cloudflare Account ID, Cloudflare API Token, and optional
+// Gemini API Key) are stored and used strictly server-side inside the privileged
+// AAL2 `music-admin` Edge Function (`jtec_main`). Never exposed on the client.
 
 import { SupabaseClient } from '@supabase/supabase-js';
 import { CloudSong } from '../types/music';
 import { CloudCategoryKey } from './supabase';
 import { invokeMusicAdminEdge, MusicAdminApiOptions } from './musicAdminApi';
 import { MusicBrainzCandidate } from './musicBrainz';
+import { ManagedCatalogTarget } from './musicAdminCore';
 
 export interface GeminiKeyStatus {
   configured: boolean;
@@ -30,6 +31,114 @@ export interface GeminiConnectionTestResult {
   latencyMs: number;
 }
 
+export interface CloudflareConfigStatus {
+  model: string;
+  configured: boolean;
+  source: 'database' | 'env' | 'none';
+  hasDatabaseConfig: boolean;
+  hasEnvConfig: boolean;
+  accountIdHint: string | null;
+  tokenHint: string | null;
+  updatedAt: string | null;
+  secretsTableReady: boolean;
+  queueTablesReady: boolean;
+  autoEnabled: boolean;
+}
+
+export interface CloudflareConnectionTestResult {
+  ok: true;
+  model: string;
+  modelAvailable: boolean;
+  source: 'database' | 'env' | 'none';
+  accountIdHint: string | null;
+  tokenHint: string | null;
+  latencyMs: number;
+}
+
+export type ArtworkJobStatus =
+  | 'pending'
+  | 'analyzing'
+  | 'generating'
+  | 'saving'
+  | 'completed'
+  | 'retry_wait'
+  | 'failed';
+
+export interface AiArtworkJob {
+  id: string;
+  target_project: ManagedCatalogTarget;
+  song_id: string;
+  song_title: string | null;
+  song_artist: string | null;
+  song_genre: string | null;
+  file_name: string | null;
+  status: ArtworkJobStatus;
+  attempts: number;
+  max_attempts: number;
+  next_retry_at: string | null;
+  error_message: string | null;
+  generated_cover_path: string | null;
+  generated_cover_url: string | null;
+  analyzed_genre: string | null;
+  analyzed_mood: string | null;
+  prompt_summary: string | null;
+  force_regenerate: boolean;
+  created_at: string;
+  started_at: string | null;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface ArtworkQueueStatusResponse {
+  ok: true;
+  queueTablesReady: boolean;
+  autoEnabled: boolean;
+  cloudflareConfigured: boolean;
+  quota: {
+    blockedUntil: string | null;
+    lastError: string | null;
+    ratelimitRemaining: number | null;
+    ratelimitResetAt: string | null;
+  };
+  counts: {
+    pending: number;
+    processing: number;
+    retry_wait: number;
+    completed: number;
+    failed: number;
+    total: number;
+  };
+  jobs: AiArtworkJob[];
+  totalJobs: number;
+}
+
+export interface ScanMissingCoversResponse {
+  ok: true;
+  totalMissing: number;
+  totalQueued: number;
+  catalogs: Record<
+    string,
+    {
+      scanned: number;
+      missingCover: number;
+      queued: number;
+      alreadyQueued: number;
+      error?: string;
+    }
+  >;
+}
+
+export interface ProcessArtworkQueueResponse {
+  ok: true;
+  processed: number;
+  completed: number;
+  retryWait: number;
+  failed: number;
+  throttled: boolean;
+  blockedUntil: string | null;
+  reason?: string;
+}
+
 export interface AiMetadataSuggestion {
   title: string;
   artist: string;
@@ -39,11 +148,185 @@ export interface AiMetadataSuggestion {
   reasoning: string;
 }
 
-export interface AiCoverPreviewResult {
-  model: string;
-  imageDataUrl: string;
-  mimeType: string;
+// ------------------------------------------------------------------------------
+// Cloudflare Workers AI Configuration (FLUX.1 schnell)
+// ------------------------------------------------------------------------------
+
+function mapCloudflareStatus(res: any): CloudflareConfigStatus {
+  return {
+    model: res.model || '@cf/black-forest-labs/flux-1-schnell',
+    configured: Boolean(res.configured),
+    source: res.source || 'none',
+    hasDatabaseConfig: Boolean(res.hasDatabaseConfig),
+    hasEnvConfig: Boolean(res.hasEnvConfig),
+    accountIdHint: res.accountIdHint || null,
+    tokenHint: res.tokenHint || null,
+    updatedAt: res.updatedAt || null,
+    secretsTableReady: res.secretsTableReady !== false,
+    queueTablesReady: res.queueTablesReady !== false,
+    autoEnabled: res.autoEnabled !== false,
+  };
 }
+
+export async function getCloudflareConfigStatus(
+  adminClient: SupabaseClient | null,
+  options: MusicAdminApiOptions = {}
+): Promise<CloudflareConfigStatus> {
+  const res = await invokeMusicAdminEdge(adminClient, { action: 'cloudflare-status' }, options);
+  return mapCloudflareStatus(res);
+}
+
+export async function saveCloudflareConfig(
+  adminClient: SupabaseClient | null,
+  accountId: string,
+  apiToken: string,
+  options: MusicAdminApiOptions = {}
+): Promise<CloudflareConfigStatus> {
+  const cleanAccount = String(accountId || '').trim();
+  const cleanToken = String(apiToken || '').trim();
+  if (!cleanAccount || cleanAccount.length < 16 || /\s/.test(cleanAccount)) {
+    throw new Error('Enter a valid Cloudflare Account ID (at least 16 characters, no spaces).');
+  }
+  if (!cleanToken || cleanToken.length < 20 || /\s/.test(cleanToken)) {
+    throw new Error('Enter a valid Cloudflare Workers AI API Token (at least 20 characters, no spaces).');
+  }
+
+  const res = await invokeMusicAdminEdge(
+    adminClient,
+    {
+      action: 'cloudflare-save-config',
+      accountId: cleanAccount,
+      apiToken: cleanToken,
+    },
+    options
+  );
+  return mapCloudflareStatus(res);
+}
+
+export async function removeCloudflareConfig(
+  adminClient: SupabaseClient | null,
+  options: MusicAdminApiOptions = {}
+): Promise<CloudflareConfigStatus> {
+  const res = await invokeMusicAdminEdge(adminClient, { action: 'cloudflare-remove-config' }, options);
+  return mapCloudflareStatus(res);
+}
+
+export async function testCloudflareConnection(
+  adminClient: SupabaseClient | null,
+  options: MusicAdminApiOptions = {}
+): Promise<CloudflareConnectionTestResult> {
+  return invokeMusicAdminEdge<CloudflareConnectionTestResult>(
+    adminClient,
+    { action: 'cloudflare-test-connection' },
+    options
+  );
+}
+
+// ------------------------------------------------------------------------------
+// Automatic AI Artwork Queue Controls
+// ------------------------------------------------------------------------------
+
+export async function getArtworkQueueStatus(
+  adminClient: SupabaseClient | null,
+  params: {
+    limit?: number;
+    offset?: number;
+    statusFilter?: string;
+    catalogFilter?: ManagedCatalogTarget | 'all';
+  } = {},
+  options: MusicAdminApiOptions = {}
+): Promise<ArtworkQueueStatusResponse> {
+  return invokeMusicAdminEdge<ArtworkQueueStatusResponse>(
+    adminClient,
+    {
+      action: 'artwork-queue-status',
+      limit: params.limit ?? 25,
+      offset: params.offset ?? 0,
+      statusFilter: params.statusFilter && params.statusFilter !== 'all' ? params.statusFilter : undefined,
+      catalogFilter: params.catalogFilter && params.catalogFilter !== 'all' ? params.catalogFilter : undefined,
+    },
+    options
+  );
+}
+
+export async function setArtworkAutoEnabled(
+  adminClient: SupabaseClient | null,
+  autoEnabled: boolean,
+  options: MusicAdminApiOptions = {}
+): Promise<{ autoEnabled: boolean }> {
+  const res = await invokeMusicAdminEdge<{ ok: true; autoEnabled: boolean }>(
+    adminClient,
+    { action: 'artwork-set-auto-enabled', autoEnabled },
+    options
+  );
+  return { autoEnabled: Boolean(res.autoEnabled) };
+}
+
+export async function scanMissingCoversForQueue(
+  adminClient: SupabaseClient | null,
+  targetProject: ManagedCatalogTarget | 'all' = 'all',
+  options: MusicAdminApiOptions = {}
+): Promise<ScanMissingCoversResponse> {
+  return invokeMusicAdminEdge<ScanMissingCoversResponse>(
+    adminClient,
+    { action: 'scan-missing-covers', targetProject },
+    options
+  );
+}
+
+export async function processArtworkQueueBatch(
+  adminClient: SupabaseClient | null,
+  params: { batchSize?: number; targetProject?: ManagedCatalogTarget } = {},
+  options: MusicAdminApiOptions = {}
+): Promise<ProcessArtworkQueueResponse> {
+  return invokeMusicAdminEdge<ProcessArtworkQueueResponse>(
+    adminClient,
+    {
+      action: 'process-artwork-queue',
+      batchSize: params.batchSize ?? 2,
+      targetProject: params.targetProject,
+    },
+    options
+  );
+}
+
+export async function retryFailedArtworkJobs(
+  adminClient: SupabaseClient | null,
+  params: { includeRetryWait?: boolean; targetProject?: ManagedCatalogTarget } = {},
+  options: MusicAdminApiOptions = {}
+): Promise<{ resetCount: number }> {
+  const res = await invokeMusicAdminEdge<{ ok: true; resetCount: number }>(
+    adminClient,
+    {
+      action: 'artwork-retry-failed',
+      includeRetryWait: params.includeRetryWait ?? true,
+      targetProject: params.targetProject,
+    },
+    options
+  );
+  return { resetCount: Number(res.resetCount) || 0 };
+}
+
+export async function enqueueSongArtworkJob(
+  adminClient: SupabaseClient | null,
+  params: { targetProject: ManagedCatalogTarget; songId: string; forceRegenerate?: boolean },
+  options: MusicAdminApiOptions = {}
+): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: AiArtworkJob | null }> {
+  return invokeMusicAdminEdge(
+    adminClient,
+    {
+      action: 'enqueue-artwork-job',
+      targetProject: params.targetProject,
+      songId: params.songId,
+      forceRegenerate: Boolean(params.forceRegenerate),
+    },
+    options
+  );
+}
+
+// ------------------------------------------------------------------------------
+// Optional Gemini Text Analysis Settings & Metadata Assistant
+// ------------------------------------------------------------------------------
 
 export async function getGeminiKeyStatus(
   adminClient: SupabaseClient | null,
@@ -183,43 +466,4 @@ export async function suggestSongMetadataWithAi(
   );
 
   return { model: res.model, suggestion: res.suggestion };
-}
-
-export async function generateSongCoverPreviewWithAi(
-  adminClient: SupabaseClient | null,
-  params: {
-    song: CloudSong;
-    stylePrompt?: string;
-    variationHint?: string;
-  },
-  options: MusicAdminApiOptions = {}
-): Promise<AiCoverPreviewResult> {
-  const res = await invokeMusicAdminEdge<{
-    ok: true;
-    model: string;
-    imageDataUrl: string;
-    mimeType: string;
-  }>(
-    adminClient,
-    {
-      action: 'ai-generate-cover',
-      song: {
-        id: params.song.id,
-        title: params.song.title,
-        artist: params.song.artist,
-        genre: params.song.genre || '',
-        mood: params.song.mood || '',
-        album: params.song.album || '',
-      },
-      stylePrompt: params.stylePrompt || '',
-      variationHint: params.variationHint || String(Date.now()),
-    },
-    options
-  );
-
-  return {
-    model: res.model,
-    imageDataUrl: res.imageDataUrl,
-    mimeType: res.mimeType,
-  };
 }

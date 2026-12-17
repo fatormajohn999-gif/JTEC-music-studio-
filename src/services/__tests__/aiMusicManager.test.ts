@@ -50,12 +50,15 @@ if (typeof (globalThis as any).navigator === 'undefined') {
 const { SupabaseService } = await import('../supabase');
 const { MusicAdminError } = await import('../musicAdminApi');
 const {
+  getCloudflareConfigStatus,
+  saveCloudflareConfig,
+  removeCloudflareConfig,
+  testCloudflareConnection,
   getGeminiKeyStatus,
   saveGeminiKey,
   removeGeminiKey,
   testGeminiConnection,
   suggestSongMetadataWithAi,
-  generateSongCoverPreviewWithAi,
 } = await import('../aiMusicManagerApi');
 
 const ROOT = process.cwd();
@@ -380,9 +383,20 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
       (err: any) => err instanceof MusicAdminError && err.code === 'gemini_not_configured'
     );
 
+    // Cloudflare unconfigured test fails honestly with cloudflare_not_configured
+    const unconfiguredCfFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'CLOUDFLARE_NOT_CONFIGURED',
+          error: 'Cloudflare Workers AI is not configured.',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+
     await assert.rejects(
-      () => generateSongCoverPreviewWithAi(aal2Owner, { song }, { fetchImpl: unconfiguredFetch }),
-      (err: any) => err instanceof MusicAdminError && err.code === 'gemini_not_configured'
+      () => testCloudflareConnection(aal2Owner, { fetchImpl: unconfiguredCfFetch }),
+      (err: any) => err instanceof MusicAdminError && err.code === 'cloudflare_not_configured'
     );
 
     // Save/Status/Test/Remove transmit to server endpoint and NEVER store keys in browser storage
@@ -418,6 +432,58 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
+      if (payload.action === 'cloudflare-save-config') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: '@cf/black-forest-labs/flux-1-schnell',
+            configured: true,
+            source: 'database',
+            hasDatabaseConfig: true,
+            hasEnvConfig: false,
+            accountIdHint: '••••9012',
+            tokenHint: '••••TOKEN',
+            updatedAt: '2026-12-17T00:00:00Z',
+            secretsTableReady: true,
+            queueTablesReady: true,
+            autoEnabled: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (payload.action === 'cloudflare-test-connection') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: '@cf/black-forest-labs/flux-1-schnell',
+            modelAvailable: true,
+            source: 'database',
+            accountIdHint: '••••9012',
+            tokenHint: '••••TOKEN',
+            latencyMs: 95,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (payload.action.startsWith('cloudflare-')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: '@cf/black-forest-labs/flux-1-schnell',
+            configured: false,
+            source: 'none',
+            hasDatabaseConfig: false,
+            hasEnvConfig: false,
+            accountIdHint: null,
+            tokenHint: null,
+            updatedAt: null,
+            secretsTableReady: true,
+            queueTablesReady: true,
+            autoEnabled: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return new Response(
         JSON.stringify({
           ok: true,
@@ -447,28 +513,57 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
 
     const status = await getGeminiKeyStatus(aal2Owner, { fetchImpl: serverKeyFetch });
     assert.equal(status.secretsTableReady, true);
+
+    const fakeCfAccount = 'cf_account_0123456789abcdef';
+    const fakeCfToken = 'cf_api_token_secret_0123456789_TOKEN';
+    const cfSaved = await saveCloudflareConfig(aal2Owner, fakeCfAccount, fakeCfToken, { fetchImpl: serverKeyFetch });
+    assert.equal(cfSaved.configured, true);
+    assert.equal(cfSaved.autoEnabled, true);
+    assert.equal(cfSaved.model, '@cf/black-forest-labs/flux-1-schnell');
+
+    const cfTested = await testCloudflareConnection(aal2Owner, { fetchImpl: serverKeyFetch });
+    assert.equal(cfTested.ok, true);
+    assert.equal(cfTested.modelAvailable, true);
+
+    const cfRemoved = await removeCloudflareConfig(aal2Owner, { fetchImpl: serverKeyFetch });
+    assert.equal(cfRemoved.configured, false);
+
+    const cfStatus = await getCloudflareConfigStatus(aal2Owner, { fetchImpl: serverKeyFetch });
+    assert.equal(cfStatus.queueTablesReady, true);
+
     assert.deepEqual(sentActions, [
       'gemini-save-key',
       'gemini-test-connection',
       'gemini-remove-key',
       'gemini-status',
+      'cloudflare-save-config',
+      'cloudflare-test-connection',
+      'cloudflare-remove-config',
+      'cloudflare-status',
     ]);
 
-    // Verify raw API key was NEVER written to localStorage or sessionStorage
+    // Verify raw API keys and Cloudflare tokens were NEVER written to localStorage or sessionStorage
     for (let i = 0; i < mockLocalStorage.length; i++) {
       const k = mockLocalStorage.key(i)!;
-      assert.equal(mockLocalStorage.getItem(k)?.includes(fakeKey), false);
+      const val = mockLocalStorage.getItem(k) || '';
+      assert.equal(val.includes(fakeKey), false);
+      assert.equal(val.includes(fakeCfAccount), false);
+      assert.equal(val.includes(fakeCfToken), false);
     }
     for (let i = 0; i < mockSessionStorage.length; i++) {
       const k = mockSessionStorage.key(i)!;
-      assert.equal(mockSessionStorage.getItem(k)?.includes(fakeKey), false);
+      const val = mockSessionStorage.getItem(k) || '';
+      assert.equal(val.includes(fakeKey), false);
+      assert.equal(val.includes(fakeCfAccount), false);
+      assert.equal(val.includes(fakeCfToken), false);
     }
   });
 
-  test('5. Frontend code never imports @google/genai or exposes Gemini keys, and SQL migration forces RLS', () => {
+  test('5. Frontend code never exposes Gemini or Cloudflare secrets, uses FLUX.1 schnell on server, and SQL migrations force RLS', () => {
     const frontendFiles = [
       'src/services/aiMusicManagerApi.ts',
       'src/services/aiMusicDiagnostics.ts',
+      'src/services/artworkPipelineCore.ts',
       'src/services/musicBrainz.ts',
       'src/components/developer/AiMusicManagerPanel.tsx',
       'src/components/DeveloperPage.tsx',
@@ -478,18 +573,27 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
       const content = readRepoFile(rel);
       assert.equal(content.includes('@google/genai'), false, `${rel} must never import @google/genai in frontend`);
       assert.equal(/VITE_GEMINI/i.test(content), false, `${rel} must never expose VITE_GEMINI env vars`);
+      assert.equal(/VITE_CLOUDFLARE/i.test(content), false, `${rel} must never expose VITE_CLOUDFLARE env vars`);
     }
 
-    const migrationSql = readRepoFile('supabase/migrations/004_ai_music_manager_secrets.sql');
-    assert.ok(migrationSql.includes('enable row level security'));
-    assert.ok(migrationSql.includes('force row level security'));
-    assert.ok(migrationSql.includes('revoke all on table public.admin_server_secrets from public, anon, authenticated'));
-    assert.ok(migrationSql.includes('using (false)'));
+    const migration004 = readRepoFile('supabase/migrations/004_ai_music_manager_secrets.sql');
+    assert.ok(migration004.includes('enable row level security'));
+    assert.ok(migration004.includes('force row level security'));
+    assert.ok(migration004.includes('revoke all on table public.admin_server_secrets from public, anon, authenticated'));
+    assert.ok(migration004.includes('using (false)'));
+
+    const migration005 = readRepoFile('supabase/migrations/005_ai_artwork_pipeline.sql');
+    assert.ok(migration005.includes('ai_artwork_jobs'));
+    assert.ok(migration005.includes('ai_artwork_settings'));
+    assert.ok(migration005.includes('idx_ai_artwork_jobs_active_unique'));
+    assert.ok(migration005.includes('force row level security'));
+    assert.ok(migration005.includes('revoke all on table public.ai_artwork_jobs from public, anon, authenticated'));
 
     const edgeFn = readRepoFile('supabase/functions/music-admin/index.ts');
     assert.ok(edgeFn.includes("from 'https://esm.sh/@google/genai@2.32.0'"));
     assert.ok(edgeFn.includes('ai.interactions.create'));
     assert.ok(edgeFn.includes("'gemini-4-hydrogen'"));
-    assert.ok(edgeFn.includes("'gemini-3.1-flash-lite-image'"));
+    assert.equal(edgeFn.includes('gemini-3.1-flash-lite-image'), false);
+    assert.ok(edgeFn.includes("'@cf/black-forest-labs/flux-1-schnell'"));
   });
 });

@@ -39,6 +39,7 @@ import {
   resizeImageToJpegDataUrl
 } from '../../services/imageUtils';
 import { CloudSong } from '../../types/music';
+import { processArtworkQueueBatch } from '../../services/aiMusicManagerApi';
 
 export { measureBucketStorageRecursive } from '../../services/musicAdminApi';
 
@@ -342,8 +343,15 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
       });
 
       setBatchSummary(summary);
-      if (summary.succeeded > 0 && uploadTargetCategory === activeCategory) {
-        loadCatalogSongs();
+      if (summary.succeeded > 0) {
+        if (uploadTargetCategory === activeCategory) {
+          loadCatalogSongs();
+        }
+        // Kick off non-blocking background artwork processing without delaying upload completion
+        void processArtworkQueueBatch(adminClient, {
+          batchSize: 2,
+          targetProject: uploadTargetCategory,
+        }).catch(() => {});
       }
       if (summary.unauthorized) {
         onUnauthorized();

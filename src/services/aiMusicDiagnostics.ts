@@ -6,6 +6,7 @@
 
 import { CloudSong } from '../types/music';
 import { isDeterministicContentHash } from './musicAdminCore';
+import { hasValidRealCoverUrl } from './artworkPipelineCore';
 
 export type DuplicateMatchReason = 'sha256_exact' | 'metadata_match' | 'file_match';
 
@@ -88,6 +89,7 @@ const VALID_AUDIO_EXTENSIONS = new Set([
 const PLACEHOLDER_TITLES = new Set(['', 'untitled', 'track', 'audio', 'song', 'unknown']);
 const PLACEHOLDER_ARTISTS = new Set(['', 'unknown', 'unknown artist', 'various artists']);
 const PLACEHOLDER_GENRES = new Set(['', 'music', 'unknown', 'other', 'general']);
+const INDEX_STOPWORDS = new Set(['the', 'and', 'for', 'with', 'feat', 'ft', 'official', 'audio', 'mix']);
 
 function normalizeTextForComparison(raw: string): string {
   return String(raw || '')
@@ -110,21 +112,22 @@ function normalizeFileNameForComparison(fileName: string): string {
     .trim();
 }
 
-function computeTokenDiceSimilarity(a: string, b: string): number {
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const tokensA = new Set(a.split(' ').filter(Boolean));
-  const tokensB = new Set(b.split(' ').filter(Boolean));
-  if (tokensA.size === 0 || tokensB.size === 0) return 0;
+function computeTokenDiceSimilarity(tokensA: string[], tokensB: string[], rawA: string, rawB: string): number {
+  if (!rawA || !rawB) return 0;
+  if (rawA === rawB) return 1;
+  if (tokensA.length === 0 || tokensB.length === 0) return 0;
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
   let overlap = 0;
-  for (const t of tokensA) {
-    if (tokensB.has(t)) overlap += 1;
+  for (const t of setA) {
+    if (setB.has(t)) overlap += 1;
   }
-  return (2 * overlap) / (tokensA.size + tokensB.size);
+  return (2 * overlap) / (setA.size + setB.size);
 }
 
 /**
- * Scans a single catalog's tracks using deterministic SHA-256 hashes and metadata/filename comparison.
+ * Scans a single catalog's tracks using deterministic SHA-256 hash buckets,
+ * inverted title-token indexing (avoiding O(n^2) scans), and filename+size buckets.
  * Read-only: never deletes or mutates anything automatically.
  */
 export function scanCatalogDuplicates(songs: CloudSong[]): DuplicateScanReport {
@@ -159,9 +162,12 @@ export function scanCatalogDuplicates(songs: CloudSong[]): DuplicateScanReport {
   for (const song of list) {
     const hash = String(song.file_hash || '').trim().toLowerCase();
     if (!isDeterministicContentHash(hash)) continue;
-    const existing = hashBuckets.get(hash) || [];
-    existing.push(song);
-    hashBuckets.set(hash, existing);
+    let bucket = hashBuckets.get(hash);
+    if (!bucket) {
+      bucket = [];
+      hashBuckets.set(hash, bucket);
+    }
+    bucket.push(song);
   }
   for (const [hash, matched] of hashBuckets.entries()) {
     if (matched.length >= 2) {
@@ -175,7 +181,7 @@ export function scanCatalogDuplicates(songs: CloudSong[]): DuplicateScanReport {
     }
   }
 
-  // Track pairs already confirmed via SHA-256 so metadata pass won't create noisy duplicate cards for the exact same group
+  // Track pairs already confirmed via SHA-256 so metadata pass skips duplicate cards
   const exactPairIds = new Set<string>();
   for (const g of groups) {
     for (let i = 0; i < g.tracks.length; i++) {
@@ -185,13 +191,49 @@ export function scanCatalogDuplicates(songs: CloudSong[]): DuplicateScanReport {
     }
   }
 
-  // 2. Normalized Title + Artist metadata comparison
-  const normalizedMeta = list.map((song) => ({
-    song,
-    titleNorm: normalizeTextForComparison(song.title),
-    artistNorm: normalizeTextForComparison(song.artist),
-    fileNorm: normalizeFileNameForComparison(song.file_name || song.file_path || ''),
-  }));
+  // 2. Indexed Title + Artist metadata comparison (inverted token index + exact title bucket)
+  const normalizedMeta = list.map((song, idx) => {
+    const titleNorm = normalizeTextForComparison(song.title);
+    const artistNorm = normalizeTextForComparison(song.artist);
+    const titleTokens = titleNorm.split(' ').filter(Boolean);
+    const artistTokens = artistNorm.split(' ').filter(Boolean);
+    return {
+      idx,
+      song,
+      titleNorm,
+      artistNorm,
+      titleTokens,
+      artistTokens,
+      fileNorm: normalizeFileNameForComparison(song.file_name || song.file_path || ''),
+    };
+  });
+
+  const tokenIndex = new Map<string, number[]>();
+  const exactTitleIndex = new Map<string, number[]>();
+
+  for (const entry of normalizedMeta) {
+    if (!entry.titleNorm || PLACEHOLDER_TITLES.has(entry.titleNorm)) continue;
+
+    let titleBucket = exactTitleIndex.get(entry.titleNorm);
+    if (!titleBucket) {
+      titleBucket = [];
+      exactTitleIndex.set(entry.titleNorm, titleBucket);
+    }
+    titleBucket.push(entry.idx);
+
+    const significantTokens = entry.titleTokens.filter((t) => t.length >= 2 && !INDEX_STOPWORDS.has(t));
+    const tokensToIndex = significantTokens.length > 0 ? significantTokens : entry.titleTokens;
+    for (const tok of tokensToIndex) {
+      let idxList = tokenIndex.get(tok);
+      if (!idxList) {
+        idxList = [];
+        tokenIndex.set(tok, idxList);
+      }
+      if (idxList.length < 100) {
+        idxList.push(entry.idx);
+      }
+    }
+  }
 
   const metaVisited = new Set<string>();
   for (let i = 0; i < normalizedMeta.length; i++) {
@@ -199,24 +241,41 @@ export function scanCatalogDuplicates(songs: CloudSong[]): DuplicateScanReport {
     if (!a.titleNorm || PLACEHOLDER_TITLES.has(a.titleNorm)) continue;
     if (metaVisited.has(a.song.id)) continue;
 
-    const cluster: CloudSong[] = [a.song];
-    for (let j = i + 1; j < normalizedMeta.length; j++) {
-      const b = normalizedMeta[j];
-      if (!b.titleNorm || PLACEHOLDER_TITLES.has(b.titleNorm)) continue;
+    // Collect only candidate indices sharing exact title or at least one token
+    const candidateIndices = new Set<number>();
+    const exactMatches = exactTitleIndex.get(a.titleNorm) || [];
+    for (const idx of exactMatches) {
+      if (idx > i) candidateIndices.add(idx);
+    }
+    const sigTokens = a.titleTokens.filter((t) => t.length >= 2 && !INDEX_STOPWORDS.has(t));
+    for (const tok of sigTokens.length > 0 ? sigTokens : a.titleTokens) {
+      const matched = tokenIndex.get(tok);
+      if (!matched) continue;
+      for (const idx of matched) {
+        if (idx > i) candidateIndices.add(idx);
+      }
+    }
 
-      const sortedKey = [a.song.id, b.song.id].sort().join('::');
+    const cluster: CloudSong[] = [a.song];
+    const artistKnownA = !PLACEHOLDER_ARTISTS.has(a.artistNorm);
+    const durA = Number(a.song.duration) || 0;
+
+    for (const j of candidateIndices) {
+      const b = normalizedMeta[j];
+      if (!b || metaVisited.has(b.song.id)) continue;
+
+      const sortedKey = a.song.id < b.song.id ? `${a.song.id}::${b.song.id}` : `${b.song.id}::${a.song.id}`;
       if (exactPairIds.has(sortedKey)) continue;
 
-      const titleSim = computeTokenDiceSimilarity(a.titleNorm, b.titleNorm);
+      const titleSim = computeTokenDiceSimilarity(a.titleTokens, b.titleTokens, a.titleNorm, b.titleNorm);
       if (titleSim < 0.85) continue;
 
-      const artistKnownA = !PLACEHOLDER_ARTISTS.has(a.artistNorm);
       const artistKnownB = !PLACEHOLDER_ARTISTS.has(b.artistNorm);
-      const artistSim = artistKnownA && artistKnownB
-        ? computeTokenDiceSimilarity(a.artistNorm, b.artistNorm)
-        : 0;
+      const artistSim =
+        artistKnownA && artistKnownB
+          ? computeTokenDiceSimilarity(a.artistTokens, b.artistTokens, a.artistNorm, b.artistNorm)
+          : 0;
 
-      const durA = Number(a.song.duration) || 0;
       const durB = Number(b.song.duration) || 0;
       const durationClose = durA > 0 && durB > 0 && Math.abs(durA - durB) <= 4;
 
@@ -247,11 +306,14 @@ export function scanCatalogDuplicates(songs: CloudSong[]): DuplicateScanReport {
     const size = Number(item.song.file_size) || 0;
     if (!item.fileNorm || item.fileNorm === 'track.mp3' || size <= 0) continue;
     const key = `${item.fileNorm}::${size}`;
-    const arr = fileBuckets.get(key) || [];
+    let arr = fileBuckets.get(key);
+    if (!arr) {
+      arr = [];
+      fileBuckets.set(key, arr);
+    }
     arr.push(item.song);
-    fileBuckets.set(key, arr);
   }
-  for (const [, matched] of fileBuckets.entries()) {
+  for (const matched of fileBuckets.values()) {
     if (matched.length < 2) continue;
     const sorted = [...matched].sort((x, y) => String(x.id).localeCompare(String(y.id)));
     const allCoveredByExact = sorted.every((t, idx) =>

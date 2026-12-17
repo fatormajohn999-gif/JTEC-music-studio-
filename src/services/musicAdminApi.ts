@@ -38,12 +38,15 @@ import {
   normalizeCloudSongRow,
 } from './musicAdminCore';
 import { CloudSong } from '../types/music';
+import { hasValidRealCoverUrl } from './artworkPipelineCore';
 
 export type MusicAdminErrorCode =
   | 'unauthorized'
   | 'edge_unavailable'
   | 'project_unconfigured'
   | 'gemini_not_configured'
+  | 'cloudflare_not_configured'
+  | 'queue_tables_missing'
   | 'secrets_table_missing'
   | 'request_failed'
   | 'cancelled';
@@ -90,6 +93,7 @@ export interface ServerProjectStatus {
 
 export interface AdminCatalogListResult {
   songs: CloudSong[];
+  totalCount?: number | null;
   storageAudioCount: number | null;
   storageAuditError: string | null;
   source: 'server' | 'direct_admin' | 'direct_public';
@@ -104,6 +108,7 @@ export interface TusUploadLike {
 
 export interface MusicAdminApiOptions {
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
   tusUploadFactory?: (file: File | Blob, options: TusUploadOptions) => TusUploadLike;
 }
 
@@ -357,8 +362,12 @@ export async function invokeMusicAdminEdge<T = any>(
         'Authorization': `Bearer ${accessToken}`,
       },
       body: JSON.stringify(body),
+      signal: options.signal,
     });
   } catch (err: any) {
+    if (err?.name === 'AbortError' || options.signal?.aborted) {
+      throw new MusicAdminError('cancelled', 'Request cancelled.');
+    }
     throw new MusicAdminError(
       'edge_unavailable',
       sanitizeSecretText(err?.message || 'Could not reach server authorization endpoint.', [mainCfg.anonKey])
@@ -419,10 +428,26 @@ export async function invokeMusicAdminEdge<T = any>(
     );
   }
 
+  if (errCodeUpper === 'CLOUDFLARE_NOT_CONFIGURED') {
+    throw new MusicAdminError(
+      'cloudflare_not_configured',
+      payload?.error || 'Cloudflare Workers AI credentials are not configured on the server.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'QUEUE_TABLE_MISSING') {
+    throw new MusicAdminError(
+      'queue_tables_missing',
+      payload?.error || 'AI artwork queue tables are missing. Run supabase/migrations/005_ai_artwork_pipeline.sql first.',
+      response.status
+    );
+  }
+
   if (errCodeUpper === 'SECRETS_TABLE_MISSING') {
     throw new MusicAdminError(
       'secrets_table_missing',
-      payload?.error || 'Server secrets table is missing on JTEC Main. Run supabase/migrations/004_ai_music_manager_secrets.sql first.',
+      payload?.error || 'Server secrets table is missing on JTEC Main. Run supabase/migrations/004_ai_music_manager_secrets.sql and 005_ai_artwork_pipeline.sql first.',
       response.status
     );
   }
@@ -440,7 +465,7 @@ export async function invokeMusicAdminEdge<T = any>(
 
 async function cleanupOrphanedEdgeUploadBestEffort(
   adminClient: SupabaseClient,
-  category: ManagedMusicCategory,
+  category: ManagedCatalogTarget,
   paths: { audioPath?: string | null; coverPath?: string | null },
   options: MusicAdminApiOptions = {}
 ): Promise<void> {
@@ -675,54 +700,50 @@ function isDirectAdminBackendCategory(category: CloudCategoryKey): boolean {
   return false;
 }
 
+export interface ListCatalogSongsOptions extends MusicAdminApiOptions {
+  includeStorageAudit?: boolean;
+  limit?: number;
+  offset?: number;
+  search?: string;
+}
+
 /**
- * Lists all songs in a music category for the Music Manager.
- * Uses privileged `music-admin` server endpoint first, falling back cleanly
- * to `adminClient` (when operating on the main backend) or public read if Edge Function is not deployed yet.
+ * Lists songs in a music category for the Music Manager.
+ * Performance repaired for mobile/low-memory devices: skips expensive recursive bucket
+ * storage crawls by default unless `options.includeStorageAudit === true`, and supports pagination.
  */
 export async function listProjectSongsAdmin(
   adminClient: SupabaseClient | null,
   category: CloudCategoryKey,
-  options: MusicAdminApiOptions = {}
+  options: ListCatalogSongsOptions = {}
 ): Promise<AdminCatalogListResult> {
-  if (!isAllowedMusicProject(category) && category !== 'afrobeat') {
+  if (!isManagedCatalogProject(category)) {
     throw new MusicAdminError('request_failed', 'Unsupported music project.');
   }
 
   const cfg = SupabaseService.getCategoryConfig(category);
+  const includeStorageAudit = options.includeStorageAudit === true;
 
-  // Afrobeat uses an independent backend separate from JTEC Main / Love & Chill
-  if (category === 'afrobeat') {
-    await requireOwnerAal2AccessToken(adminClient);
-    if (!cfg.isConfigured) {
-      return {
-        songs: [],
-        storageAudioCount: 0,
-        storageAuditError: 'Afrobeat backend is not configured yet (VITE_AFROBEAT_SUPABASE_URL).',
-        source: 'direct_public',
-      };
-    }
-    const songs = await SupabaseService.fetchSongsForCategory('afrobeat');
-    const pubClient = SupabaseService.getClientForCategory('afrobeat');
-    const bucketAudit = pubClient
-      ? await measureBucketStorageRecursive(pubClient, cfg.bucket || BUCKET_MUSIC)
-      : { count: 0, bytes: 0, error: 'Project client not configured' };
-
-    return {
-      songs,
-      storageAudioCount: bucketAudit.error ? null : bucketAudit.count,
-      storageAuditError: bucketAudit.error || null,
-      source: 'direct_public',
-    };
-  }
-
+  // Afrobeat uses an independent backend; try Edge Function first, fall back to direct public read
   try {
     const res = await invokeMusicAdminEdge<{
       ok: true;
       rows: any[];
+      totalCount?: number | null;
       storageAudioCount: number | null;
       storageAuditError: string | null;
-    }>(adminClient, { action: 'list-songs', targetProject: category }, options);
+    }>(
+      adminClient,
+      {
+        action: 'list-songs',
+        targetProject: category,
+        includeStorageAudit,
+        limit: options.limit,
+        offset: options.offset,
+        search: options.search,
+      },
+      options
+    );
 
     const songs = (res.rows || []).map((row) =>
       normalizeCloudSongRow(row, (filePath) => {
@@ -733,13 +754,39 @@ export async function listProjectSongsAdmin(
 
     return {
       songs,
+      totalCount: typeof res.totalCount === 'number' ? res.totalCount : songs.length,
       storageAudioCount: typeof res.storageAudioCount === 'number' ? res.storageAudioCount : null,
       storageAuditError: res.storageAuditError || null,
       source: 'server',
     };
   } catch (err) {
-    if (err instanceof MusicAdminError && err.code === 'unauthorized') {
+    if (err instanceof MusicAdminError && (err.code === 'unauthorized' || err.code === 'cancelled')) {
       throw err;
+    }
+
+    if (category === 'afrobeat') {
+      if (!cfg.isConfigured) {
+        return {
+          songs: [],
+          totalCount: 0,
+          storageAudioCount: null,
+          storageAuditError: 'Afrobeat backend is not configured yet (VITE_AFROBEAT_SUPABASE_URL).',
+          source: 'direct_public',
+        };
+      }
+      const songs = await SupabaseService.fetchSongsForCategory('afrobeat');
+      const pubClient = includeStorageAudit ? SupabaseService.getClientForCategory('afrobeat') : null;
+      const bucketAudit = pubClient
+        ? await measureBucketStorageRecursive(pubClient, cfg.bucket || BUCKET_MUSIC)
+        : null;
+
+      return {
+        songs,
+        totalCount: songs.length,
+        storageAudioCount: bucketAudit ? (bucketAudit.error ? null : bucketAudit.count) : null,
+        storageAuditError: bucketAudit?.error || null,
+        source: 'direct_public',
+      };
     }
 
     // Fallback when `music-admin` Edge Function is not deployed or target project server secret is absent
@@ -750,25 +797,29 @@ export async function listProjectSongsAdmin(
         cfg.tableName || 'songs',
         cfg.bucket || BUCKET_MUSIC
       );
-      const bucketAudit = await measureBucketStorageRecursive(client, cfg.bucket || BUCKET_MUSIC);
+      const bucketAudit = includeStorageAudit
+        ? await measureBucketStorageRecursive(client, cfg.bucket || BUCKET_MUSIC)
+        : null;
       return {
         songs,
-        storageAudioCount: bucketAudit.error ? null : bucketAudit.count,
-        storageAuditError: bucketAudit.error || null,
+        totalCount: songs.length,
+        storageAudioCount: bucketAudit ? (bucketAudit.error ? null : bucketAudit.count) : null,
+        storageAuditError: bucketAudit?.error || null,
         source: 'direct_admin',
       };
     }
 
     const songs = await SupabaseService.fetchSongsForCategory(category);
-    const pubClient = SupabaseService.getClientForCategory(category);
+    const pubClient = includeStorageAudit ? SupabaseService.getClientForCategory(category) : null;
     const bucketAudit = pubClient
       ? await measureBucketStorageRecursive(pubClient, cfg.bucket || BUCKET_MUSIC)
-      : { count: 0, bytes: 0, error: 'Project client not configured' };
+      : null;
 
     return {
       songs,
-      storageAudioCount: bucketAudit.error ? null : bucketAudit.count,
-      storageAuditError: bucketAudit.error || null,
+      totalCount: songs.length,
+      storageAudioCount: bucketAudit ? (bucketAudit.error ? null : bucketAudit.count) : null,
+      storageAuditError: bucketAudit?.error || null,
       source: 'direct_public',
     };
   }
@@ -923,7 +974,7 @@ export async function uploadSongAdmin(
     onDeduplicated?: (existingSong: CloudSong) => void;
   } = {}
 ): Promise<CloudSong | null> {
-  if (!isAllowedMusicProject(category)) {
+  if (!isManagedCatalogProject(category)) {
     throw new MusicAdminError('request_failed', 'Protected or invalid music target project.');
   }
 
@@ -1002,7 +1053,9 @@ export async function uploadSongAdmin(
       options,
     });
 
-    let finalCoverUrl = params.previewCoverDataUrl || '';
+    let finalCoverUrl = hasValidRealCoverUrl(params.previewCoverDataUrl)
+      ? params.previewCoverDataUrl!
+      : '';
     let uploadedCoverPath: string | null = null;
 
     if (coverUploadBody && coverPath) {
@@ -1126,7 +1179,9 @@ export async function uploadSongAdmin(
     const { data: audioPub } = verifiedAdminClient.storage.from(musicBucket).getPublicUrl(audioPath);
     const audioPublicUrl = audioPub?.publicUrl || '';
 
-    let artworkPublicUrl = params.previewCoverDataUrl || '';
+    let artworkPublicUrl = hasValidRealCoverUrl(params.previewCoverDataUrl)
+      ? params.previewCoverDataUrl!
+      : '';
     if (coverUploadBody && coverPath) {
       throwIfAborted(options.signal);
       onProgress?.('Uploading cover artwork...');
