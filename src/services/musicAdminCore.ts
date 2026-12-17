@@ -21,6 +21,15 @@ export function isManagedCatalogProject(value: unknown): value is ManagedCatalog
   return isAllowedMusicProject(value) || value === 'afrobeat';
 }
 
+export function assertManagedCatalogTarget(value: unknown): ManagedCatalogTarget {
+  if (isManagedCatalogProject(value)) {
+    return value;
+  }
+  throw new Error(
+    `Invalid catalog identifier "${String(value ?? '')}". Only jtec_main, nasheed, love_chill, and afrobeat are permitted.`
+  );
+}
+
 export const SUPABASE_TUS_CHUNK_SIZE = 6 * 1024 * 1024; // Required 6 MB chunk size for Supabase Storage TUS
 export const SUPABASE_TUS_RETRY_DELAYS = [0, 3000, 5000, 10000, 20000] as const;
 

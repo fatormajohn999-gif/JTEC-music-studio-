@@ -1319,20 +1319,21 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
   return (
     <div className="fixed inset-0 z-50 bg-[#060913] text-slate-100 flex flex-col font-sans select-none overflow-hidden animate-in fade-in duration-200">
       {/* Top Header */}
-      <header className="px-3.5 sm:px-6 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] border-b border-slate-800 bg-slate-950/95 backdrop-blur-md shrink-0">
-        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
-          <div className="flex items-center gap-3 min-w-0 flex-1">
+      <header className="px-3.5 sm:px-6 py-2.5 sm:py-3 pt-[max(0.65rem,env(safe-area-inset-top))] border-b border-slate-800 bg-slate-950/95 backdrop-blur-md shrink-0">
+        <div className="max-w-6xl mx-auto flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+          {/* Row 1 on phones / Left side on desktop: Title, Status Badge & Build */}
+          <div className="flex items-start sm:items-center gap-2.5 sm:gap-3 min-w-0 w-full sm:w-auto sm:flex-1">
             <div className="w-9 h-9 rounded-xl bg-slate-900 border border-cyan-500/35 flex items-center justify-center text-cyan-400 shrink-0">
               <Terminal className="w-4 h-4" />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                <h2 className="text-sm sm:text-base font-bold text-white tracking-tight truncate">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <h2 className="text-sm sm:text-base font-bold text-white tracking-tight">
                   Developer Portal
                 </h2>
                 {session && (
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/35 text-emerald-300 whitespace-nowrap shrink-0">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                     <span>Admin Authenticated</span>
                   </span>
                 )}
@@ -1343,7 +1344,8 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 ml-auto">
+          {/* Row 2 on phones / Right side on desktop: 2FA Security, Sign Out & Close */}
+          <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
             {authStage === 'authorized' && session && (
               <>
                 <button
@@ -1353,7 +1355,7 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
                     setEnrollSuccess(null);
                     setShowSecurityModal(true);
                   }}
-                  className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 active:scale-95 ${
+                  className={`h-9 sm:h-10 px-3 rounded-xl border text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 active:scale-95 ${
                     authResult?.hasVerifiedMfa
                       ? 'bg-emerald-950/50 hover:bg-emerald-900/60 border-emerald-500/40 text-emerald-200'
                       : 'bg-cyan-950/50 hover:bg-cyan-900/70 border-cyan-500/35 text-cyan-200'
@@ -1362,13 +1364,13 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
                 >
                   <KeyRound className="w-3.5 h-3.5 shrink-0" />
                   <span className="hidden sm:inline">2FA Active (AAL2)</span>
-                  <span className="sm:hidden">2FA</span>
+                  <span className="sm:hidden">2FA Active</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => handleSignOut('global')}
-                  className="min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl bg-rose-950/50 hover:bg-rose-900/70 border border-rose-500/35 text-rose-200 hover:text-white text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 active:scale-95"
+                  className="h-9 sm:h-10 px-3 sm:px-3.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/70 border border-rose-500/35 text-rose-200 hover:text-white text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 active:scale-95"
                   title="Sign out from all devices and clear session"
                 >
                   <LogOut className="w-3.5 h-3.5 shrink-0" />
@@ -1380,7 +1382,7 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
             <button
               type="button"
               onClick={handleClose}
-              className="min-w-[40px] min-h-[40px] px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white transition cursor-pointer flex items-center justify-center shrink-0 active:scale-95"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white transition cursor-pointer inline-flex items-center justify-center shrink-0 active:scale-95"
               aria-label="Close Developer Portal"
               title="Close Developer Portal"
             >
@@ -1821,7 +1823,13 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
           </nav>
 
           {/* Tab Panels */}
-          <div className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-4 sm:py-6 space-y-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+          <div
+            className={
+              activeTab === 'ai_music_manager'
+                ? 'flex-1 min-h-0 flex flex-col overflow-hidden px-3 sm:px-6 pt-3 sm:pt-5 pb-0'
+                : 'flex-1 overflow-y-auto px-3.5 sm:px-6 py-4 sm:py-6 space-y-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]'
+            }
+          >
             {/* =========================================================================
                 TAB 0: APPLICATION HEALTH, SUPABASE MONITORING & DEVICE LOGS
                ========================================================================= */}

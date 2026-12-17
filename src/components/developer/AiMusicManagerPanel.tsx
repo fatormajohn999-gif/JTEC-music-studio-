@@ -6,7 +6,6 @@ import {
   Wand2,
   CopyCheck,
   ShieldCheck,
-  KeyRound,
   Disc3,
   Search,
   RefreshCw,
@@ -36,6 +35,7 @@ import {
   CLOUD_CATEGORIES,
   sanitizeSecretText,
 } from '../../services/supabase';
+import { isManagedCatalogProject } from '../../services/musicAdminCore';
 import {
   MusicAdminError,
   listProjectSongsAdmin,
@@ -93,9 +93,31 @@ type AiManagerSubTab =
 type QualityFilterType = 'all_issues' | QualityIssueCategory | 'healthy';
 type JobFilterType = 'all' | 'pending' | 'processing' | 'retry_wait' | 'completed' | 'failed';
 
+export type CloudflareLifecycleState =
+  | 'CHECKING'
+  | 'SERVER_ERROR'
+  | 'NOT_CONFIGURED'
+  | 'SAVING'
+  | 'SAVED'
+  | 'TESTING'
+  | 'CONNECTED'
+  | 'CONNECTION_FAILED';
+
 const DIAGNOSTICS_PAGE_SIZE = 20;
 const QUEUE_PAGE_SIZE = 20;
 const PICKER_MAX_OPTIONS = 80;
+
+const AI_MANAGER_NAV_ITEMS: ReadonlyArray<{
+  id: AiManagerSubTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'artwork_pipeline', label: 'Artwork Queue', icon: ImageIcon },
+  { id: 'metadata_assistant', label: 'Metadata & MusicBrainz', icon: Wand2 },
+  { id: 'duplicate_scanner', label: 'Duplicate Scanner', icon: CopyCheck },
+  { id: 'quality_checker', label: 'Quality Checker', icon: ShieldCheck },
+  { id: 'provider_settings', label: 'AI Providers', icon: Cloud },
+];
 
 export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   adminClient,
@@ -105,11 +127,14 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [activeCategory, setActiveCategory] = useState<CloudCategoryKey>('love_chill');
 
   const isMountedRef = useRef(true);
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  onUnauthorizedRef.current = onUnauthorized;
+
   const catalogAbortRef = useRef<AbortController | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
   const workerRunningRef = useRef(false);
 
-  // Catalog song state (strictly isolated per selected category)
+  // Catalog song state (strictly isolated per selected canonical category)
   const [songs, setSongs] = useState<CloudSong[]>([]);
   const [isLoadingSongs, setIsLoadingSongs] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -123,6 +148,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   // Cloudflare Workers AI (primary artwork generator) state
   const [cfStatus, setCfStatus] = useState<CloudflareConfigStatus | null>(null);
   const [isLoadingCfStatus, setIsLoadingCfStatus] = useState(false);
+  const [cfLoadError, setCfLoadError] = useState<string | null>(null);
   const [cfAccountInput, setCfAccountInput] = useState('');
   const [cfTokenInput, setCfTokenInput] = useState('');
   const [showCfToken, setShowCfToken] = useState(false);
@@ -131,6 +157,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [isRemovingCf, setIsRemovingCf] = useState(false);
   const [confirmRemoveCf, setConfirmRemoveCf] = useState(false);
   const [cfTestResult, setCfTestResult] = useState<CloudflareConnectionTestResult | null>(null);
+  const [cfTestError, setCfTestError] = useState<string | null>(null);
 
   // Automatic Artwork Queue state
   const [queueStatus, setQueueStatus] = useState<ArtworkQueueStatusResponse | null>(null);
@@ -197,6 +224,11 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     [activeCategory]
   );
 
+  const activeNavMeta = useMemo(
+    () => AI_MANAGER_NAV_ITEMS.find((item) => item.id === subTab) || AI_MANAGER_NAV_ITEMS[0],
+    [subTab]
+  );
+
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedSongId) || songs[0] || null,
     [songs, selectedSongId]
@@ -204,7 +236,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
 
   const filteredPickerSongs = useMemo(() => {
     const q = songPickerSearch.trim().toLowerCase();
-    const list = !q
+    return !q
       ? songs
       : songs.filter(
           (s) =>
@@ -214,7 +246,6 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
             (s.album || '').toLowerCase().includes(q) ||
             s.file_name.toLowerCase().includes(q)
         );
-    return list;
   }, [songs, songPickerSearch]);
 
   const pickerDisplaySongs = useMemo(
@@ -227,39 +258,54 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     [songs]
   );
 
-  const handleFailure = useCallback(
-    (err: unknown, fallback: string) => {
-      if (!isMountedRef.current) return;
-      if (err instanceof MusicAdminError && err.code === 'cancelled') return;
-      if (err instanceof MusicAdminError && err.code === 'unauthorized') {
-        onUnauthorized();
-      }
-      setBannerError(sanitizeSecretText(err instanceof Error ? err.message : fallback));
-    },
-    [onUnauthorized]
-  );
+  const handleFailure = useCallback((err: unknown, fallback: string) => {
+    if (!isMountedRef.current) return;
+    if (err instanceof MusicAdminError && err.code === 'cancelled') return;
+    if (err instanceof MusicAdminError && err.code === 'unauthorized') {
+      onUnauthorizedRef.current();
+    }
+    setBannerError(sanitizeSecretText(err instanceof Error ? err.message : fallback));
+  }, []);
 
   const refreshProviderStatuses = useCallback(async () => {
     setIsLoadingCfStatus(true);
     setIsLoadingGeminiStatus(true);
+    setCfLoadError(null);
     try {
       const [cfRes, gemRes] = await Promise.allSettled([
         getCloudflareConfigStatus(adminClient),
         getGeminiKeyStatus(adminClient),
       ]);
       if (!isMountedRef.current) return;
-      if (cfRes.status === 'fulfilled') setCfStatus(cfRes.value);
-      else if (cfRes.reason instanceof MusicAdminError && cfRes.reason.code === 'unauthorized') {
-        onUnauthorized();
+
+      if (cfRes.status === 'fulfilled') {
+        setCfStatus(cfRes.value);
+        setCfLoadError(null);
+        if (!cfRes.value.configured) {
+          setCfTestResult(null);
+        }
+      } else {
+        const err = cfRes.reason;
+        if (err instanceof MusicAdminError && err.code === 'unauthorized') {
+          onUnauthorizedRef.current();
+        }
+        setCfLoadError(
+          sanitizeSecretText(
+            err instanceof Error ? err.message : 'Unable to reach Cloudflare server configuration.'
+          )
+        );
       }
-      if (gemRes.status === 'fulfilled') setGeminiStatus(gemRes.value);
+
+      if (gemRes.status === 'fulfilled') {
+        setGeminiStatus(gemRes.value);
+      }
     } finally {
       if (isMountedRef.current) {
         setIsLoadingCfStatus(false);
         setIsLoadingGeminiStatus(false);
       }
     }
-  }, [adminClient, onUnauthorized]);
+  }, [adminClient]);
 
   const refreshQueueStatus = useCallback(
     async (silent = false) => {
@@ -287,6 +333,11 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   );
 
   const loadCatalogSongs = useCallback(async () => {
+    if (!isManagedCatalogProject(activeCategory)) {
+      setCatalogError(`Unsupported catalog "${String(activeCategory)}".`);
+      return;
+    }
+
     catalogAbortRef.current?.abort();
     const ctrl = new AbortController();
     catalogAbortRef.current = ctrl;
@@ -317,7 +368,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         return;
       }
       if (err instanceof MusicAdminError && err.code === 'unauthorized') {
-        onUnauthorized();
+        onUnauthorizedRef.current();
       }
       setSongs([]);
       setSelectedSongId('');
@@ -333,18 +384,26 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         setIsLoadingSongs(false);
       }
     }
-  }, [adminClient, activeCategory, activeCategoryMeta.title, onUnauthorized]);
+  }, [adminClient, activeCategory, activeCategoryMeta.title]);
 
+  const loadCatalogSongsRef = useRef(loadCatalogSongs);
+  loadCatalogSongsRef.current = loadCatalogSongs;
+  const refreshQueueStatusRef = useRef(refreshQueueStatus);
+  refreshQueueStatusRef.current = refreshQueueStatus;
+
+  // Global provider statuses load independently of catalog selection or tab navigation
   useEffect(() => {
-    refreshProviderStatuses();
+    void refreshProviderStatuses();
   }, [refreshProviderStatuses]);
 
+  // Queue status loads on mount and when filter/page changes
   useEffect(() => {
-    refreshQueueStatus(false);
+    void refreshQueueStatus(false);
   }, [refreshQueueStatus]);
 
+  // Catalog songs load strictly when adminClient or activeCategory changes (never on sub-tab switches)
   useEffect(() => {
-    loadCatalogSongs();
+    void loadCatalogSongs();
   }, [loadCatalogSongs]);
 
   // Synchronize editor state cleanly when selectedSong changes
@@ -374,7 +433,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     }
   }, [selectedSong]);
 
-  // Gentle low-memory background worker tick when auto-generation is ON and ready jobs exist
+  // Gentle low-memory background worker tick only when auto-generation is ON and ready jobs exist
   useEffect(() => {
     const autoOn = queueStatus?.autoEnabled ?? cfStatus?.autoEnabled ?? false;
     const cfReady = queueStatus?.cloudflareConfigured ?? cfStatus?.configured ?? false;
@@ -392,9 +451,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       try {
         const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
         if (isMountedRef.current) {
-          await refreshQueueStatus(true);
+          await refreshQueueStatusRef.current(true);
           if (res.completed > 0) {
-            void loadCatalogSongs();
+            void loadCatalogSongsRef.current();
           }
         }
       } catch {
@@ -409,12 +468,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     adminClient,
     cfStatus?.autoEnabled,
     cfStatus?.configured,
-    loadCatalogSongs,
     queueStatus?.autoEnabled,
     queueStatus?.cloudflareConfigured,
     queueStatus?.counts?.pending,
     queueStatus?.quota?.blockedUntil,
-    refreshQueueStatus,
   ]);
 
   // --- Handlers: Cloudflare Workers AI Config ---
@@ -422,15 +479,20 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     e.preventDefault();
     setBannerError(null);
     setBannerSuccess(null);
+    setCfTestError(null);
     setCfTestResult(null);
+    setCfLoadError(null);
     setIsSavingCf(true);
     try {
       const updated = await saveCloudflareConfig(adminClient, cfAccountInput, cfTokenInput);
+      if (!isMountedRef.current) return;
       setCfAccountInput('');
       setCfTokenInput('');
       setShowCfToken(false);
       setCfStatus(updated);
-      setBannerSuccess('Cloudflare Workers AI credentials saved on server. Automatic cover generation is ON.');
+      setBannerSuccess(
+        'Cloudflare Account ID and API Token saved and verified on the server (public.admin_server_secrets).'
+      );
       await refreshQueueStatus(true);
     } catch (err) {
       handleFailure(err, 'Could not save Cloudflare Workers AI credentials.');
@@ -442,15 +504,27 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const handleTestCloudflareConnection = async () => {
     setBannerError(null);
     setBannerSuccess(null);
+    setCfTestError(null);
     setCfTestResult(null);
     setIsTestingCf(true);
     try {
       const res = await testCloudflareConnection(adminClient);
+      if (!isMountedRef.current) return;
       setCfTestResult(res);
-      setBannerSuccess(`Cloudflare Workers AI connected (${res.model}, ${res.latencyMs} ms).`);
+      setCfTestError(null);
+      setBannerSuccess(`Cloudflare FLUX.1 schnell connected (${res.latencyMs} ms).`);
       await refreshProviderStatuses();
     } catch (err) {
-      handleFailure(err, 'Cloudflare Workers AI connection test failed.');
+      if (!isMountedRef.current) return;
+      if (err instanceof MusicAdminError && err.code === 'unauthorized') {
+        onUnauthorizedRef.current();
+      }
+      const msg = sanitizeSecretText(
+        err instanceof Error ? err.message : 'Cloudflare Workers AI connection test failed.'
+      );
+      // Preserve saved credential state (`cfStatus`) while displaying exact failure reason
+      setCfTestError(msg);
+      setBannerError(msg);
     } finally {
       if (isMountedRef.current) setIsTestingCf(false);
     }
@@ -460,9 +534,12 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     setBannerError(null);
     setBannerSuccess(null);
     setCfTestResult(null);
+    setCfTestError(null);
+    setCfLoadError(null);
     setIsRemovingCf(true);
     try {
       const updated = await removeCloudflareConfig(adminClient);
+      if (!isMountedRef.current) return;
       setCfStatus(updated);
       setConfirmRemoveCf(false);
       setBannerSuccess('Stored Cloudflare Workers AI credentials removed from server.');
@@ -807,38 +884,114 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   }, [filteredQualityItems, qualityPage]);
 
   const isCfConfigured = Boolean(cfStatus?.configured);
+  const isCfAccountConfigured = Boolean(cfStatus?.accountIdConfigured);
+  const isCfTokenConfigured = Boolean(cfStatus?.apiTokenConfigured);
   const isGeminiConfigured = Boolean(geminiStatus?.configured);
   const autoEnabled = queueStatus?.autoEnabled ?? cfStatus?.autoEnabled ?? true;
   const quotaBlockedUntil = queueStatus?.quota?.blockedUntil || null;
   const isQuotaBlocked = Boolean(quotaBlockedUntil && Date.parse(quotaBlockedUntil) > Date.now());
   const totalQueuePages = Math.max(1, Math.ceil((queueStatus?.totalJobs || 0) / QUEUE_PAGE_SIZE));
 
+  const cfLifecycleState: CloudflareLifecycleState = useMemo(() => {
+    if (isSavingCf) return 'SAVING';
+    if (isTestingCf) return 'TESTING';
+    if (isLoadingCfStatus && !cfStatus && !cfLoadError) return 'CHECKING';
+    if (cfLoadError && !cfStatus) return 'SERVER_ERROR';
+    if (!isCfConfigured) return 'NOT_CONFIGURED';
+    if (cfTestError) return 'CONNECTION_FAILED';
+    if (cfTestResult?.ok) return 'CONNECTED';
+    return 'SAVED';
+  }, [
+    isSavingCf,
+    isTestingCf,
+    isLoadingCfStatus,
+    cfStatus,
+    cfLoadError,
+    isCfConfigured,
+    cfTestError,
+    cfTestResult?.ok,
+  ]);
+
+  const cfLifecycleBadge = useMemo(() => {
+    switch (cfLifecycleState) {
+      case 'SAVING':
+        return {
+          label: 'SAVING',
+          dot: 'bg-cyan-400 animate-pulse',
+          tone: 'bg-cyan-950/60 border-cyan-500/40 text-cyan-200',
+        };
+      case 'TESTING':
+        return {
+          label: 'TESTING',
+          dot: 'bg-sky-400 animate-pulse',
+          tone: 'bg-sky-950/60 border-sky-500/40 text-sky-200',
+        };
+      case 'CHECKING':
+        return {
+          label: 'CHECKING',
+          dot: 'bg-slate-400 animate-pulse',
+          tone: 'bg-slate-950 border-slate-800 text-slate-300',
+        };
+      case 'SERVER_ERROR':
+        return {
+          label: 'SERVER ERROR',
+          dot: 'bg-rose-400',
+          tone: 'bg-rose-950/60 border-rose-500/40 text-rose-200',
+        };
+      case 'CONNECTED':
+        return {
+          label: 'CONNECTED',
+          dot: 'bg-emerald-400',
+          tone: 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300',
+        };
+      case 'CONNECTION_FAILED':
+        return {
+          label: 'CONNECTION FAILED',
+          dot: 'bg-rose-400',
+          tone: 'bg-rose-950/60 border-rose-500/40 text-rose-200',
+        };
+      case 'SAVED':
+        return {
+          label: 'SAVED',
+          dot: 'bg-emerald-400',
+          tone: 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300',
+        };
+      case 'NOT_CONFIGURED':
+      default:
+        return {
+          label: 'NOT CONFIGURED',
+          dot: 'bg-amber-400',
+          tone: 'bg-amber-950/45 border-amber-500/35 text-amber-200',
+        };
+    }
+  }, [cfLifecycleState]);
+
   const renderSongSelectorCard = () => (
-    <div className="p-4 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <label htmlFor="ai-song-select" className="text-xs font-semibold text-slate-300">
+    <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 min-w-0">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+        <label htmlFor="ai-song-select" className="text-xs font-semibold text-slate-300 truncate">
           Selected Track ({activeCategoryMeta.title})
         </label>
-        <span className="text-xs font-mono tabular-nums text-slate-400">
+        <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
           {filteredPickerSongs.length > PICKER_MAX_OPTIONS
-            ? `Showing ${PICKER_MAX_OPTIONS} of ${filteredPickerSongs.length} (refine search)`
+            ? `Showing ${PICKER_MAX_OPTIONS} of ${filteredPickerSongs.length}`
             : `${filteredPickerSongs.length} / ${songs.length} tracks`}
         </span>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-        <div className="md:col-span-5 relative">
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 min-w-0">
+        <div className="md:col-span-5 relative min-w-0">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={songPickerSearch}
             onChange={(e) => setSongPickerSearch(e.target.value)}
-            placeholder="Filter tracks by title, artist, filename..."
+            placeholder="Filter by title, artist, filename..."
             className="w-full min-h-[42px] pl-9 pr-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
           />
         </div>
 
-        <div className="md:col-span-7">
+        <div className="md:col-span-7 min-w-0">
           <select
             id="ai-song-select"
             value={selectedSong?.id || ''}
@@ -860,13 +1013,13 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       </div>
 
       {selectedSong && (
-        <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-          <span className="truncate">
+        <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 min-w-0">
+          <span className="min-w-0 break-all">
             File: <span className="font-mono text-slate-200">{selectedSong.file_name}</span>
           </span>
-          <div className="flex items-center gap-4 font-mono tabular-nums shrink-0">
+          <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
             <span>
-              Duration: {Math.floor((selectedSong.duration || 0) / 60)}:
+              {Math.floor((selectedSong.duration || 0) / 60)}:
               {String(Math.floor((selectedSong.duration || 0) % 60)).padStart(2, '0')}
             </span>
             <span className={hasValidRealCoverUrl(selectedSong.cover_url) ? 'text-emerald-300' : 'text-amber-300'}>
@@ -879,987 +1032,319 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   );
 
   return (
-    <div className="space-y-5">
-      {/* Top Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-900/90 border border-slate-800 p-4 sm:p-5 rounded-xl">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-300 shrink-0">
-            <Sparkles className="w-5 h-5" />
-          </div>
-          <div>
-            <h2 className="text-base sm:text-lg font-bold text-white">AI Music Manager &amp; Automatic Artwork</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Automatic original ninja anime cover generation via Cloudflare FLUX.1 schnell, persistent background queue, metadata enrichment, and catalog audits.
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <span
-            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 ${
-              isLoadingCfStatus
-                ? 'bg-slate-950 border-slate-800 text-slate-400'
-                : isCfConfigured
-                ? 'bg-emerald-950/50 border-emerald-500/30 text-emerald-300'
-                : 'bg-amber-950/40 border-amber-500/30 text-amber-200'
-            }`}
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                isCfConfigured ? 'bg-emerald-400' : 'bg-amber-400'
-              }`}
-            />
-            {isLoadingCfStatus
-              ? 'Checking Cloudflare AI...'
-              : isCfConfigured
-              ? `Cloudflare FLUX.1 Ready (${cfStatus?.accountIdHint || 'Server'})`
-              : 'Cloudflare AI Not Configured'}
-          </span>
-
-          <button
-            type="button"
-            onClick={() => {
-              loadCatalogSongs();
-              refreshQueueStatus(false);
-            }}
-            disabled={isLoadingSongs || isLoadingQueue}
-            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer transition"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSongs || isLoadingQueue ? 'animate-spin text-cyan-400' : ''}`} />
-            <span>Reload</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Isolated Catalog Switcher */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        {CLOUD_CATEGORIES.map((cat) => {
-          const isActive = activeCategory === cat.key;
-          const cfg = SupabaseService.getCategoryConfig(cat.key);
-          return (
-            <button
-              key={cat.key}
-              type="button"
-              onClick={() => setActiveCategory(cat.key)}
-              className={`min-h-[56px] px-4 py-3 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-3 ${
-                isActive
-                  ? 'bg-slate-900 border-cyan-400/80'
-                  : 'bg-slate-950/80 border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <div className="min-w-0">
-                <span className="text-[11px] font-medium text-slate-400 block">{cat.badge}</span>
-                <span className="text-sm font-bold text-white truncate block">{cat.title}</span>
+    <div className="max-w-6xl w-full mx-auto flex-1 min-h-0 flex flex-col overflow-x-hidden">
+      {/* Scrollable Body Inside Panel (extra bottom padding keeps cards clear of compact bottom nav) */}
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden space-y-4 pb-6">
+        {/* Compact Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900/90 border border-slate-800 p-3.5 sm:p-4 rounded-xl min-w-0">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-300 shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm sm:text-base font-bold text-white leading-tight">
+                  AI Music Manager
+                </h2>
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-cyan-300">
+                  {activeNavMeta.label}
+                </span>
               </div>
-              <span
-                className={`text-[11px] font-mono ${
-                  cfg.isConfigured ? 'text-emerald-400' : 'text-amber-400'
-                }`}
-              >
-                {cfg.isConfigured ? 'Isolated' : 'Unset'}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+              <p className="text-xs text-slate-400 mt-0.5 leading-snug">
+                FLUX.1 schnell auto-artwork, metadata tools, catalog diagnostics, and server AI settings.
+              </p>
+            </div>
+          </div>
 
-      {/* Sub-navigation tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 pb-0.5">
-        {[
-          { id: 'artwork_pipeline' as const, label: 'Auto Artwork Queue', icon: ImageIcon },
-          { id: 'metadata_assistant' as const, label: 'AI Metadata & MusicBrainz', icon: Wand2 },
-          { id: 'duplicate_scanner' as const, label: 'Duplicate Scanner', icon: CopyCheck },
-          { id: 'quality_checker' as const, label: 'Music Quality Checker', icon: ShieldCheck },
-          { id: 'provider_settings' as const, label: 'AI Providers & API', icon: KeyRound },
-        ].map((item) => {
-          const Icon = item.icon;
-          const active = subTab === item.id;
-          return (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              key={item.id}
+              type="button"
+              onClick={() => setSubTab('provider_settings')}
+              className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition ${cfLifecycleBadge.tone}`}
+              title="Open AI Providers & Cloudflare Settings"
+            >
+              <span className={`w-2 h-2 rounded-full shrink-0 ${cfLifecycleBadge.dot}`} />
+              <span>CF: {cfLifecycleBadge.label}</span>
+            </button>
+
+            <button
               type="button"
               onClick={() => {
-                setSubTab(item.id);
-                setBannerError(null);
+                void refreshProviderStatuses();
+                void loadCatalogSongs();
+                void refreshQueueStatus(false);
               }}
-              className={`min-h-[42px] px-3.5 py-2 text-xs font-semibold border-b-2 transition flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                active
-                  ? 'border-cyan-400 text-cyan-300 bg-cyan-500/8'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
+              disabled={isLoadingSongs || isLoadingQueue || isLoadingCfStatus}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer transition"
             >
-              <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span>{item.label}</span>
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  isLoadingSongs || isLoadingQueue || isLoadingCfStatus ? 'animate-spin text-cyan-400' : ''
+                }`}
+              />
+              <span>Reload</span>
             </button>
-          );
-        })}
-      </div>
-
-      {/* Global notifications */}
-      {bannerSuccess && (
-        <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2.5">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span className="flex-1">{bannerSuccess}</span>
-          <button
-            type="button"
-            onClick={() => setBannerSuccess(null)}
-            className="text-emerald-300 hover:text-white px-1 cursor-pointer"
-          >
-            Dismiss
-          </button>
+          </div>
         </div>
-      )}
 
-      {(bannerError || catalogError) && (
-        <div className="p-3.5 rounded-xl bg-rose-950/45 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2.5">
-          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-          <span className="flex-1">{bannerError || catalogError}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setBannerError(null);
-              setCatalogError(null);
-            }}
-            className="text-rose-300 hover:text-white px-1 cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {/* =========================================================================
-          TOOL 1: AUTOMATIC AI ARTWORK PIPELINE & QUEUE
-         ========================================================================= */}
-      {subTab === 'artwork_pipeline' && (
-        <div className="space-y-4">
-          {!isLoadingCfStatus && !isCfConfigured && (
-            <div className="p-4 rounded-xl bg-amber-950/35 border border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <Cloud className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-                <div className="text-xs space-y-1">
-                  <p className="font-semibold text-amber-100">
-                    Cloudflare Workers AI not configured yet
-                  </p>
-                  <p className="text-amber-200/80 leading-relaxed">
-                    Add your Cloudflare Account ID &amp; API Token under AI Providers &amp; API to enable free-tier FLUX.1 schnell automatic ninja anime cover generation (no Google billing required).
-                  </p>
-                </div>
-              </div>
+        {/* Isolated Catalog Switcher (strict canonical keys only) */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {CLOUD_CATEGORIES.map((cat) => {
+            const isActive = activeCategory === cat.key;
+            const cfg = SupabaseService.getCategoryConfig(cat.key);
+            return (
               <button
+                key={cat.key}
                 type="button"
-                onClick={() => setSubTab('provider_settings')}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs shrink-0 cursor-pointer transition"
-              >
-                Configure Cloudflare AI
-              </button>
-            </div>
-          )}
-
-          {cfStatus && !cfStatus.queueTablesReady && (
-            <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/35 text-xs text-rose-200 space-y-1">
-              <p className="font-semibold">Artwork Queue Database Migration Needed</p>
-              <p>
-                Run <code className="font-mono text-rose-100">supabase/migrations/005_ai_artwork_pipeline.sql</code> on JTEC Main SQL Editor and redeploy <code className="font-mono text-rose-100">music-admin</code>.
-              </p>
-            </div>
-          )}
-
-          {isQuotaBlocked && (
-            <div className="p-4 rounded-xl bg-amber-950/45 border border-amber-500/40 text-xs text-amber-100 flex items-start gap-3">
-              <Clock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="font-bold">Cloudflare Rate / Daily Quota Cooldown Active</p>
-                <p className="text-amber-200/85">
-                  {queueStatus?.quota?.lastError || 'Workers AI limit reached.'} Waiting jobs are preserved safely in <span className="font-mono">retry_wait</span> and will resume automatically after{' '}
-                  <span className="font-mono font-semibold">{new Date(quotaBlockedUntil!).toLocaleString()}</span>.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Automation Master Switch & Scan Controls */}
-          <div className="p-4 sm:p-5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-4">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2.5">
-                  <h3 className="text-sm font-bold text-white">Automatic Cover Artwork Engine</h3>
-                  <span
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
-                      autoEnabled
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
-                        : 'bg-slate-800 text-slate-300 border border-slate-700'
-                    }`}
-                  >
-                    {autoEnabled ? 'AUTO ON' : 'AUTO OFF'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400">
-                  Uploads missing real artwork are automatically analyzed, illustrated as original 1:1 ninja anime art via <span className="font-mono text-slate-300">@cf/black-forest-labs/flux-1-schnell</span>, saved to the song&apos;s own catalog bucket, and attached without overwriting existing covers.
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleToggleAutoGeneration}
-                disabled={isTogglingAuto}
-                className={`min-h-[42px] px-4 py-2 rounded-lg font-bold text-xs flex items-center gap-2 shrink-0 cursor-pointer transition ${
-                  autoEnabled
-                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                onClick={() => setActiveCategory(cat.key)}
+                className={`min-h-[52px] px-3.5 py-2.5 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 min-w-0 ${
+                  isActive
+                    ? 'bg-slate-900 border-cyan-400/80'
+                    : 'bg-slate-950/80 border-slate-800 hover:border-slate-700'
                 }`}
               >
-                <Power className="w-4 h-4" />
-                <span>{isTogglingAuto ? 'Updating...' : autoEnabled ? 'Auto Generation: ON' : 'Auto Generation: OFF'}</span>
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => handleScanExistingSongs('current')}
-                disabled={isScanningCovers}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-              >
-                <Search className={`w-3.5 h-3.5 ${isScanningCovers ? 'animate-spin' : ''}`} />
-                <span>
-                  Scan {activeCategoryMeta.title} ({missingCoversInSelectedCatalog} missing)
+                <div className="min-w-0">
+                  <span className="text-[11px] font-medium text-slate-400 block truncate">{cat.badge}</span>
+                  <span className="text-xs sm:text-sm font-bold text-white truncate block">{cat.title}</span>
+                </div>
+                <span
+                  className={`text-[11px] font-mono shrink-0 ${
+                    cfg.isConfigured ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
+                >
+                  {cfg.isConfigured ? 'Isolated' : 'Unset'}
                 </span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => handleScanExistingSongs('all')}
-                disabled={isScanningCovers}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Scan All Catalogs (Love &amp; Chill, Afrobeat, Nasheed)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleProcessQueueBatch}
-                disabled={isProcessingQueue || !isCfConfigured}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-              >
-                <Play className={`w-3.5 h-3.5 ${isProcessingQueue ? 'animate-pulse' : ''}`} />
-                <span>{isProcessingQueue ? 'Processing Batch...' : 'Run Queue Batch'}</span>
-              </button>
-
-              {((queueStatus?.counts?.failed || 0) + (queueStatus?.counts?.retry_wait || 0)) > 0 && (
-                <button
-                  type="button"
-                  onClick={handleRetryFailedJobs}
-                  disabled={isRetryingFailed}
-                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-semibold text-amber-200 flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                >
-                  <RotateCcw className={`w-3.5 h-3.5 ${isRetryingFailed ? 'animate-spin' : ''}`} />
-                  <span>Retry Failed / Waiting</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Live Job Queue Counts */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-              <span className="text-[11px] text-slate-400 block">Pending Jobs</span>
-              <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
-                {queueStatus?.counts?.pending ?? 0}
-              </strong>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-              <span className="text-[11px] text-slate-400 block">Currently Processing</span>
-              <strong className="text-lg font-bold text-sky-300 font-mono tabular-nums">
-                {queueStatus?.counts?.processing ?? 0}
-              </strong>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-              <span className="text-[11px] text-slate-400 block">Retry Wait / Quota</span>
-              <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
-                {queueStatus?.counts?.retry_wait ?? 0}
-              </strong>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-              <span className="text-[11px] text-slate-400 block">Completed Covers</span>
-              <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
-                {queueStatus?.counts?.completed ?? 0}
-              </strong>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-              <span className="text-[11px] text-slate-400 block">Failed Jobs</span>
-              <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
-                {queueStatus?.counts?.failed ?? 0}
-              </strong>
-            </div>
-          </div>
-
-          {/* Queue Filter & Paginated Table */}
-          <div className="p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { id: 'all', label: 'All Jobs' },
-                    { id: 'pending', label: 'Pending' },
-                    { id: 'processing', label: 'Processing' },
-                    { id: 'retry_wait', label: 'Retry Wait' },
-                    { id: 'completed', label: 'Completed' },
-                    { id: 'failed', label: 'Failed' },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => {
-                      setJobFilter(f.id);
-                      setQueuePage(0);
-                    }}
-                    className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-medium cursor-pointer transition ${
-                      jobFilter === f.id
-                        ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-
-              <span className="text-xs font-mono tabular-nums text-slate-400">
-                Page {queuePage + 1} / {totalQueuePages} ({queueStatus?.totalJobs ?? 0} total)
-              </span>
-            </div>
-
-            {!queueStatus || queueStatus.jobs.length === 0 ? (
-              <div className="p-8 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
-                <p className="font-semibold text-slate-200">No Artwork Jobs in This View</p>
-                <p>New music uploads without a cover enqueue automatically, or click &quot;Scan&quot; above to recover existing songs.</p>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
-                {queueStatus.jobs.map((job) => {
-                  const statusTone =
-                    job.status === 'completed'
-                      ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
-                      : job.status === 'failed'
-                      ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
-                      : job.status === 'retry_wait'
-                      ? 'text-amber-200 bg-amber-500/15 border-amber-500/30'
-                      : job.status === 'pending'
-                      ? 'text-cyan-200 bg-cyan-500/15 border-cyan-500/30'
-                      : 'text-sky-200 bg-sky-500/15 border-sky-500/30';
-
-                  return (
-                    <div
-                      key={job.id}
-                      className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center">
-                          {job.generated_cover_url ? (
-                            <img
-                              src={job.generated_cover_url}
-                              alt={job.song_title || 'Cover'}
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <ImageIcon className="w-4 h-4 text-slate-600" />
-                          )}
-                        </div>
-                        <div className="min-w-0 space-y-0.5">
-                          <p className="font-semibold text-white truncate">
-                            {job.song_title || 'Untitled'}{' '}
-                            <span className="font-normal text-slate-400">· {job.song_artist || 'Unknown'}</span>
-                          </p>
-                          <p className="text-[11px] font-mono text-slate-400 truncate">
-                            Catalog: {job.target_project}
-                            {job.prompt_summary ? ` · ${job.prompt_summary}` : ''}
-                            {job.attempts > 0 ? ` · Attempt ${job.attempts}/${job.max_attempts}` : ''}
-                          </p>
-                          {job.error_message && (
-                            <p className="text-[11px] text-amber-300/90 truncate">{job.error_message}</p>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        {job.next_retry_at && job.status === 'retry_wait' && (
-                          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                            Retry: {new Date(job.next_retry_at).toLocaleTimeString()}
-                          </span>
-                        )}
-                        <span className={`px-2 py-0.5 rounded border text-[11px] font-mono uppercase ${statusTone}`}>
-                          {job.status}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {totalQueuePages > 1 && (
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setQueuePage((p) => Math.max(0, p - 1))}
-                  disabled={queuePage === 0}
-                  className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                  <span>Prev</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQueuePage((p) => Math.min(totalQueuePages - 1, p + 1))}
-                  disabled={queuePage >= totalQueuePages - 1}
-                  className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                >
-                  <span>Next</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Optional Single-Track Explicit Enqueue / Regenerate Override */}
-          <div className="space-y-3">
-            {renderSongSelectorCard()}
-            {selectedSong && (
-              <div className="p-4 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div className="space-y-1">
-                  <p className="font-semibold text-white">Single-Track Queue Override ({selectedSong.title})</p>
-                  <p className="text-slate-400">
-                    Existing valid artwork is protected automatically. Check override only if you explicitly want to replace this track&apos;s current cover.
-                  </p>
-                  {hasValidRealCoverUrl(selectedSong.cover_url) && (
-                    <label className="inline-flex items-center gap-2 text-amber-200 pt-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={forceSingleOverwrite}
-                        onChange={(e) => setForceSingleOverwrite(e.target.checked)}
-                        className="rounded border-slate-600 bg-slate-950 text-cyan-500"
-                      />
-                      <span>Allow regenerating and replacing existing cover for this song</span>
-                    </label>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleEnqueueSelectedSong}
-                  disabled={
-                    isQueueingSingle ||
-                    (hasValidRealCoverUrl(selectedSong.cover_url) && !forceSingleOverwrite)
-                  }
-                  className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>{isQueueingSingle ? 'Queueing...' : 'Queue Selected Track'}</span>
-                </button>
-              </div>
-            )}
-          </div>
+            );
+          })}
         </div>
-      )}
 
-      {/* =========================================================================
-          TOOL 2: AI METADATA ASSISTANT & MUSICBRAINZ INTEGRATION
-         ========================================================================= */}
-      {subTab === 'metadata_assistant' && (
-        <div className="space-y-4">
-          {!isLoadingGeminiStatus && !isGeminiConfigured && (
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-              <div>
-                <p className="font-semibold text-slate-200">Gemini Text Assistant Optional</p>
-                <p className="text-slate-400 mt-0.5">
-                  MusicBrainz lookup and manual metadata saving work immediately. Add a Gemini API key only if you want optional AI title/mood suggestions.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSubTab('provider_settings')}
-                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 font-semibold shrink-0 cursor-pointer"
-              >
-                Open API Settings
-              </button>
-            </div>
-          )}
-
-          {renderSongSelectorCard()}
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Editable Metadata Approval Form */}
-            <form
-              onSubmit={handleSaveApprovedMetadata}
-              className="lg:col-span-6 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4"
+        {/* Global notifications */}
+        {bannerSuccess && (
+          <div className="p-3 rounded-xl bg-emerald-950/50 border border-emerald-500/35 text-xs text-emerald-200 flex items-start gap-2.5 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <span className="flex-1 break-words min-w-0">{bannerSuccess}</span>
+            <button
+              type="button"
+              onClick={() => setBannerSuccess(null)}
+              className="text-emerald-300 hover:text-white px-1 cursor-pointer shrink-0"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-white">Metadata Editor &amp; Approval</h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Review, edit, and approve changes before writing to Supabase.
-                  </p>
-                </div>
+              Dismiss
+            </button>
+          </div>
+        )}
 
+        {(bannerError || catalogError || cfLoadError) && (
+          <div className="p-3 rounded-xl bg-rose-950/45 border border-rose-500/35 text-xs text-rose-200 flex items-start gap-2.5 min-w-0">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span className="flex-1 break-words min-w-0">
+              {bannerError || catalogError || cfLoadError}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setBannerError(null);
+                setCatalogError(null);
+                setCfLoadError(null);
+              }}
+              className="text-rose-300 hover:text-white px-1 cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* =========================================================================
+            TOOL 1: AUTOMATIC AI ARTWORK PIPELINE & QUEUE
+           ========================================================================= */}
+        {subTab === 'artwork_pipeline' && (
+          <div className="space-y-4 min-w-0">
+            {!isLoadingCfStatus && !cfLoadError && !isCfConfigured && (
+              <div className="p-3.5 sm:p-4 rounded-xl bg-amber-950/35 border border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Cloud className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-xs space-y-1 min-w-0">
+                    <p className="font-semibold text-amber-100">
+                      Cloudflare Workers AI: NOT CONFIGURED
+                    </p>
+                    <p className="text-amber-200/80 leading-relaxed">
+                      Add your Cloudflare Account ID and API Token under AI Providers to enable FLUX.1 schnell automatic cover generation.
+                    </p>
+                  </div>
+                </div>
                 <button
                   type="button"
-                  onClick={handleAnalyzeWithAi}
-                  disabled={!selectedSong || isAnalyzingMetadata || isSavingMetadata}
-                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                  onClick={() => setSubTab('provider_settings')}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs shrink-0 cursor-pointer transition"
                 >
-                  <Wand2 className={`w-3.5 h-3.5 ${isAnalyzingMetadata ? 'animate-spin' : ''}`} />
-                  <span>{isAnalyzingMetadata ? 'Analyzing...' : 'Analyze with Gemini AI'}</span>
+                  Open AI Providers
                 </button>
               </div>
+            )}
 
-              {aiSuggestion && (
-                <div className="p-3 rounded-lg bg-cyan-950/35 border border-cyan-500/30 text-xs space-y-1">
-                  <span className="font-semibold text-cyan-300 block">Gemini AI Suggestion Loaded</span>
-                  <p className="text-slate-300">{aiSuggestion.reasoning}</p>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2 space-y-1">
-                  <label className="text-xs font-medium text-slate-300 block">Title</label>
-                  <input
-                    type="text"
-                    required
-                    value={editTitle}
-                    onChange={(e) => setEditTitle(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300 block">Artist</label>
-                  <input
-                    type="text"
-                    value={editArtist}
-                    onChange={(e) => setEditArtist(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300 block">Genre</label>
-                  <input
-                    type="text"
-                    value={editGenre}
-                    onChange={(e) => setEditGenre(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300 block">Album</label>
-                  <input
-                    type="text"
-                    value={editAlbum}
-                    onChange={(e) => setEditAlbum(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300 block">Mood</label>
-                  <input
-                    type="text"
-                    value={editMood}
-                    onChange={(e) => setEditMood(e.target.value)}
-                    placeholder="e.g. Warm Acoustic, Electric Groove"
-                    className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2 flex flex-wrap items-center gap-2.5">
-                <button
-                  type="submit"
-                  disabled={!selectedSong || isSavingMetadata}
-                  className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{isSavingMetadata ? 'Saving...' : 'Approve & Save Changes'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!selectedSong) return;
-                    setEditTitle(selectedSong.title || '');
-                    setEditArtist(selectedSong.artist || '');
-                    setEditGenre(selectedSong.genre || '');
-                    setEditAlbum(selectedSong.album || 'Single');
-                    setEditMood(selectedSong.mood || '');
-                    setAiSuggestion(null);
-                  }}
-                  disabled={!selectedSong || isSavingMetadata}
-                  className="min-h-[42px] px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 cursor-pointer"
-                >
-                  Reset
-                </button>
-              </div>
-            </form>
-
-            {/* MusicBrainz Identification Panel */}
-            <div className="lg:col-span-6 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Disc3 className="w-4 h-4 text-cyan-400" />
-                  <span>MusicBrainz Track Identification</span>
-                </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Look up canonical recording metadata and release tags directly via MusicBrainz API.
+            {cfStatus && !cfStatus.queueTablesReady && (
+              <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/35 text-xs text-rose-200 space-y-1">
+                <p className="font-semibold">Artwork Queue Database Migration Needed</p>
+                <p className="break-words">
+                  Run <code className="font-mono text-rose-100 break-all">supabase/migrations/005_ai_artwork_pipeline.sql</code> on JTEC Main SQL Editor and redeploy <code className="font-mono text-rose-100">music-admin</code>.
                 </p>
               </div>
+            )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <input
-                  type="text"
-                  value={mbQueryTitle}
-                  onChange={(e) => setMbQueryTitle(e.target.value)}
-                  placeholder="Recording title query..."
-                  className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                />
-                <input
-                  type="text"
-                  value={mbQueryArtist}
-                  onChange={(e) => setMbQueryArtist(e.target.value)}
-                  placeholder="Artist query..."
-                  className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                />
-              </div>
-
-              <button
-                type="button"
-                onClick={handleMusicBrainzSearch}
-                disabled={!selectedSong || isSearchingMb}
-                className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-              >
-                <Globe className={`w-3.5 h-3.5 text-cyan-400 ${isSearchingMb ? 'animate-spin' : ''}`} />
-                <span>{isSearchingMb ? 'Querying MusicBrainz...' : 'Search MusicBrainz'}</span>
-              </button>
-
-              {mbError && (
-                <div className="p-3 rounded-lg bg-rose-950/35 border border-rose-500/30 text-xs text-rose-200">
-                  {mbError}
-                </div>
-              )}
-
-              <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
-                {mbResults.length === 0 && !isSearchingMb && !mbError && (
-                  <p className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-800 rounded-lg">
-                    Run a MusicBrainz lookup to compare official recording matches.
+            {isQuotaBlocked && (
+              <div className="p-3.5 rounded-xl bg-amber-950/45 border border-amber-500/40 text-xs text-amber-100 flex items-start gap-3">
+                <Clock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <p className="font-bold">Cloudflare Rate / Daily Quota Cooldown Active</p>
+                  <p className="text-amber-200/85 break-words">
+                    {queueStatus?.quota?.lastError || 'Workers AI limit reached.'} Waiting jobs are preserved safely in <span className="font-mono">retry_wait</span> and will resume automatically after{' '}
+                    <span className="font-mono font-semibold">{new Date(quotaBlockedUntil!).toLocaleString()}</span>.
                   </p>
-                )}
+                </div>
+              </div>
+            )}
 
-                {mbResults.map((cand) => {
-                  const isPicked = selectedMbMatch?.recordingId === cand.recordingId;
-                  return (
-                    <div
-                      key={cand.recordingId}
-                      className={`p-3 rounded-lg border space-y-2 ${
-                        isPicked
-                          ? 'bg-cyan-950/30 border-cyan-500/45'
-                          : 'bg-slate-950 border-slate-800'
+            {/* Automation Master Switch & Scan Controls */}
+            <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-4 min-w-0">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-white">Automatic Cover Artwork Engine</h3>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
+                        autoEnabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                          : 'bg-slate-800 text-slate-300 border border-slate-700'
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-white truncate">{cand.title}</p>
-                          <p className="text-xs text-slate-300 truncate">{cand.artist}</p>
-                          <p className="text-[11px] text-slate-400 truncate">
-                            {cand.album} {cand.releaseDate ? `· ${cand.releaseDate}` : ''}
-                            {cand.suggestedGenre ? ` · ${cand.suggestedGenre}` : ''}
-                          </p>
-                        </div>
-                        <span className="text-[11px] font-mono tabular-nums text-cyan-300 shrink-0">
-                          {cand.score}% match
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <a
-                          href={cand.musicBrainzUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] text-slate-400 hover:text-cyan-300 inline-flex items-center gap-1"
-                        >
-                          <span>MusicBrainz</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-
-                        <button
-                          type="button"
-                          onClick={() => handleApplyMusicBrainzCandidate(cand)}
-                          className="min-h-[32px] px-3 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[11px] font-semibold text-cyan-200 cursor-pointer"
-                        >
-                          Apply to Editor
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =========================================================================
-          TOOL 3: INDEXED DUPLICATE SCANNER
-         ========================================================================= */}
-      {subTab === 'duplicate_scanner' && (
-        <div className="space-y-4">
-          <div className="p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h3 className="text-sm font-bold text-white">Catalog Duplicate Scanner ({activeCategoryMeta.title})</h3>
-              <p className="text-xs text-slate-400">
-                Uses indexed SHA-256 hashes, inverted title-token matching, and exact filename+size buckets. Read-only: never deletes tracks automatically.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleRunDuplicateScan}
-              disabled={isLoadingSongs || songs.length === 0}
-              className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer shrink-0 transition"
-            >
-              <CopyCheck className="w-4 h-4" />
-              <span>Scan for Duplicates</span>
-            </button>
-          </div>
-
-          {duplicateReport && (
-            <>
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Tracks Scanned</span>
-                  <strong className="text-lg font-bold text-white font-mono tabular-nums">
-                    {duplicateReport.totalTracks}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Duplicate Groups</span>
-                  <strong className="text-lg font-bold text-white font-mono tabular-nums">
-                    {duplicateReport.duplicateGroupCount}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Exact SHA-256 Groups</span>
-                  <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
-                    {duplicateReport.exactHashGroupCount}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Metadata / File Groups</span>
-                  <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
-                    {duplicateReport.metadataGroupCount + duplicateReport.fileMatchGroupCount}
-                  </strong>
-                </div>
-              </div>
-
-              {duplicateReport.groups.length === 0 ? (
-                <div className="p-10 text-center rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
-                  <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
-                  <p className="text-sm font-bold text-white">No Duplicate Songs Detected</p>
-                  <p className="text-xs text-slate-400">
-                    All {duplicateReport.totalTracks} tracks in {activeCategoryMeta.title} have unique hashes and distinct metadata.
+                      {autoEnabled ? 'AUTO ON' : 'AUTO OFF'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Uploads missing real artwork are illustrated as 1:1 anime art via{' '}
+                    <span className="font-mono text-slate-300 break-all">@cf/black-forest-labs/flux-1-schnell</span> and saved to each catalog&apos;s own artwork bucket.
                   </p>
                 </div>
-              ) : (
-                <div className="space-y-3">
-                  {paginatedDuplicateGroups.map((group) => (
-                    <div
-                      key={group.id}
-                      className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <span className="text-xs font-bold text-amber-300">{group.reasonLabel}</span>
-                          <p className="text-xs text-slate-400 mt-0.5">{group.details}</p>
-                        </div>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-300">
-                          {group.tracks.length} tracks ({group.confidence} confidence)
-                        </span>
-                      </div>
 
-                      <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
-                        {group.tracks.map((track) => (
-                          <div
-                            key={track.id}
-                            className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <p className="font-semibold text-white truncate">
-                                {track.title} — <span className="text-slate-300 font-normal">{track.artist}</span>
-                              </p>
-                              <p className="text-[11px] font-mono text-slate-400 truncate">
-                                {track.file_name} · ID: {track.id}
-                                {track.file_hash ? ` · Hash: ${track.file_hash.slice(0, 18)}...` : ''}
-                              </p>
-                            </div>
-                            <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums text-[11px] text-slate-400">
-                              <span>
-                                {track.file_size
-                                  ? `${(track.file_size / (1024 * 1024)).toFixed(2)} MB`
-                                  : 'N/A'}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedSongId(track.id);
-                                  setSubTab('metadata_assistant');
-                                }}
-                                className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-sans font-semibold cursor-pointer"
-                              >
-                                Inspect
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-
-                  {duplicateReport.groups.length > DIAGNOSTICS_PAGE_SIZE && (
-                    <div className="flex items-center justify-between pt-2 text-xs text-slate-400">
-                      <span className="font-mono">
-                        Page {duplicatePage + 1} / {Math.ceil(duplicateReport.groups.length / DIAGNOSTICS_PAGE_SIZE)}
-                      </span>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setDuplicatePage((p) => Math.max(0, p - 1))}
-                          disabled={duplicatePage === 0}
-                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
-                        >
-                          Prev
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDuplicatePage((p) =>
-                              Math.min(Math.ceil(duplicateReport.groups.length / DIAGNOSTICS_PAGE_SIZE) - 1, p + 1)
-                            )
-                          }
-                          disabled={(duplicatePage + 1) * DIAGNOSTICS_PAGE_SIZE >= duplicateReport.groups.length}
-                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
-                        >
-                          Next
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      {/* =========================================================================
-          TOOL 4: PAGINATED MUSIC QUALITY CHECKER
-         ========================================================================= */}
-      {subTab === 'quality_checker' && (
-        <div className="space-y-4">
-          <div className="p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="space-y-2">
-              <div>
-                <h3 className="text-sm font-bold text-white">Catalog Music Quality Checker ({activeCategoryMeta.title})</h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Detects missing artwork, incomplete or messy metadata, invalid audio formats, and broken audio URLs.
-                </p>
+                <button
+                  type="button"
+                  onClick={handleToggleAutoGeneration}
+                  disabled={isTogglingAuto}
+                  className={`min-h-[42px] px-4 py-2 rounded-lg font-bold text-xs flex items-center justify-center gap-2 shrink-0 cursor-pointer transition ${
+                    autoEnabled
+                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                  }`}
+                >
+                  <Power className="w-4 h-4" />
+                  <span>{isTogglingAuto ? 'Updating...' : autoEnabled ? 'Auto Generation: ON' : 'Auto Generation: OFF'}</span>
+                </button>
               </div>
-              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={checkLiveAudioUrls}
-                  onChange={(e) => setCheckLiveAudioUrls(e.target.checked)}
-                  disabled={isAuditingQuality}
-                  className="rounded border-slate-600 bg-slate-950 text-cyan-500"
-                />
-                <span>Probe live audio file URL reachability (HTTP HEAD/Range, concurrency 3)</span>
-              </label>
+
+              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => handleScanExistingSongs('current')}
+                  disabled={isScanningCovers}
+                  className="min-h-[40px] px-3 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <Search className={`w-3.5 h-3.5 shrink-0 ${isScanningCovers ? 'animate-spin' : ''}`} />
+                  <span>
+                    Scan {activeCategoryMeta.title} ({missingCoversInSelectedCatalog} missing)
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleScanExistingSongs('all')}
+                  disabled={isScanningCovers}
+                  className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span>Scan All Catalogs</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleProcessQueueBatch}
+                  disabled={isProcessingQueue || !isCfConfigured}
+                  className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <Play className={`w-3.5 h-3.5 shrink-0 ${isProcessingQueue ? 'animate-pulse' : ''}`} />
+                  <span>{isProcessingQueue ? 'Processing...' : 'Run Queue Batch'}</span>
+                </button>
+
+                {((queueStatus?.counts?.failed || 0) + (queueStatus?.counts?.retry_wait || 0)) > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRetryFailedJobs}
+                    disabled={isRetryingFailed}
+                    className="min-h-[40px] px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-semibold text-amber-200 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${isRetryingFailed ? 'animate-spin' : ''}`} />
+                    <span>Retry Failed / Waiting</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleRunQualityAudit}
-              disabled={isLoadingSongs || isAuditingQuality || songs.length === 0}
-              className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer shrink-0 transition"
-            >
-              <ShieldCheck className={`w-4 h-4 ${isAuditingQuality ? 'animate-pulse' : ''}`} />
-              <span>
-                {isAuditingQuality
-                  ? qualityProgress
-                    ? `Checking Audio (${qualityProgress.done}/${qualityProgress.total})...`
-                    : 'Running Audit...'
-                  : 'Run Quality Check'}
-              </span>
-            </button>
-          </div>
-
-          {qualityReport && (
-            <>
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Healthy Tracks</span>
-                  <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
-                    {qualityReport.healthyTracks} / {qualityReport.totalTracks}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Missing Covers</span>
-                  <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
-                    {qualityReport.countsByCategory.missing_cover}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Metadata Issues</span>
-                  <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
-                    {qualityReport.countsByCategory.missing_metadata}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Inaccessible Audio</span>
-                  <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
-                    {qualityReport.countsByCategory.inaccessible_audio}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-[11px] text-slate-400 block">Invalid Formats</span>
-                  <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
-                    {qualityReport.countsByCategory.invalid_format}
-                  </strong>
-                </div>
+            {/* Live Job Queue Counts */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[11px] text-slate-400 block">Pending Jobs</span>
+                <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
+                  {queueStatus?.counts?.pending ?? 0}
+                </strong>
               </div>
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[11px] text-slate-400 block">Processing</span>
+                <strong className="text-lg font-bold text-sky-300 font-mono tabular-nums">
+                  {queueStatus?.counts?.processing ?? 0}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[11px] text-slate-400 block">Retry Wait</span>
+                <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
+                  {queueStatus?.counts?.retry_wait ?? 0}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[11px] text-slate-400 block">Completed</span>
+                <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
+                  {queueStatus?.counts?.completed ?? 0}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 col-span-2 sm:col-span-1">
+                <span className="text-[11px] text-slate-400 block">Failed Jobs</span>
+                <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
+                  {queueStatus?.counts?.failed ?? 0}
+                </strong>
+              </div>
+            </div>
 
+            {/* Queue Filter & Paginated List */}
+            <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 min-w-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
-                      { id: 'all_issues', label: `All With Issues (${qualityReport.tracksWithIssuesCount})` },
-                      { id: 'missing_cover', label: `Missing Cover (${qualityReport.countsByCategory.missing_cover})` },
-                      { id: 'missing_metadata', label: `Missing Metadata (${qualityReport.countsByCategory.missing_metadata})` },
-                      { id: 'inaccessible_audio', label: `Inaccessible Audio (${qualityReport.countsByCategory.inaccessible_audio})` },
-                      { id: 'invalid_format', label: `Invalid Format (${qualityReport.countsByCategory.invalid_format})` },
-                      { id: 'healthy', label: `Healthy (${qualityReport.healthyTracks})` },
+                      { id: 'all', label: 'All Jobs' },
+                      { id: 'pending', label: 'Pending' },
+                      { id: 'processing', label: 'Processing' },
+                      { id: 'retry_wait', label: 'Retry Wait' },
+                      { id: 'completed', label: 'Completed' },
+                      { id: 'failed', label: 'Failed' },
                     ] as const
                   ).map((f) => (
                     <button
                       key={f.id}
                       type="button"
                       onClick={() => {
-                        setQualityFilter(f.id);
-                        setQualityPage(0);
+                        setJobFilter(f.id);
+                        setQueuePage(0);
                       }}
-                      className={`min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
-                        qualityFilter === f.id
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                        jobFilter === f.id
                           ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
                           : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                       }`}
@@ -1869,427 +1354,1203 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   ))}
                 </div>
 
-                {qualityReport.countsByCategory.missing_cover > 0 && (
+                <span className="text-xs font-mono tabular-nums text-slate-400">
+                  Page {queuePage + 1} / {totalQueuePages} ({queueStatus?.totalJobs ?? 0} total)
+                </span>
+              </div>
+
+              {!queueStatus || queueStatus.jobs.length === 0 ? (
+                <div className="p-6 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
+                  <p className="font-semibold text-slate-200">No Artwork Jobs in This View</p>
+                  <p>New music uploads without a cover enqueue automatically, or click &quot;Scan&quot; above to recover existing songs.</p>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                  {queueStatus.jobs.map((job) => {
+                    const statusTone =
+                      job.status === 'completed'
+                        ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
+                        : job.status === 'failed'
+                        ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
+                        : job.status === 'retry_wait'
+                        ? 'text-amber-200 bg-amber-500/15 border-amber-500/30'
+                        : job.status === 'pending'
+                        ? 'text-cyan-200 bg-cyan-500/15 border-cyan-500/30'
+                        : 'text-sky-200 bg-sky-500/15 border-sky-500/30';
+
+                    return (
+                      <div
+                        key={job.id}
+                        className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs min-w-0"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center">
+                            {job.generated_cover_url ? (
+                              <img
+                                src={job.generated_cover_url}
+                                alt={job.song_title || 'Cover'}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <ImageIcon className="w-4 h-4 text-slate-600" />
+                            )}
+                          </div>
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="font-semibold text-white truncate">
+                              {job.song_title || 'Untitled'}{' '}
+                              <span className="font-normal text-slate-400">· {job.song_artist || 'Unknown'}</span>
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-400 truncate">
+                              Catalog: {job.target_project}
+                              {job.prompt_summary ? ` · ${job.prompt_summary}` : ''}
+                              {job.attempts > 0 ? ` · Attempt ${job.attempts}/${job.max_attempts}` : ''}
+                            </p>
+                            {job.error_message && (
+                              <p className="text-[11px] text-amber-300/90 break-words">{job.error_message}</p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {job.next_retry_at && job.status === 'retry_wait' && (
+                            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                              Retry: {new Date(job.next_retry_at).toLocaleTimeString()}
+                            </span>
+                          )}
+                          <span className={`px-2 py-0.5 rounded border text-[11px] font-mono uppercase ${statusTone}`}>
+                            {job.status}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {totalQueuePages > 1 && (
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setQueuePage((p) => Math.max(0, p - 1))}
+                    disabled={queuePage === 0}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Prev</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQueuePage((p) => Math.min(totalQueuePages - 1, p + 1))}
+                    disabled={queuePage >= totalQueuePages - 1}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Optional Single-Track Explicit Enqueue / Regenerate Override */}
+            <div className="space-y-3 min-w-0">
+              {renderSongSelectorCard()}
+              {selectedSong && (
+                <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs min-w-0">
+                  <div className="space-y-1 min-w-0">
+                    <p className="font-semibold text-white truncate">Single-Track Queue Override ({selectedSong.title})</p>
+                    <p className="text-slate-400">
+                      Existing valid artwork is protected automatically. Check override only if you explicitly want to replace this track&apos;s current cover.
+                    </p>
+                    {hasValidRealCoverUrl(selectedSong.cover_url) && (
+                      <label className="inline-flex items-center gap-2 text-amber-200 pt-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={forceSingleOverwrite}
+                          onChange={(e) => setForceSingleOverwrite(e.target.checked)}
+                          className="rounded border-slate-600 bg-slate-950 text-cyan-500"
+                        />
+                        <span>Allow regenerating and replacing existing cover for this song</span>
+                      </label>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleEnqueueSelectedSong}
+                    disabled={
+                      isQueueingSingle ||
+                      (hasValidRealCoverUrl(selectedSong.cover_url) && !forceSingleOverwrite)
+                    }
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>{isQueueingSingle ? 'Queueing...' : 'Queue Selected Track'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* =========================================================================
+            TOOL 2: AI METADATA ASSISTANT & MUSICBRAINZ INTEGRATION
+           ========================================================================= */}
+        {subTab === 'metadata_assistant' && (
+          <div className="space-y-4 min-w-0">
+            {!isLoadingGeminiStatus && !isGeminiConfigured && (
+              <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-200">Gemini Text Assistant Optional</p>
+                  <p className="text-slate-400 mt-0.5">
+                    MusicBrainz lookup and manual metadata saving work immediately. Add a Gemini API key under AI Providers only if you want optional AI title/mood suggestions.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('provider_settings')}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 font-semibold shrink-0 cursor-pointer"
+                >
+                  Open AI Providers
+                </button>
+              </div>
+            )}
+
+            {renderSongSelectorCard()}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
+              {/* Editable Metadata Approval Form */}
+              <form
+                onSubmit={handleSaveApprovedMetadata}
+                className="lg:col-span-6 p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4 min-w-0"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-white">Metadata Editor &amp; Approval</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Review, edit, and approve changes before writing to Supabase.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleAnalyzeWithAi}
+                    disabled={!selectedSong || isAnalyzingMetadata || isSavingMetadata}
+                    className="min-h-[40px] px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition shrink-0"
+                  >
+                    <Wand2 className={`w-3.5 h-3.5 ${isAnalyzingMetadata ? 'animate-spin' : ''}`} />
+                    <span>{isAnalyzingMetadata ? 'Analyzing...' : 'Analyze with Gemini AI'}</span>
+                  </button>
+                </div>
+
+                {aiSuggestion && (
+                  <div className="p-3 rounded-lg bg-cyan-950/35 border border-cyan-500/30 text-xs space-y-1">
+                    <span className="font-semibold text-cyan-300 block">Gemini AI Suggestion Loaded</span>
+                    <p className="text-slate-300 break-words">{aiSuggestion.reasoning}</p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="text-xs font-medium text-slate-300 block">Title</label>
+                    <input
+                      type="text"
+                      required
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-300 block">Artist</label>
+                    <input
+                      type="text"
+                      value={editArtist}
+                      onChange={(e) => setEditArtist(e.target.value)}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-300 block">Genre</label>
+                    <input
+                      type="text"
+                      value={editGenre}
+                      onChange={(e) => setEditGenre(e.target.value)}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-300 block">Album</label>
+                    <input
+                      type="text"
+                      value={editAlbum}
+                      onChange={(e) => setEditAlbum(e.target.value)}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-300 block">Mood</label>
+                    <input
+                      type="text"
+                      value={editMood}
+                      onChange={(e) => setEditMood(e.target.value)}
+                      placeholder="e.g. Warm Acoustic, Electric Groove"
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={!selectedSong || isSavingMetadata}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>{isSavingMetadata ? 'Saving...' : 'Approve & Save Changes'}</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
-                      void handleScanExistingSongs('current');
-                      setSubTab('artwork_pipeline');
+                      if (!selectedSong) return;
+                      setEditTitle(selectedSong.title || '');
+                      setEditArtist(selectedSong.artist || '');
+                      setEditGenre(selectedSong.genre || '');
+                      setEditAlbum(selectedSong.album || 'Single');
+                      setEditMood(selectedSong.mood || '');
+                      setAiSuggestion(null);
                     }}
-                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer"
+                    disabled={!selectedSong || isSavingMetadata}
+                    className="min-h-[42px] px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 cursor-pointer"
                   >
-                    Queue Missing Covers Automatically
+                    Reset
                   </button>
-                )}
-              </div>
-
-              {filteredQualityItems.length === 0 ? (
-                <div className="p-10 text-center rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
-                  <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
-                  <p className="text-sm font-bold text-white">No Tracks Match This Filter</p>
                 </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {paginatedQualityItems.map((entry) => (
-                    <div
-                      key={entry.song.id}
-                      className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 space-y-1.5">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Music className="w-4 h-4 text-slate-400 shrink-0" />
-                          <p className="text-xs font-bold text-white truncate">
-                            {entry.song.title} — <span className="font-normal text-slate-300">{entry.song.artist}</span>
-                          </p>
-                        </div>
+              </form>
 
-                        {entry.issues.length === 0 ? (
-                          <p className="text-xs text-emerald-400">All quality checks passed.</p>
-                        ) : (
-                          <ul className="space-y-1">
-                            {entry.issues.map((iss, idx) => (
-                              <li
-                                key={`${iss.code}_${idx}`}
-                                className={`text-xs flex items-center gap-1.5 ${
-                                  iss.severity === 'error' ? 'text-rose-300' : 'text-amber-200'
-                                }`}
-                              >
-                                <FileWarning className="w-3.5 h-3.5 shrink-0" />
-                                <span>{iss.message}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedSongId(entry.song.id);
-                            setSubTab('metadata_assistant');
-                          }}
-                          className="min-h-[34px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-cyan-300 cursor-pointer"
-                        >
-                          Edit Metadata
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-
-                  {filteredQualityItems.length > DIAGNOSTICS_PAGE_SIZE && (
-                    <div className="flex items-center justify-between pt-2 text-xs text-slate-400">
-                      <span className="font-mono">
-                        Page {qualityPage + 1} / {Math.ceil(filteredQualityItems.length / DIAGNOSTICS_PAGE_SIZE)} ({filteredQualityItems.length} tracks)
-                      </span>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setQualityPage((p) => Math.max(0, p - 1))}
-                          disabled={qualityPage === 0}
-                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
-                        >
-                          Prev
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setQualityPage((p) =>
-                              Math.min(Math.ceil(filteredQualityItems.length / DIAGNOSTICS_PAGE_SIZE) - 1, p + 1)
-                            )
-                          }
-                          disabled={(qualityPage + 1) * DIAGNOSTICS_PAGE_SIZE >= filteredQualityItems.length}
-                          className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
-                        >
-                          Next
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      {/* =========================================================================
-          TOOL 5: AI PROVIDERS & SERVER API SETTINGS (CLOUDFLARE + OPTIONAL GEMINI)
-         ========================================================================= */}
-      {subTab === 'provider_settings' && (
-        <div className="space-y-6">
-          {/* Primary Artwork Provider: Cloudflare Workers AI */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Cloud className="w-4 h-4 text-cyan-400" />
-                  <span>Cloudflare Workers AI — Cover Generation (@cf/black-forest-labs/flux-1-schnell)</span>
-                </h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Primary square cover generator using Cloudflare&apos;s free Neurons tier (no Google billing required). Credentials are saved strictly server-side inside <code className="font-mono text-slate-300">jtec_main</code> Edge Functions / <code className="font-mono text-slate-300">admin_server_secrets</code>.
-                </p>
-              </div>
-
-              {cfStatus && (!cfStatus.secretsTableReady || !cfStatus.queueTablesReady) && (
-                <div className="p-3.5 rounded-lg bg-amber-950/40 border border-amber-500/35 text-xs text-amber-200 space-y-1">
-                  <p className="font-semibold">Database Migration Required Before Saving</p>
-                  <p className="text-amber-200/85">
-                    Run <code className="font-mono text-amber-100">supabase/migrations/005_ai_artwork_pipeline.sql</code> in JTEC Main SQL Editor and redeploy <code className="font-mono text-amber-100">music-admin</code>.
+              {/* MusicBrainz Identification Panel */}
+              <div className="lg:col-span-6 p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4 min-w-0">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Disc3 className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <span>MusicBrainz Track Identification</span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Look up canonical recording metadata and release tags directly via MusicBrainz API.
                   </p>
                 </div>
-              )}
 
-              <form onSubmit={handleSaveCloudflareConfig} className="space-y-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="cf-account-id-input" className="text-xs font-medium text-slate-300 block">
-                    CLOUDFLARE_ACCOUNT_ID
-                  </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
-                    id="cf-account-id-input"
                     type="text"
-                    value={cfAccountInput}
-                    onChange={(e) => setCfAccountInput(e.target.value)}
-                    placeholder={
-                      cfStatus?.accountIdHint
-                        ? `Enter Account ID to replace (${cfStatus.accountIdHint})`
-                        : 'Paste Cloudflare Account ID (32-char hex)...'
-                    }
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                    value={mbQueryTitle}
+                    onChange={(e) => setMbQueryTitle(e.target.value)}
+                    placeholder="Recording title query..."
+                    className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                  />
+                  <input
+                    type="text"
+                    value={mbQueryArtist}
+                    onChange={(e) => setMbQueryArtist(e.target.value)}
+                    placeholder="Artist query..."
+                    className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="cf-api-token-input" className="text-xs font-medium text-slate-300 block">
-                    CLOUDFLARE_API_TOKEN
-                  </label>
-                  <div className="relative flex items-center">
-                    <input
-                      id="cf-api-token-input"
-                      type={showCfToken ? 'text' : 'password'}
-                      value={cfTokenInput}
-                      onChange={(e) => setCfTokenInput(e.target.value)}
-                      placeholder={
-                        cfStatus?.tokenHint
-                          ? `Enter API Token to replace (${cfStatus.tokenHint})`
-                          : 'Paste Workers AI API Token...'
-                      }
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowCfToken((v) => !v)}
-                      className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
-                      aria-label={showCfToken ? 'Hide token' : 'Show token'}
-                    >
-                      {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="submit"
-                    disabled={!cfAccountInput.trim() || !cfTokenInput.trim() || isSavingCf || isTestingCf || isRemovingCf}
-                    className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>{isSavingCf ? 'Saving...' : 'Save Cloudflare Config'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleTestCloudflareConnection}
-                    disabled={isTestingCf || isSavingCf || isRemovingCf}
-                    className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                  >
-                    <Radio className={`w-4 h-4 text-cyan-400 ${isTestingCf ? 'animate-pulse' : ''}`} />
-                    <span>{isTestingCf ? 'Testing...' : 'Test Connection'}</span>
-                  </button>
-
-                  {cfStatus?.hasDatabaseConfig && !confirmRemoveCf && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRemoveCf(true)}
-                      disabled={isRemovingCf || isSavingCf}
-                      className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Remove</span>
-                    </button>
-                  )}
-
-                  {confirmRemoveCf && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleRemoveCloudflareConfig}
-                        disabled={isRemovingCf}
-                        className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
-                      >
-                        {isRemovingCf ? 'Removing...' : 'Confirm Remove'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmRemoveCf(false)}
-                        className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </form>
-
-              {cfTestResult && (
-                <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200 space-y-1">
-                  <p className="font-semibold text-emerald-300">Cloudflare Connection Succeeded</p>
-                  <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums">
-                    Model: {cfTestResult.model} · Available: {cfTestResult.modelAvailable ? 'Yes' : 'Verified Token'} · Latency: {cfTestResult.latencyMs} ms
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="lg:col-span-5 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs">
-              <div className="flex items-center justify-between">
-                <h4 className="font-bold text-white">Cloudflare Server Status</h4>
                 <button
                   type="button"
-                  onClick={refreshProviderStatuses}
-                  disabled={isLoadingCfStatus}
-                  className="text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer"
+                  onClick={handleMusicBrainzSearch}
+                  disabled={!selectedSong || isSearchingMb}
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCfStatus ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
+                  <Globe className={`w-3.5 h-3.5 text-cyan-400 ${isSearchingMb ? 'animate-spin' : ''}`} />
+                  <span>{isSearchingMb ? 'Querying MusicBrainz...' : 'Search MusicBrainz'}</span>
                 </button>
-              </div>
 
-              <div className="space-y-2 pt-1 border-t border-slate-800">
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Status</span>
-                  <span className={isCfConfigured ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
-                    {isCfConfigured ? 'Configured' : 'Not Configured'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Model</span>
-                  <span className="font-mono text-slate-200">@cf/black-forest-labs/flux-1-schnell</span>
-                </div>
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Source</span>
-                  <span className="font-mono text-slate-200">{cfStatus?.source || 'none'}</span>
-                </div>
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Account / Token</span>
-                  <span className="font-mono text-slate-200">
-                    {cfStatus?.accountIdHint || 'None'} / {cfStatus?.tokenHint || 'None'}
-                  </span>
-                </div>
-              </div>
+                {mbError && (
+                  <div className="p-3 rounded-lg bg-rose-950/35 border border-rose-500/30 text-xs text-rose-200 break-words">
+                    {mbError}
+                  </div>
+                )}
 
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400 space-y-1.5 leading-relaxed">
-                <p className="font-semibold text-slate-200">Security Isolation</p>
-                <p>• Stored only in <code className="text-slate-300">public.admin_server_secrets</code> / Edge Function secrets (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`).</p>
-                <p>• Never exposed in frontend code, Vite env vars, browser storage, logs, or Android APKs.</p>
+                <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
+                  {mbResults.length === 0 && !isSearchingMb && !mbError && (
+                    <p className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-800 rounded-lg">
+                      Run a MusicBrainz lookup to compare official recording matches.
+                    </p>
+                  )}
+
+                  {mbResults.map((cand) => {
+                    const isPicked = selectedMbMatch?.recordingId === cand.recordingId;
+                    return (
+                      <div
+                        key={cand.recordingId}
+                        className={`p-3 rounded-lg border space-y-2 min-w-0 ${
+                          isPicked
+                            ? 'bg-cyan-950/30 border-cyan-500/45'
+                            : 'bg-slate-950 border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">{cand.title}</p>
+                            <p className="text-xs text-slate-300 truncate">{cand.artist}</p>
+                            <p className="text-[11px] text-slate-400 truncate">
+                              {cand.album} {cand.releaseDate ? `· ${cand.releaseDate}` : ''}
+                              {cand.suggestedGenre ? ` · ${cand.suggestedGenre}` : ''}
+                            </p>
+                          </div>
+                          <span className="text-[11px] font-mono tabular-nums text-cyan-300 shrink-0">
+                            {cand.score}% match
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <a
+                            href={cand.musicBrainzUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] text-slate-400 hover:text-cyan-300 inline-flex items-center gap-1"
+                          >
+                            <span>MusicBrainz</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+
+                          <button
+                            type="button"
+                            onClick={() => handleApplyMusicBrainzCandidate(cand)}
+                            className="min-h-[32px] px-3 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[11px] font-semibold text-cyan-200 cursor-pointer"
+                          >
+                            Apply to Editor
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
+        )}
 
-          {/* Optional Gemini Text Analysis Settings */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4">
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Lock className="w-4 h-4 text-cyan-400" />
-                  <span>Gemini API Settings (Optional Text Metadata &amp; Mood Analysis)</span>
-                </h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Used strictly for text metadata cleanup and optional mood enrichment during song analysis. Cover generation uses Cloudflare FLUX.1 schnell and never requires Gemini or Google billing.
+        {/* =========================================================================
+            TOOL 3: INDEXED DUPLICATE SCANNER
+           ========================================================================= */}
+        {subTab === 'duplicate_scanner' && (
+          <div className="space-y-4 min-w-0">
+            <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <h3 className="text-sm font-bold text-white">Catalog Duplicate Scanner ({activeCategoryMeta.title})</h3>
+                <p className="text-xs text-slate-400">
+                  Uses indexed SHA-256 hashes, inverted title-token matching, and exact filename+size buckets. Read-only: never deletes tracks automatically.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={handleRunDuplicateScan}
+                disabled={isLoadingSongs || songs.length === 0}
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer shrink-0 transition"
+              >
+                <CopyCheck className="w-4 h-4" />
+                <span>Scan for Duplicates</span>
+              </button>
+            </div>
 
-              <form onSubmit={handleSaveGeminiKey} className="space-y-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="gemini-api-key-input" className="text-xs font-medium text-slate-300 block">
-                    Gemini API Key (Optional)
-                  </label>
-                  <div className="relative flex items-center">
-                    <input
-                      id="gemini-api-key-input"
-                      type={showApiKeyInput ? 'text' : 'password'}
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
-                      placeholder={
-                        geminiStatus?.hasDatabaseKey
-                          ? `Enter new key to replace (${geminiStatus.keyHint || 'saved'})`
-                          : 'Paste optional Gemini API key (server-side only)...'
-                      }
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowApiKeyInput((v) => !v)}
-                      className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
-                      aria-label={showApiKeyInput ? 'Hide API key' : 'Show API key'}
-                    >
-                      {showApiKeyInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
+            {duplicateReport && (
+              <>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Tracks Scanned</span>
+                    <strong className="text-lg font-bold text-white font-mono tabular-nums">
+                      {duplicateReport.totalTracks}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Duplicate Groups</span>
+                    <strong className="text-lg font-bold text-white font-mono tabular-nums">
+                      {duplicateReport.duplicateGroupCount}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Exact SHA-256</span>
+                    <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
+                      {duplicateReport.exactHashGroupCount}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Metadata / File</span>
+                    <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
+                      {duplicateReport.metadataGroupCount + duplicateReport.fileMatchGroupCount}
+                    </strong>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="submit"
-                    disabled={!apiKeyInput.trim() || isSavingKey || isTestingKey || isRemovingKey}
-                    className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>{isSavingKey ? 'Saving...' : 'Save Gemini Key'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleTestGeminiConnection}
-                    disabled={isTestingKey || isSavingKey || isRemovingKey}
-                    className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
-                  >
-                    <Radio className={`w-4 h-4 text-cyan-400 ${isTestingKey ? 'animate-pulse' : ''}`} />
-                    <span>{isTestingKey ? 'Testing Connection...' : 'Test Gemini'}</span>
-                  </button>
-
-                  {geminiStatus?.hasDatabaseKey && !confirmRemoveKey && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRemoveKey(true)}
-                      disabled={isRemovingKey || isSavingKey}
-                      className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Remove Key</span>
-                    </button>
-                  )}
-
-                  {confirmRemoveKey && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleRemoveGeminiKey}
-                        disabled={isRemovingKey}
-                        className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
+                {duplicateReport.groups.length === 0 ? (
+                  <div className="p-8 text-center rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                    <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
+                    <p className="text-sm font-bold text-white">No Duplicate Songs Detected</p>
+                    <p className="text-xs text-slate-400">
+                      All {duplicateReport.totalTracks} tracks in {activeCategoryMeta.title} have unique hashes and distinct metadata.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {paginatedDuplicateGroups.map((group) => (
+                      <div
+                        key={group.id}
+                        className="p-3.5 sm:p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-3 min-w-0"
                       >
-                        {isRemovingKey ? 'Removing...' : 'Confirm Remove'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmRemoveKey(false)}
-                        className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </form>
+                        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
+                            <span className="text-xs font-bold text-amber-300">{group.reasonLabel}</span>
+                            <p className="text-xs text-slate-400 mt-0.5 break-words">{group.details}</p>
+                          </div>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-300 shrink-0">
+                            {group.tracks.length} tracks ({group.confidence})
+                          </span>
+                        </div>
 
-              {testResult && (
-                <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200 space-y-1">
-                  <p className="font-semibold text-emerald-300">Gemini Connection Test Succeeded</p>
-                  <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums">
-                    Model: {testResult.model} · Source: {testResult.source} · Latency: {testResult.latencyMs} ms
+                        <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                          {group.tracks.map((track) => (
+                            <div
+                              key={track.id}
+                              className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="font-semibold text-white truncate">
+                                  {track.title} — <span className="text-slate-300 font-normal">{track.artist}</span>
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-400 break-all">
+                                  {track.file_name} · ID: {track.id}
+                                  {track.file_hash ? ` · Hash: ${track.file_hash.slice(0, 18)}...` : ''}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums text-[11px] text-slate-400">
+                                <span>
+                                  {track.file_size
+                                    ? `${(track.file_size / (1024 * 1024)).toFixed(2)} MB`
+                                    : 'N/A'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedSongId(track.id);
+                                    setSubTab('metadata_assistant');
+                                  }}
+                                  className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-sans font-semibold cursor-pointer"
+                                >
+                                  Inspect
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+
+                    {duplicateReport.groups.length > DIAGNOSTICS_PAGE_SIZE && (
+                      <div className="flex items-center justify-between pt-2 text-xs text-slate-400">
+                        <span className="font-mono">
+                          Page {duplicatePage + 1} / {Math.ceil(duplicateReport.groups.length / DIAGNOSTICS_PAGE_SIZE)}
+                        </span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setDuplicatePage((p) => Math.max(0, p - 1))}
+                            disabled={duplicatePage === 0}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                          >
+                            Prev
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDuplicatePage((p) =>
+                                Math.min(Math.ceil(duplicateReport.groups.length / DIAGNOSTICS_PAGE_SIZE) - 1, p + 1)
+                              )
+                            }
+                            disabled={(duplicatePage + 1) * DIAGNOSTICS_PAGE_SIZE >= duplicateReport.groups.length}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* =========================================================================
+            TOOL 4: PAGINATED MUSIC QUALITY CHECKER
+           ========================================================================= */}
+        {subTab === 'quality_checker' && (
+          <div className="space-y-4 min-w-0">
+            <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-2 min-w-0">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Catalog Music Quality Checker ({activeCategoryMeta.title})</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Detects missing artwork, incomplete or messy metadata, invalid audio formats, and broken audio URLs.
                   </p>
                 </div>
-              )}
+                <label className="inline-flex items-start sm:items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={checkLiveAudioUrls}
+                    onChange={(e) => setCheckLiveAudioUrls(e.target.checked)}
+                    disabled={isAuditingQuality}
+                    className="rounded border-slate-600 bg-slate-950 text-cyan-500 mt-0.5 sm:mt-0"
+                  />
+                  <span>Probe live audio file URL reachability (HTTP HEAD/Range)</span>
+                </label>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRunQualityAudit}
+                disabled={isLoadingSongs || isAuditingQuality || songs.length === 0}
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer shrink-0 transition"
+              >
+                <ShieldCheck className={`w-4 h-4 ${isAuditingQuality ? 'animate-pulse' : ''}`} />
+                <span>
+                  {isAuditingQuality
+                    ? qualityProgress
+                      ? `Checking Audio (${qualityProgress.done}/${qualityProgress.total})...`
+                      : 'Running Audit...'
+                    : 'Run Quality Check'}
+                </span>
+              </button>
             </div>
 
-            <div className="lg:col-span-5 p-4 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs">
-              <h4 className="font-bold text-white">Gemini Text Server Status</h4>
-              <div className="space-y-2 pt-1 border-t border-slate-800">
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Status</span>
-                  <span className={isGeminiConfigured ? 'text-emerald-300 font-semibold' : 'text-slate-300 font-semibold'}>
-                    {isGeminiConfigured ? 'Configured' : 'Optional (Not Set)'}
+            {qualityReport && (
+              <>
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Healthy Tracks</span>
+                    <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
+                      {qualityReport.healthyTracks} / {qualityReport.totalTracks}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Missing Covers</span>
+                    <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
+                      {qualityReport.countsByCategory.missing_cover}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Metadata Issues</span>
+                    <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
+                      {qualityReport.countsByCategory.missing_metadata}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Broken Audio</span>
+                    <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
+                      {qualityReport.countsByCategory.inaccessible_audio}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 col-span-2 lg:col-span-1">
+                    <span className="text-[11px] text-slate-400 block">Invalid Formats</span>
+                    <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
+                      {qualityReport.countsByCategory.invalid_format}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'all_issues', label: `All Issues (${qualityReport.tracksWithIssuesCount})` },
+                        { id: 'missing_cover', label: `Missing Cover (${qualityReport.countsByCategory.missing_cover})` },
+                        { id: 'missing_metadata', label: `Metadata (${qualityReport.countsByCategory.missing_metadata})` },
+                        { id: 'inaccessible_audio', label: `Audio (${qualityReport.countsByCategory.inaccessible_audio})` },
+                        { id: 'invalid_format', label: `Format (${qualityReport.countsByCategory.invalid_format})` },
+                        { id: 'healthy', label: `Healthy (${qualityReport.healthyTracks})` },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setQualityFilter(f.id);
+                          setQualityPage(0);
+                        }}
+                        className={`min-h-[34px] px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                          qualityFilter === f.id
+                            ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {qualityReport.countsByCategory.missing_cover > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleScanExistingSongs('current');
+                        setSubTab('artwork_pipeline');
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      Queue Missing Covers
+                    </button>
+                  )}
+                </div>
+
+                {filteredQualityItems.length === 0 ? (
+                  <div className="p-8 text-center rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                    <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
+                    <p className="text-sm font-bold text-white">No Tracks Match This Filter</p>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {paginatedQualityItems.map((entry) => (
+                      <div
+                        key={entry.song.id}
+                        className="p-3.5 sm:p-4 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3 min-w-0"
+                      >
+                        <div className="min-w-0 space-y-1.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Music className="w-4 h-4 text-slate-400 shrink-0" />
+                            <p className="text-xs font-bold text-white truncate">
+                              {entry.song.title} — <span className="font-normal text-slate-300">{entry.song.artist}</span>
+                            </p>
+                          </div>
+
+                          {entry.issues.length === 0 ? (
+                            <p className="text-xs text-emerald-400">All quality checks passed.</p>
+                          ) : (
+                            <ul className="space-y-1">
+                              {entry.issues.map((iss, idx) => (
+                                <li
+                                  key={`${iss.code}_${idx}`}
+                                  className={`text-xs flex items-start gap-1.5 break-words ${
+                                    iss.severity === 'error' ? 'text-rose-300' : 'text-amber-200'
+                                  }`}
+                                >
+                                  <FileWarning className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                  <span>{iss.message}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedSongId(entry.song.id);
+                              setSubTab('metadata_assistant');
+                            }}
+                            className="min-h-[34px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-cyan-300 cursor-pointer"
+                          >
+                            Edit Metadata
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {filteredQualityItems.length > DIAGNOSTICS_PAGE_SIZE && (
+                      <div className="flex items-center justify-between pt-2 text-xs text-slate-400">
+                        <span className="font-mono">
+                          Page {qualityPage + 1} / {Math.ceil(filteredQualityItems.length / DIAGNOSTICS_PAGE_SIZE)} ({filteredQualityItems.length} tracks)
+                        </span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setQualityPage((p) => Math.max(0, p - 1))}
+                            disabled={qualityPage === 0}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                          >
+                            Prev
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setQualityPage((p) =>
+                                Math.min(Math.ceil(filteredQualityItems.length / DIAGNOSTICS_PAGE_SIZE) - 1, p + 1)
+                              )
+                            }
+                            disabled={(qualityPage + 1) * DIAGNOSTICS_PAGE_SIZE >= filteredQualityItems.length}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* =========================================================================
+            TOOL 5: AI PROVIDERS & SERVER API SETTINGS (CLOUDFLARE + OPTIONAL GEMINI)
+           ========================================================================= */}
+        {subTab === 'provider_settings' && (
+          <div className="space-y-5 min-w-0">
+            {/* Primary Artwork Provider: Cloudflare Workers AI */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
+              <div className="lg:col-span-7 p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4 min-w-0">
+                <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Cloud className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <span className="break-words">Cloudflare Workers AI — Cover Generation</span>
+                    </h3>
+                    <p className="text-[11px] font-mono text-cyan-300/90 mt-1 break-all">
+                      @cf/black-forest-labs/flux-1-schnell
+                    </p>
+                  </div>
+
+                  <span
+                    data-testid="cloudflare-lifecycle-badge"
+                    className={`px-2.5 py-1 rounded-md border text-[11px] font-mono font-bold inline-flex items-center gap-1.5 shrink-0 ${cfLifecycleBadge.tone}`}
+                  >
+                    <span className={`w-2 h-2 rounded-full ${cfLifecycleBadge.dot}`} />
+                    <span>{cfLifecycleBadge.label}</span>
                   </span>
                 </div>
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Source</span>
-                  <span className="font-mono text-slate-200">{geminiStatus?.source || 'none'}</span>
+
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Primary square cover generator using Cloudflare&apos;s free Neurons tier (no Google billing required). Credentials are stored strictly server-side inside <code className="font-mono text-slate-300">jtec_main</code> (<code className="font-mono text-slate-300">public.admin_server_secrets</code>).
+                </p>
+
+                {cfLoadError && (
+                  <div className="p-3.5 rounded-lg bg-rose-950/45 border border-rose-500/40 text-xs text-rose-200 space-y-1">
+                    <p className="font-semibold text-rose-100">Unable to verify server status</p>
+                    <p className="break-words">{cfLoadError}</p>
+                  </div>
+                )}
+
+                {cfStatus && (!cfStatus.secretsTableReady || !cfStatus.queueTablesReady) && (
+                  <div className="p-3.5 rounded-lg bg-amber-950/40 border border-amber-500/35 text-xs text-amber-200 space-y-1">
+                    <p className="font-semibold">Database Migration Required Before Saving</p>
+                    <p className="text-amber-200/85 break-words">
+                      Run <code className="font-mono text-amber-100 break-all">supabase/migrations/004_ai_music_manager_secrets.sql</code> and{' '}
+                      <code className="font-mono text-amber-100 break-all">supabase/migrations/005_ai_artwork_pipeline.sql</code> in JTEC Main SQL Editor and redeploy <code className="font-mono text-amber-100">music-admin</code>.
+                    </p>
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveCloudflareConfig} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label htmlFor="cf-account-id-input" className="text-xs font-medium text-slate-300 block">
+                      CLOUDFLARE_ACCOUNT_ID
+                    </label>
+                    <input
+                      id="cf-account-id-input"
+                      type="text"
+                      value={cfAccountInput}
+                      onChange={(e) => setCfAccountInput(e.target.value)}
+                      placeholder={
+                        cfStatus?.accountIdHint
+                          ? `Replace saved Account ID (${cfStatus.accountIdHint})`
+                          : 'Paste Cloudflare Account ID (32-char hex)...'
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="cf-api-token-input" className="text-xs font-medium text-slate-300 block">
+                      CLOUDFLARE_API_TOKEN
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        id="cf-api-token-input"
+                        type={showCfToken ? 'text' : 'password'}
+                        value={cfTokenInput}
+                        onChange={(e) => setCfTokenInput(e.target.value)}
+                        placeholder={
+                          cfStatus?.tokenHint
+                            ? `Replace saved API Token (${cfStatus.tokenHint})`
+                            : 'Paste Workers AI API Token...'
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowCfToken((v) => !v)}
+                        className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                        aria-label={showCfToken ? 'Hide token' : 'Show token'}
+                      >
+                        {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={!cfAccountInput.trim() || !cfTokenInput.trim() || isSavingCf || isTestingCf || isRemovingCf}
+                      className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{isSavingCf ? 'Saving...' : 'Save Cloudflare Config'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleTestCloudflareConnection}
+                      disabled={isTestingCf || isSavingCf || isRemovingCf}
+                      className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                    >
+                      <Radio className={`w-4 h-4 text-cyan-400 ${isTestingCf ? 'animate-pulse' : ''}`} />
+                      <span>{isTestingCf ? 'Testing...' : 'Test Connection'}</span>
+                    </button>
+
+                    {cfStatus?.hasDatabaseConfig && !confirmRemoveCf && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveCf(true)}
+                        disabled={isRemovingCf || isSavingCf}
+                        className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+
+                    {confirmRemoveCf && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRemoveCloudflareConfig}
+                          disabled={isRemovingCf}
+                          className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
+                        >
+                          {isRemovingCf ? 'Removing...' : 'Confirm Remove'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveCf(false)}
+                          className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </form>
+
+                {cfTestResult && !cfTestError && (
+                  <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/35 text-xs text-emerald-200 space-y-1">
+                    <p className="font-semibold text-emerald-300">CONNECTED — FLUX.1 schnell Live Check Passed</p>
+                    <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums break-all">
+                      Model: {cfTestResult.model} · Latency: {cfTestResult.latencyMs} ms
+                    </p>
+                  </div>
+                )}
+
+                {cfTestError && (
+                  <div className="p-3.5 rounded-lg bg-rose-950/45 border border-rose-500/40 text-xs text-rose-200 space-y-1">
+                    <p className="font-semibold text-rose-100">CONNECTION FAILED</p>
+                    <p className="break-words">{cfTestError}</p>
+                    {isCfConfigured && (
+                      <p className="text-[11px] text-rose-200/80">
+                        Your saved credentials remain preserved on the server until you replace or remove them.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Authoritative Cloudflare Server Status Panel */}
+              <div className="lg:col-span-5 p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="font-bold text-white">Cloudflare Server Status</h4>
+                  <button
+                    type="button"
+                    onClick={refreshProviderStatuses}
+                    disabled={isLoadingCfStatus}
+                    className="text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCfStatus ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
                 </div>
-                <div className="flex items-center justify-between py-1">
-                  <span className="text-slate-400">Masked Hint</span>
-                  <span className="font-mono text-slate-200">{geminiStatus?.keyHint || 'None'}</span>
+
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <div className="flex items-center justify-between gap-2 py-1">
+                    <span className="text-slate-400">Overall State</span>
+                    <span className={`font-mono font-bold px-2 py-0.5 rounded border text-[11px] ${cfLifecycleBadge.tone}`}>
+                      {cfLifecycleBadge.label}
+                    </span>
+                  </div>
+
+                  {/* Separate Account ID State */}
+                  <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-300 font-medium">Account ID</span>
+                      <span
+                        className={`font-mono font-semibold text-[11px] ${
+                          isCfAccountConfigured ? 'text-emerald-300' : 'text-amber-300'
+                        }`}
+                      >
+                        {isCfAccountConfigured ? 'SAVED' : 'NOT CONFIGURED'}
+                      </span>
+                    </div>
+                    <p className="font-mono text-[11px] text-slate-400 break-all">
+                      {isCfAccountConfigured && cfStatus?.accountIdHint
+                        ? `${cfStatus.accountIdHint} (${cfStatus.accountIdSource || cfStatus.source})`
+                        : 'Not added'}
+                    </p>
+                  </div>
+
+                  {/* Separate API Token State */}
+                  <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-300 font-medium">API Token</span>
+                      <span
+                        className={`font-mono font-semibold text-[11px] ${
+                          isCfTokenConfigured ? 'text-emerald-300' : 'text-amber-300'
+                        }`}
+                      >
+                        {isCfTokenConfigured ? 'SAVED' : 'NOT CONFIGURED'}
+                      </span>
+                    </div>
+                    <p className="font-mono text-[11px] text-slate-400 break-all">
+                      {isCfTokenConfigured && cfStatus?.tokenHint
+                        ? `${cfStatus.tokenHint} (${cfStatus.apiTokenSource || cfStatus.source})`
+                        : 'Not added'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col gap-0.5 py-1">
+                    <span className="text-slate-400">Model</span>
+                    <span className="font-mono text-slate-200 break-all">@cf/black-forest-labs/flux-1-schnell</span>
+                  </div>
+
+                  {cfStatus?.updatedAt && (
+                    <div className="flex items-center justify-between gap-2 py-1">
+                      <span className="text-slate-400">Last Saved</span>
+                      <span className="font-mono text-[11px] text-slate-300 tabular-nums text-right">
+                        {new Date(cfStatus.updatedAt).toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 py-1">
+                    <span className="text-slate-400">Storage Location</span>
+                    <span className="font-mono text-[11px] text-slate-200 text-right">
+                      {cfStatus?.hasDatabaseConfig ? 'Server DB (admin_server_secrets)' : cfStatus?.hasEnvConfig ? 'Edge Env Secret' : 'Server DB'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400 space-y-1.5 leading-relaxed">
+                  <p className="font-semibold text-slate-200">Security Isolation</p>
+                  <p>• Always fetched fresh from the server on portal load; never cached in browser storage.</p>
+                  <p>• Stored strictly in <code className="text-slate-300 break-all">public.admin_server_secrets</code> on <code className="text-slate-300">jtec_main</code>.</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Optional Gemini Text Analysis Settings */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
+              <div className="lg:col-span-7 p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4 min-w-0">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <span>Gemini API Settings (Optional Text Metadata &amp; Mood)</span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                    Used strictly for optional text metadata enrichment during song analysis. Cover generation uses Cloudflare FLUX.1 schnell and never requires Gemini or Google billing.
+                  </p>
+                </div>
+
+                <form onSubmit={handleSaveGeminiKey} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label htmlFor="gemini-api-key-input" className="text-xs font-medium text-slate-300 block">
+                      Gemini API Key (Optional)
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        id="gemini-api-key-input"
+                        type={showApiKeyInput ? 'text' : 'password'}
+                        value={apiKeyInput}
+                        onChange={(e) => setApiKeyInput(e.target.value)}
+                        placeholder={
+                          geminiStatus?.hasDatabaseKey
+                            ? `Replace saved key (${geminiStatus.keyHint || 'saved'})`
+                            : 'Paste optional Gemini API key (server-side only)...'
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKeyInput((v) => !v)}
+                        className="absolute right-2.5 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                        aria-label={showApiKeyInput ? 'Hide API key' : 'Show API key'}
+                      >
+                        {showApiKeyInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={!apiKeyInput.trim() || isSavingKey || isTestingKey || isRemovingKey}
+                      className="min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{isSavingKey ? 'Saving...' : 'Save Gemini Key'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleTestGeminiConnection}
+                      disabled={isTestingKey || isSavingKey || isRemovingKey}
+                      className="min-h-[42px] px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white flex items-center gap-2 disabled:opacity-50 cursor-pointer transition"
+                    >
+                      <Radio className={`w-4 h-4 text-cyan-400 ${isTestingKey ? 'animate-pulse' : ''}`} />
+                      <span>{isTestingKey ? 'Testing...' : 'Test Gemini'}</span>
+                    </button>
+
+                    {geminiStatus?.hasDatabaseKey && !confirmRemoveKey && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveKey(true)}
+                        disabled={isRemovingKey || isSavingKey}
+                        className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove Key</span>
+                      </button>
+                    )}
+
+                    {confirmRemoveKey && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRemoveGeminiKey}
+                          disabled={isRemovingKey}
+                          className="min-h-[40px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs cursor-pointer"
+                        >
+                          {isRemovingKey ? 'Removing...' : 'Confirm Remove'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveKey(false)}
+                          className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </form>
+
+                {testResult && (
+                  <div className="p-3.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200 space-y-1">
+                    <p className="font-semibold text-emerald-300">Gemini Connection Test Succeeded</p>
+                    <p className="font-mono text-[11px] text-emerald-100/90 tabular-nums break-all">
+                      Model: {testResult.model} · Source: {testResult.source} · Latency: {testResult.latencyMs} ms
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs min-w-0">
+                <h4 className="font-bold text-white">Gemini Text Server Status</h4>
+                <div className="space-y-2 pt-1 border-t border-slate-800">
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-slate-400">Status</span>
+                    <span className={isGeminiConfigured ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
+                      {isGeminiConfigured ? 'SAVED' : 'NOT CONFIGURED (Optional)'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-slate-400">Source</span>
+                    <span className="font-mono text-slate-200">{geminiStatus?.source || 'none'}</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-slate-400">Masked Hint</span>
+                    <span className="font-mono text-slate-200">{geminiStatus?.keyHint || 'Not added'}</span>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
+
+      {/* Compact Fixed Bottom 5-Icon Navigation Bar INSIDE AI Music Manager Panel */}
+      <nav
+        aria-label="AI Music Manager tools"
+        className="shrink-0 sticky bottom-0 z-20 rounded-t-xl sm:rounded-xl border border-slate-800 bg-slate-950/95 backdrop-blur-md px-1.5 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1"
+      >
+        {AI_MANAGER_NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = subTab === item.id;
+          const showAlertDot =
+            item.id === 'provider_settings' &&
+            !isLoadingCfStatus &&
+            (!isCfConfigured || Boolean(cfLoadError) || Boolean(cfTestError));
+
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setSubTab(item.id);
+                setBannerError(null);
+              }}
+              aria-label={item.label}
+              aria-current={active ? 'page' : undefined}
+              aria-pressed={active}
+              title={item.label}
+              className={`relative w-full min-h-[44px] py-2 rounded-lg border transition flex items-center justify-center cursor-pointer active:scale-95 ${
+                active
+                  ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300'
+                  : 'bg-transparent border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-900/70'
+              }`}
+            >
+              <Icon className="w-5 h-5 shrink-0" />
+              <span className="sr-only">{item.label}</span>
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="absolute bottom-1 left-1/2 -translate-x-1/2 w-5 h-0.5 rounded-full bg-cyan-400"
+                />
+              )}
+              {showAlertDot && (
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-1.5 right-2.5 w-2 h-2 rounded-full ${
+                    cfLoadError || cfTestError ? 'bg-rose-400' : 'bg-amber-400'
+                  }`}
+                />
+              )}
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 };

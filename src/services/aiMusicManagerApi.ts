@@ -8,9 +8,9 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { CloudSong } from '../types/music';
 import { CloudCategoryKey } from './supabase';
-import { invokeMusicAdminEdge, MusicAdminApiOptions } from './musicAdminApi';
+import { invokeMusicAdminEdge, MusicAdminApiOptions, MusicAdminError } from './musicAdminApi';
 import { MusicBrainzCandidate } from './musicBrainz';
-import { ManagedCatalogTarget } from './musicAdminCore';
+import { isManagedCatalogProject, ManagedCatalogTarget } from './musicAdminCore';
 
 export interface GeminiKeyStatus {
   configured: boolean;
@@ -34,12 +34,20 @@ export interface GeminiConnectionTestResult {
 export interface CloudflareConfigStatus {
   model: string;
   configured: boolean;
+  accountIdConfigured: boolean;
+  apiTokenConfigured: boolean;
   source: 'database' | 'env' | 'none';
+  accountIdSource: 'database' | 'env' | 'none';
+  apiTokenSource: 'database' | 'env' | 'none';
   hasDatabaseConfig: boolean;
+  hasDatabaseAccountId: boolean;
+  hasDatabaseApiToken: boolean;
   hasEnvConfig: boolean;
   accountIdHint: string | null;
   tokenHint: string | null;
   updatedAt: string | null;
+  accountIdUpdatedAt: string | null;
+  apiTokenUpdatedAt: string | null;
   secretsTableReady: boolean;
   queueTablesReady: boolean;
   autoEnabled: boolean;
@@ -153,15 +161,40 @@ export interface AiMetadataSuggestion {
 // ------------------------------------------------------------------------------
 
 function mapCloudflareStatus(res: any): CloudflareConfigStatus {
+  const configured = Boolean(res.configured);
+  const accountIdHint = res.accountIdHint || null;
+  const tokenHint = res.tokenHint || null;
+  const source: 'database' | 'env' | 'none' = res.source || 'none';
+
   return {
     model: res.model || '@cf/black-forest-labs/flux-1-schnell',
-    configured: Boolean(res.configured),
-    source: res.source || 'none',
+    configured,
+    accountIdConfigured:
+      typeof res.accountIdConfigured === 'boolean'
+        ? res.accountIdConfigured
+        : Boolean(configured || accountIdHint),
+    apiTokenConfigured:
+      typeof res.apiTokenConfigured === 'boolean'
+        ? res.apiTokenConfigured
+        : Boolean(configured || tokenHint),
+    source,
+    accountIdSource: res.accountIdSource || (accountIdHint ? source : 'none'),
+    apiTokenSource: res.apiTokenSource || (tokenHint ? source : 'none'),
     hasDatabaseConfig: Boolean(res.hasDatabaseConfig),
+    hasDatabaseAccountId:
+      typeof res.hasDatabaseAccountId === 'boolean'
+        ? res.hasDatabaseAccountId
+        : Boolean(res.hasDatabaseConfig),
+    hasDatabaseApiToken:
+      typeof res.hasDatabaseApiToken === 'boolean'
+        ? res.hasDatabaseApiToken
+        : Boolean(res.hasDatabaseConfig),
     hasEnvConfig: Boolean(res.hasEnvConfig),
-    accountIdHint: res.accountIdHint || null,
-    tokenHint: res.tokenHint || null,
+    accountIdHint,
+    tokenHint,
     updatedAt: res.updatedAt || null,
+    accountIdUpdatedAt: res.accountIdUpdatedAt || res.updatedAt || null,
+    apiTokenUpdatedAt: res.apiTokenUpdatedAt || res.updatedAt || null,
     secretsTableReady: res.secretsTableReady !== false,
     queueTablesReady: res.queueTablesReady !== false,
     autoEnabled: res.autoEnabled !== false,
@@ -184,14 +217,26 @@ export async function saveCloudflareConfig(
 ): Promise<CloudflareConfigStatus> {
   const cleanAccount = String(accountId || '').trim();
   const cleanToken = String(apiToken || '').trim();
-  if (!cleanAccount || cleanAccount.length < 16 || /\s/.test(cleanAccount)) {
-    throw new Error('Enter a valid Cloudflare Account ID (at least 16 characters, no spaces).');
+  if (!cleanAccount) {
+    throw new MusicAdminError('missing_cloudflare_account_id', 'Cloudflare Account ID is required.');
   }
-  if (!cleanToken || cleanToken.length < 20 || /\s/.test(cleanToken)) {
-    throw new Error('Enter a valid Cloudflare Workers AI API Token (at least 20 characters, no spaces).');
+  if (cleanAccount.length < 16 || /\s/.test(cleanAccount)) {
+    throw new MusicAdminError(
+      'request_failed',
+      'Enter a valid Cloudflare Account ID (at least 16 characters, no spaces).'
+    );
+  }
+  if (!cleanToken) {
+    throw new MusicAdminError('missing_cloudflare_api_token', 'Cloudflare API Token is required.');
+  }
+  if (cleanToken.length < 20 || /\s/.test(cleanToken)) {
+    throw new MusicAdminError(
+      'request_failed',
+      'Enter a valid Cloudflare Workers AI API Token (at least 20 characters, no spaces).'
+    );
   }
 
-  const res = await invokeMusicAdminEdge(
+  await invokeMusicAdminEdge(
     adminClient,
     {
       action: 'cloudflare-save-config',
@@ -200,15 +245,24 @@ export async function saveCloudflareConfig(
     },
     options
   );
-  return mapCloudflareStatus(res);
+
+  // Always re-fetch authoritative server status after save to verify persistence in Supabase
+  const verified = await getCloudflareConfigStatus(adminClient, options);
+  if (!verified.configured || !verified.accountIdConfigured || !verified.apiTokenConfigured) {
+    throw new MusicAdminError(
+      'cloudflare_persistence_failed',
+      'Server did not confirm saved Cloudflare credentials after persistence check. Verify database migration 005 on jtec_main.'
+    );
+  }
+  return verified;
 }
 
 export async function removeCloudflareConfig(
   adminClient: SupabaseClient | null,
   options: MusicAdminApiOptions = {}
 ): Promise<CloudflareConfigStatus> {
-  const res = await invokeMusicAdminEdge(adminClient, { action: 'cloudflare-remove-config' }, options);
-  return mapCloudflareStatus(res);
+  await invokeMusicAdminEdge(adminClient, { action: 'cloudflare-remove-config' }, options);
+  return getCloudflareConfigStatus(adminClient, options);
 }
 
 export async function testCloudflareConnection(
@@ -236,6 +290,17 @@ export async function getArtworkQueueStatus(
   } = {},
   options: MusicAdminApiOptions = {}
 ): Promise<ArtworkQueueStatusResponse> {
+  let verifiedCatalog: ManagedCatalogTarget | undefined;
+  if (params.catalogFilter && params.catalogFilter !== 'all') {
+    if (!isManagedCatalogProject(params.catalogFilter)) {
+      throw new MusicAdminError(
+        'invalid_project',
+        `Invalid catalog filter "${String(params.catalogFilter)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
+      );
+    }
+    verifiedCatalog = params.catalogFilter;
+  }
+
   return invokeMusicAdminEdge<ArtworkQueueStatusResponse>(
     adminClient,
     {
@@ -243,7 +308,7 @@ export async function getArtworkQueueStatus(
       limit: params.limit ?? 25,
       offset: params.offset ?? 0,
       statusFilter: params.statusFilter && params.statusFilter !== 'all' ? params.statusFilter : undefined,
-      catalogFilter: params.catalogFilter && params.catalogFilter !== 'all' ? params.catalogFilter : undefined,
+      catalogFilter: verifiedCatalog,
     },
     options
   );
@@ -267,6 +332,12 @@ export async function scanMissingCoversForQueue(
   targetProject: ManagedCatalogTarget | 'all' = 'all',
   options: MusicAdminApiOptions = {}
 ): Promise<ScanMissingCoversResponse> {
+  if (targetProject !== 'all' && !isManagedCatalogProject(targetProject)) {
+    throw new MusicAdminError(
+      'invalid_project',
+      `Invalid target catalog "${String(targetProject)}". Only love_chill, nasheed, afrobeat, jtec_main, or all are permitted.`
+    );
+  }
   return invokeMusicAdminEdge<ScanMissingCoversResponse>(
     adminClient,
     { action: 'scan-missing-covers', targetProject },
@@ -279,6 +350,12 @@ export async function processArtworkQueueBatch(
   params: { batchSize?: number; targetProject?: ManagedCatalogTarget } = {},
   options: MusicAdminApiOptions = {}
 ): Promise<ProcessArtworkQueueResponse> {
+  if (params.targetProject !== undefined && !isManagedCatalogProject(params.targetProject)) {
+    throw new MusicAdminError(
+      'invalid_project',
+      `Invalid target catalog "${String(params.targetProject)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
+    );
+  }
   return invokeMusicAdminEdge<ProcessArtworkQueueResponse>(
     adminClient,
     {
@@ -295,6 +372,12 @@ export async function retryFailedArtworkJobs(
   params: { includeRetryWait?: boolean; targetProject?: ManagedCatalogTarget } = {},
   options: MusicAdminApiOptions = {}
 ): Promise<{ resetCount: number }> {
+  if (params.targetProject !== undefined && !isManagedCatalogProject(params.targetProject)) {
+    throw new MusicAdminError(
+      'invalid_project',
+      `Invalid target catalog "${String(params.targetProject)}".`
+    );
+  }
   const res = await invokeMusicAdminEdge<{ ok: true; resetCount: number }>(
     adminClient,
     {
@@ -312,6 +395,12 @@ export async function enqueueSongArtworkJob(
   params: { targetProject: ManagedCatalogTarget; songId: string; forceRegenerate?: boolean },
   options: MusicAdminApiOptions = {}
 ): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: AiArtworkJob | null }> {
+  if (!isManagedCatalogProject(params.targetProject)) {
+    throw new MusicAdminError(
+      'invalid_project',
+      `Invalid target catalog "${String(params.targetProject)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
+    );
+  }
   return invokeMusicAdminEdge(
     adminClient,
     {

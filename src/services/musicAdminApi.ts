@@ -43,9 +43,20 @@ import { hasValidRealCoverUrl } from './artworkPipelineCore';
 export type MusicAdminErrorCode =
   | 'unauthorized'
   | 'edge_unavailable'
+  | 'edge_outdated'
   | 'project_unconfigured'
+  | 'invalid_project'
   | 'gemini_not_configured'
   | 'cloudflare_not_configured'
+  | 'missing_cloudflare_account_id'
+  | 'missing_cloudflare_api_token'
+  | 'cloudflare_invalid_credentials'
+  | 'cloudflare_insufficient_permissions'
+  | 'cloudflare_invalid_account'
+  | 'cloudflare_rate_limited'
+  | 'cloudflare_daily_quota_exhausted'
+  | 'cloudflare_network_unavailable'
+  | 'cloudflare_persistence_failed'
   | 'queue_tables_missing'
   | 'secrets_table_missing'
   | 'request_failed'
@@ -381,7 +392,7 @@ export async function invokeMusicAdminEdge<T = any>(
     payload = null;
   }
 
-  if (response.status === 404) {
+  if (response.status === 404 && !payload?.code) {
     throw new MusicAdminError(
       'edge_unavailable',
       'Server authorization function (music-admin) is not deployed on jtec_main yet.',
@@ -389,10 +400,34 @@ export async function invokeMusicAdminEdge<T = any>(
     );
   }
 
+  const actionName = String(body?.action || '').trim();
+  const isGlobalEdgeAction =
+    actionName === 'status' ||
+    actionName === 'storage-stats' ||
+    actionName.startsWith('cloudflare-') ||
+    actionName.startsWith('gemini-') ||
+    actionName === 'ai-suggest-metadata' ||
+    actionName === 'artwork-set-auto-enabled' ||
+    actionName === 'artwork-queue-status' ||
+    actionName === 'process-artwork-queue' ||
+    actionName === 'artwork-retry-failed' ||
+    (actionName === 'scan-missing-covers' && body?.targetProject === 'all');
+
   if (response.status === 401 || response.status === 403) {
     const errCode = String(payload?.code || '').toUpperCase();
     if (errCode === 'INVALID_PROJECT') {
-      throw new MusicAdminError('request_failed', payload?.error || 'Target project is protected.', response.status);
+      if (isGlobalEdgeAction) {
+        throw new MusicAdminError(
+          'edge_outdated',
+          `The deployed music-admin Edge Function on jtec_main does not support "${actionName}" yet (returned INVALID_PROJECT). Redeploy supabase/functions/music-admin.`,
+          response.status
+        );
+      }
+      throw new MusicAdminError(
+        'invalid_project',
+        payload?.error || 'Invalid or protected target catalog.',
+        response.status
+      );
     }
     if (
       errCode === 'UNAUTHORIZED' ||
@@ -411,6 +446,14 @@ export async function invokeMusicAdminEdge<T = any>(
   }
 
   const errCodeUpper = String(payload?.code || '').toUpperCase();
+
+  if (errCodeUpper === 'UNKNOWN_ACTION') {
+    throw new MusicAdminError(
+      'edge_outdated',
+      payload?.error || `The deployed music-admin Edge Function does not recognize "${actionName}". Redeploy supabase/functions/music-admin.`,
+      response.status
+    );
+  }
 
   if (response.status === 503 && errCodeUpper === 'PROJECT_NOT_CONFIGURED') {
     throw new MusicAdminError(
@@ -432,6 +475,78 @@ export async function invokeMusicAdminEdge<T = any>(
     throw new MusicAdminError(
       'cloudflare_not_configured',
       payload?.error || 'Cloudflare Workers AI credentials are not configured on the server.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'MISSING_CLOUDFLARE_ACCOUNT_ID') {
+    throw new MusicAdminError(
+      'missing_cloudflare_account_id',
+      payload?.error || 'Cloudflare Account ID is missing.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'MISSING_CLOUDFLARE_API_TOKEN') {
+    throw new MusicAdminError(
+      'missing_cloudflare_api_token',
+      payload?.error || 'Cloudflare API Token is missing.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_INVALID_CREDENTIALS') {
+    throw new MusicAdminError(
+      'cloudflare_invalid_credentials',
+      payload?.error || 'Invalid Cloudflare credentials.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_INSUFFICIENT_PERMISSIONS') {
+    throw new MusicAdminError(
+      'cloudflare_insufficient_permissions',
+      payload?.error || 'Insufficient Cloudflare API Token permissions.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_INVALID_ACCOUNT') {
+    throw new MusicAdminError(
+      'cloudflare_invalid_account',
+      payload?.error || 'Invalid Cloudflare Account ID.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_RATE_LIMITED') {
+    throw new MusicAdminError(
+      'cloudflare_rate_limited',
+      payload?.error || 'Cloudflare rate limit active.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED') {
+    throw new MusicAdminError(
+      'cloudflare_daily_quota_exhausted',
+      payload?.error || 'Cloudflare Workers AI daily free quota exhausted.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_NETWORK_UNAVAILABLE') {
+    throw new MusicAdminError(
+      'cloudflare_network_unavailable',
+      payload?.error || 'Network unavailable while reaching Cloudflare Workers AI.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'CLOUDFLARE_PERSISTENCE_FAILED') {
+    throw new MusicAdminError(
+      'cloudflare_persistence_failed',
+      payload?.error || 'Saved credentials could not be verified on server.',
       response.status
     );
   }
@@ -669,15 +784,17 @@ export async function checkMusicAdminServerStatus(
   options: MusicAdminApiOptions = {}
 ): Promise<{
   available: boolean;
+  version?: string;
   projects: Partial<Record<ManagedMusicCategory, ServerProjectStatus>>;
   message?: string;
 }> {
   try {
     const res = await invokeMusicAdminEdge<{
       ok: true;
+      version?: string;
       projects: Record<ManagedMusicCategory, ServerProjectStatus>;
     }>(adminClient, { action: 'status' }, options);
-    return { available: true, projects: res.projects };
+    return { available: true, version: res.version, projects: res.projects };
   } catch (err) {
     if (err instanceof MusicAdminError && err.code === 'unauthorized') {
       throw err;

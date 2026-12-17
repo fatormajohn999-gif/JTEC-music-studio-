@@ -401,6 +401,7 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
 
     // Save/Status/Test/Remove transmit to server endpoint and NEVER store keys in browser storage
     const sentActions: string[] = [];
+    let cfServerSaved = false;
     const serverKeyFetch: typeof fetch = async (_url, init) => {
       const payload = JSON.parse(String(init?.body || '{}'));
       sentActions.push(payload.action);
@@ -433,16 +434,23 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
         );
       }
       if (payload.action === 'cloudflare-save-config') {
+        cfServerSaved = true;
         return new Response(
           JSON.stringify({
             ok: true,
             model: '@cf/black-forest-labs/flux-1-schnell',
             configured: true,
+            accountIdConfigured: true,
+            apiTokenConfigured: true,
             source: 'database',
+            accountIdSource: 'database',
+            apiTokenSource: 'database',
             hasDatabaseConfig: true,
+            hasDatabaseAccountId: true,
+            hasDatabaseApiToken: true,
             hasEnvConfig: false,
             accountIdHint: '••••9012',
-            tokenHint: '••••TOKEN',
+            tokenHint: '••••OKEN',
             updatedAt: '2026-12-17T00:00:00Z',
             secretsTableReady: true,
             queueTablesReady: true,
@@ -450,6 +458,9 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
+      }
+      if (payload.action === 'cloudflare-remove-config') {
+        cfServerSaved = false;
       }
       if (payload.action === 'cloudflare-test-connection') {
         return new Response(
@@ -459,7 +470,7 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
             modelAvailable: true,
             source: 'database',
             accountIdHint: '••••9012',
-            tokenHint: '••••TOKEN',
+            tokenHint: '••••OKEN',
             latencyMs: 95,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -470,13 +481,19 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
           JSON.stringify({
             ok: true,
             model: '@cf/black-forest-labs/flux-1-schnell',
-            configured: false,
-            source: 'none',
-            hasDatabaseConfig: false,
+            configured: cfServerSaved,
+            accountIdConfigured: cfServerSaved,
+            apiTokenConfigured: cfServerSaved,
+            source: cfServerSaved ? 'database' : 'none',
+            accountIdSource: cfServerSaved ? 'database' : 'none',
+            apiTokenSource: cfServerSaved ? 'database' : 'none',
+            hasDatabaseConfig: cfServerSaved,
+            hasDatabaseAccountId: cfServerSaved,
+            hasDatabaseApiToken: cfServerSaved,
             hasEnvConfig: false,
-            accountIdHint: null,
-            tokenHint: null,
-            updatedAt: null,
+            accountIdHint: cfServerSaved ? '••••9012' : null,
+            tokenHint: cfServerSaved ? '••••OKEN' : null,
+            updatedAt: cfServerSaved ? '2026-12-17T00:00:00Z' : null,
             secretsTableReady: true,
             queueTablesReady: true,
             autoEnabled: true,
@@ -518,6 +535,8 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
     const fakeCfToken = 'cf_api_token_secret_0123456789_TOKEN';
     const cfSaved = await saveCloudflareConfig(aal2Owner, fakeCfAccount, fakeCfToken, { fetchImpl: serverKeyFetch });
     assert.equal(cfSaved.configured, true);
+    assert.equal(cfSaved.accountIdConfigured, true);
+    assert.equal(cfSaved.apiTokenConfigured, true);
     assert.equal(cfSaved.autoEnabled, true);
     assert.equal(cfSaved.model, '@cf/black-forest-labs/flux-1-schnell');
 
@@ -527,6 +546,8 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
 
     const cfRemoved = await removeCloudflareConfig(aal2Owner, { fetchImpl: serverKeyFetch });
     assert.equal(cfRemoved.configured, false);
+    assert.equal(cfRemoved.accountIdConfigured, false);
+    assert.equal(cfRemoved.apiTokenConfigured, false);
 
     const cfStatus = await getCloudflareConfigStatus(aal2Owner, { fetchImpl: serverKeyFetch });
     assert.equal(cfStatus.queueTablesReady, true);
@@ -537,8 +558,10 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
       'gemini-remove-key',
       'gemini-status',
       'cloudflare-save-config',
+      'cloudflare-status',
       'cloudflare-test-connection',
       'cloudflare-remove-config',
+      'cloudflare-status',
       'cloudflare-status',
     ]);
 
@@ -596,4 +619,159 @@ describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Sec
     assert.equal(edgeFn.includes('gemini-3.1-flash-lite-image'), false);
     assert.ok(edgeFn.includes("'@cf/black-forest-labs/flux-1-schnell'"));
   });
+
+  test('6. Cloudflare error mapping, read-back persistence check, and live FLUX endpoint test', async () => {
+    SupabaseService.getCategoryConfig = (cat) => ({
+      url: `https://${cat}-test.supabase.co`,
+      anonKey: `${cat}-anon-key`,
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+
+    const aal2Owner = makeOwnerAal2Client();
+
+    // Verify save fails cleanly with cloudflare_persistence_failed if server read-back reports not configured
+    const lostPersistFetch: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || '{}'));
+      if (payload.action === 'cloudflare-save-config') {
+        return new Response(JSON.stringify({ ok: true, configured: true }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          configured: false,
+          accountIdConfigured: false,
+          apiTokenConfigured: false,
+          source: 'none',
+          accountIdHint: null,
+          tokenHint: null,
+        }),
+        { status: 200 }
+      );
+    };
+
+    await assert.rejects(
+      () =>
+        saveCloudflareConfig(
+          aal2Owner,
+          'cf_account_0123456789abcdef',
+          'cf_api_token_secret_0123456789_TOKEN',
+          { fetchImpl: lostPersistFetch }
+        ),
+      (err: any) => err instanceof MusicAdminError && err.code === 'cloudflare_persistence_failed'
+    );
+
+    // Verify distinct mapped Cloudflare error codes
+    const errorCases: Array<[number, string, string]> = [
+      [400, 'MISSING_CLOUDFLARE_ACCOUNT_ID', 'missing_cloudflare_account_id'],
+      [400, 'MISSING_CLOUDFLARE_API_TOKEN', 'missing_cloudflare_api_token'],
+      [401, 'CLOUDFLARE_INVALID_CREDENTIALS', 'cloudflare_invalid_credentials'],
+      [403, 'CLOUDFLARE_INSUFFICIENT_PERMISSIONS', 'cloudflare_insufficient_permissions'],
+      [404, 'CLOUDFLARE_INVALID_ACCOUNT', 'cloudflare_invalid_account'],
+      [429, 'CLOUDFLARE_RATE_LIMITED', 'cloudflare_rate_limited'],
+      [429, 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED', 'cloudflare_daily_quota_exhausted'],
+      [502, 'CLOUDFLARE_NETWORK_UNAVAILABLE', 'cloudflare_network_unavailable'],
+      [503, 'SECRETS_TABLE_MISSING', 'secrets_table_missing'],
+    ];
+
+    for (const [status, serverCode, expectedClientCode] of errorCases) {
+      const errFetch: typeof fetch = async () =>
+        new Response(JSON.stringify({ ok: false, code: serverCode, error: `Simulated ${serverCode}` }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      await assert.rejects(
+        () => testCloudflareConnection(aal2Owner, { fetchImpl: errFetch }),
+        (err: any) => err instanceof MusicAdminError && err.code === expectedClientCode
+      );
+    }
+
+    // Verify backend tests the live FLUX.1 schnell /ai/run endpoint directly
+    const edgeFn = readRepoFile('supabase/functions/music-admin/index.ts');
+    assert.ok(edgeFn.includes('/ai/run/${CLOUDFLARE_FLUX_MODEL}'));
+    assert.ok(edgeFn.includes('CLOUDFLARE_PERSISTENCE_FAILED'));
+    assert.ok(edgeFn.includes('CLOUDFLARE_INVALID_CREDENTIALS'));
+    assert.ok(edgeFn.includes('CLOUDFLARE_INSUFFICIENT_PERMISSIONS'));
+  });
+
+  test('7. INVALID_PROJECT root cause fixed: canonical catalog validation & global action isolation', async () => {
+    SupabaseService.getCategoryConfig = (cat) => ({
+      url: `https://${cat}-test.supabase.co`,
+      anonKey: `${cat}-anon-key`,
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+
+    const aal2Owner = makeOwnerAal2Client();
+
+    // If an older deployed Edge Function returns INVALID_PROJECT for global actions (cloudflare-status, artwork-queue-status, etc.),
+    // client maps it honestly to `edge_outdated` instead of falsely blaming catalog selection.
+    const outdatedEdgeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'INVALID_PROJECT',
+          error: 'Invalid or protected target project. Only jtec_main, nasheed, love_chill, and afrobeat are permitted.',
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    await assert.rejects(
+      () => getCloudflareConfigStatus(aal2Owner, { fetchImpl: outdatedEdgeFetch }),
+      (err: any) => err instanceof MusicAdminError && err.code === 'edge_outdated'
+    );
+
+    // Backend music-admin/index.ts now validates PROJECT_SCOPED_ACTIONS before running isManagedCatalogTarget,
+    // returning UNKNOWN_ACTION instead of falling through to INVALID_PROJECT.
+    const edgeFn = readRepoFile('supabase/functions/music-admin/index.ts');
+    assert.ok(edgeFn.includes('PROJECT_SCOPED_ACTIONS'));
+    assert.ok(edgeFn.includes("code: 'UNKNOWN_ACTION'"));
+
+    const { assertManagedCatalogTarget } = await import('../musicAdminCore');
+    for (const valid of ['love_chill', 'nasheed', 'afrobeat', 'jtec_main'] as const) {
+      assert.equal(assertManagedCatalogTarget(valid), valid);
+    }
+    for (const invalid of ['LOVE & CHILL', 'AFROBEAT', 'NASHEED', 'jtec_party', 'unknown', '']) {
+      assert.throws(() => assertManagedCatalogTarget(invalid));
+    }
+  });
+
+  test('8. Mobile UI Redesign: 5-icon bottom nav inside AiMusicManagerPanel & responsive DeveloperPage header', () => {
+    const panelSrc = readRepoFile('src/components/developer/AiMusicManagerPanel.tsx');
+    // Compact bottom nav with 5 equal-width icons inside panel
+    assert.ok(panelSrc.includes('aria-label="AI Music Manager tools"'));
+    assert.ok(panelSrc.includes('grid-cols-5'));
+    assert.ok(panelSrc.includes('pb-[max(0.5rem,env(safe-area-inset-bottom))]'));
+    assert.ok(panelSrc.includes('overflow-y-auto overflow-x-hidden space-y-4 pb-6'));
+    // Five recognizable icons only in AI_MANAGER_NAV_ITEMS
+    assert.ok(panelSrc.includes('icon: ImageIcon'));
+    assert.ok(panelSrc.includes('icon: Wand2'));
+    assert.ok(panelSrc.includes('icon: CopyCheck'));
+    assert.ok(panelSrc.includes('icon: ShieldCheck'));
+    assert.ok(panelSrc.includes('icon: Cloud'));
+    // Separate Account ID and API Token status labels & explicit lifecycle states
+    assert.ok(panelSrc.includes('NOT CONFIGURED'));
+    assert.ok(panelSrc.includes('CONNECTION FAILED'));
+    assert.ok(panelSrc.includes('SAVING'));
+    assert.ok(panelSrc.includes('TESTING'));
+    assert.ok(panelSrc.includes('CONNECTED'));
+    // Stable ref for onUnauthorized avoids re-fetching when switching tabs / parent re-renders
+    assert.ok(panelSrc.includes('onUnauthorizedRef'));
+
+    // DeveloperPage mobile two-row responsive header & bounded ai_music_manager wrapper + auth controls intact
+    const devPageSrc = readRepoFile('src/components/DeveloperPage.tsx');
+    assert.ok(devPageSrc.includes('flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'));
+    assert.ok(devPageSrc.includes('Developer Portal'));
+    assert.ok(devPageSrc.includes('Admin Authenticated'));
+    assert.ok(devPageSrc.includes('2FA Active'));
+    assert.ok(devPageSrc.includes('Sign Out'));
+    assert.ok(devPageSrc.includes('Close Developer Portal'));
+    assert.ok(devPageSrc.includes("activeTab === 'ai_music_manager'"));
+    assert.ok(devPageSrc.includes('flex-1 min-h-0 flex flex-col overflow-hidden'));
+    assert.ok(devPageSrc.includes('verifyAdminAuthorization'));
+    assert.ok(devPageSrc.includes('recordAdminAuditEvent'));
+  });
 });
+

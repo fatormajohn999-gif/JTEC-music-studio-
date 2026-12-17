@@ -42,8 +42,19 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-17-ai-artwork-cloudflare-v4';
+const EDGE_FUNCTION_VERSION = '2026-12-17-ai-artwork-cloudflare-v5';
 const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+
+const PROJECT_SCOPED_ACTIONS = new Set([
+  'list-songs',
+  'create-upload-url',
+  'cleanup-upload',
+  'insert-song',
+  'update-song',
+  'replace-song-audio',
+  'replace-song-cover',
+  'delete-song',
+]);
 
 function isManagedCatalogTarget(value: unknown): value is ManagedCatalogTarget {
   return typeof value === 'string' && (ALLOWED_PROJECTS.has(value as TargetProject) || value === 'afrobeat');
@@ -848,12 +859,20 @@ async function resolveCloudflareConfig(mainAdminClient: SupabaseClient): Promise
   accountId: string | null;
   apiToken: string | null;
   configured: boolean;
+  accountIdConfigured: boolean;
+  apiTokenConfigured: boolean;
   source: 'database' | 'env' | 'none';
+  accountIdSource: 'database' | 'env' | 'none';
+  apiTokenSource: 'database' | 'env' | 'none';
   hasDatabaseConfig: boolean;
+  hasDatabaseAccountId: boolean;
+  hasDatabaseApiToken: boolean;
   hasEnvConfig: boolean;
   accountIdHint: string | null;
   tokenHint: string | null;
   updatedAt: string | null;
+  accountIdUpdatedAt: string | null;
+  apiTokenUpdatedAt: string | null;
   secretsTableReady: boolean;
 }> {
   const envAccountId = String(Deno.env.get('CLOUDFLARE_ACCOUNT_ID') || '').trim();
@@ -863,6 +882,8 @@ async function resolveCloudflareConfig(mainAdminClient: SupabaseClient): Promise
   let dbAccountHint: string | null = null;
   let dbTokenHint: string | null = null;
   let dbUpdatedAt: string | null = null;
+  let dbAccountUpdatedAt: string | null = null;
+  let dbTokenUpdatedAt: string | null = null;
   let secretsTableReady = true;
 
   try {
@@ -881,15 +902,18 @@ async function resolveCloudflareConfig(mainAdminClient: SupabaseClient): Promise
       for (const row of data) {
         const val = typeof row?.secret_value === 'string' ? row.secret_value.trim() : '';
         if (!val) continue;
+        const rowUpdated = typeof row.updated_at === 'string' ? row.updated_at : null;
         if (row.key_name === CF_ACCOUNT_KEY_NAME) {
           dbAccountId = val;
           dbAccountHint = row.key_hint || buildMaskedKeyHint(val);
+          dbAccountUpdatedAt = rowUpdated;
         } else if (row.key_name === CF_TOKEN_KEY_NAME) {
           dbToken = val;
           dbTokenHint = row.key_hint || buildMaskedKeyHint(val);
+          dbTokenUpdatedAt = rowUpdated;
         }
-        if (row.updated_at && (!dbUpdatedAt || row.updated_at > dbUpdatedAt)) {
-          dbUpdatedAt = row.updated_at;
+        if (rowUpdated && (!dbUpdatedAt || rowUpdated > dbUpdatedAt)) {
+          dbUpdatedAt = rowUpdated;
         }
       }
     }
@@ -897,22 +921,34 @@ async function resolveCloudflareConfig(mainAdminClient: SupabaseClient): Promise
     secretsTableReady = false;
   }
 
-  const hasDatabaseConfig = Boolean(dbAccountId && dbToken);
+  const hasDatabaseAccountId = Boolean(dbAccountId);
+  const hasDatabaseApiToken = Boolean(dbToken);
+  const hasDatabaseConfig = hasDatabaseAccountId && hasDatabaseApiToken;
   const hasEnvConfig = Boolean(envAccountId && envToken);
   const accountId = dbAccountId || envAccountId || null;
   const apiToken = dbToken || envToken || null;
+  const accountIdSource: 'database' | 'env' | 'none' = dbAccountId ? 'database' : envAccountId ? 'env' : 'none';
+  const apiTokenSource: 'database' | 'env' | 'none' = dbToken ? 'database' : envToken ? 'env' : 'none';
   const source: 'database' | 'env' | 'none' = hasDatabaseConfig ? 'database' : hasEnvConfig ? 'env' : 'none';
 
   return {
     accountId,
     apiToken,
     configured: Boolean(accountId && apiToken),
+    accountIdConfigured: Boolean(accountId),
+    apiTokenConfigured: Boolean(apiToken),
     source,
+    accountIdSource,
+    apiTokenSource,
     hasDatabaseConfig,
+    hasDatabaseAccountId,
+    hasDatabaseApiToken,
     hasEnvConfig,
     accountIdHint: dbAccountHint || (envAccountId ? buildMaskedKeyHint(envAccountId) : null),
     tokenHint: dbTokenHint || (envToken ? buildMaskedKeyHint(envToken) : null),
     updatedAt: dbUpdatedAt,
+    accountIdUpdatedAt: dbAccountUpdatedAt,
+    apiTokenUpdatedAt: dbTokenUpdatedAt,
     secretsTableReady,
   };
 }
@@ -2283,7 +2319,7 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  // 1d. Cloudflare Workers AI Credentials & Connection Test (stored strictly server-side)
+  // 1d. Cloudflare Workers AI Credentials & Live FLUX Endpoint Connection Test (stored strictly server-side)
   if (action === 'cloudflare-status') {
     const [cf, settings] = await Promise.all([
       resolveCloudflareConfig(auth.mainAdminClient),
@@ -2295,12 +2331,20 @@ Deno.serve(async (req: Request) => {
         ok: true,
         model: CLOUDFLARE_FLUX_MODEL,
         configured: cf.configured,
+        accountIdConfigured: cf.accountIdConfigured,
+        apiTokenConfigured: cf.apiTokenConfigured,
         source: cf.source,
+        accountIdSource: cf.accountIdSource,
+        apiTokenSource: cf.apiTokenSource,
         hasDatabaseConfig: cf.hasDatabaseConfig,
+        hasDatabaseAccountId: cf.hasDatabaseAccountId,
+        hasDatabaseApiToken: cf.hasDatabaseApiToken,
         hasEnvConfig: cf.hasEnvConfig,
         accountIdHint: cf.accountIdHint,
         tokenHint: cf.tokenHint,
         updatedAt: cf.updatedAt,
+        accountIdUpdatedAt: cf.accountIdUpdatedAt,
+        apiTokenUpdatedAt: cf.apiTokenUpdatedAt,
         secretsTableReady: cf.secretsTableReady,
         queueTablesReady: settings.tableReady,
         autoEnabled: settings.autoEnabled,
@@ -2313,17 +2357,31 @@ Deno.serve(async (req: Request) => {
     const accountId = typeof body?.accountId === 'string' ? body.accountId.trim() : '';
     const apiToken = typeof body?.apiToken === 'string' ? body.apiToken.trim() : '';
 
-    if (!accountId || accountId.length < 16 || /\s/.test(accountId)) {
+    if (!accountId) {
       return jsonResponse(
         400,
-        { error: 'Please enter a valid Cloudflare Account ID (at least 16 characters, no spaces).', code: 'INVALID_CLOUDFLARE_CONFIG' },
+        { error: 'Cloudflare Account ID is required.', code: 'MISSING_CLOUDFLARE_ACCOUNT_ID' },
         corsHeaders
       );
     }
-    if (!apiToken || apiToken.length < 20 || /\s/.test(apiToken)) {
+    if (accountId.length < 16 || /\s/.test(accountId)) {
       return jsonResponse(
         400,
-        { error: 'Please enter a valid Cloudflare Workers AI API Token (at least 20 characters, no spaces).', code: 'INVALID_CLOUDFLARE_CONFIG' },
+        { error: 'Cloudflare Account ID must be at least 16 characters with no spaces.', code: 'INVALID_CLOUDFLARE_CONFIG' },
+        corsHeaders
+      );
+    }
+    if (!apiToken) {
+      return jsonResponse(
+        400,
+        { error: 'Cloudflare API Token is required.', code: 'MISSING_CLOUDFLARE_API_TOKEN' },
+        corsHeaders
+      );
+    }
+    if (apiToken.length < 20 || /\s/.test(apiToken)) {
+      return jsonResponse(
+        400,
+        { error: 'Cloudflare Workers AI API Token must be at least 20 characters with no spaces.', code: 'INVALID_CLOUDFLARE_CONFIG' },
         corsHeaders
       );
     }
@@ -2332,6 +2390,7 @@ Deno.serve(async (req: Request) => {
     const accountHint = buildMaskedKeyHint(accountId);
     const tokenHint = buildMaskedKeyHint(apiToken);
 
+    // Atomic single-statement upsert of both credentials; rejects together if constraint or DB fails
     const { error: upsertErr } = await auth.mainAdminClient
       .from('admin_server_secrets')
       .upsert(
@@ -2357,73 +2416,122 @@ Deno.serve(async (req: Request) => {
     if (upsertErr) {
       const code = String(upsertErr.code || '').toUpperCase();
       const msg = String(upsertErr.message || '').toLowerCase();
-      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('check') || msg.includes('does not exist')) {
+      if (
+        code === '42P01' ||
+        code === '23514' ||
+        msg.includes('admin_server_secrets') ||
+        msg.includes('check') ||
+        msg.includes('does not exist')
+      ) {
         return jsonResponse(
           400,
           {
-            error: 'Server artwork migration is missing or outdated. Run supabase/migrations/005_ai_artwork_pipeline.sql in JTEC Main SQL Editor first.',
+            error: 'Server database migration missing or outdated. Run supabase/migrations/004_ai_music_manager_secrets.sql and 005_ai_artwork_pipeline.sql in JTEC Main SQL Editor first.',
             code: 'SECRETS_TABLE_MISSING',
           },
           corsHeaders
         );
       }
       return jsonResponse(
-        400,
-        { error: sanitizeSecretMessage(upsertErr.message, apiToken, accountId) },
+        502,
+        {
+          error: `Supabase request failed while saving Cloudflare secrets: ${sanitizeSecretMessage(upsertErr.message, apiToken, accountId)}`,
+          code: 'SUPABASE_SAVE_FAILED',
+        },
         corsHeaders
       );
     }
 
-    // Default automatic cover generation to ON once provider is configured, and clear old cooldown
-    await auth.mainAdminClient
-      .from('ai_artwork_settings')
-      .upsert(
+    // Read back from database BEFORE reporting success to guarantee atomic persistence
+    const [refreshed, settings] = await Promise.all([
+      resolveCloudflareConfig(auth.mainAdminClient),
+      readArtworkSettings(auth.mainAdminClient),
+    ]);
+
+    if (!refreshed.configured || !refreshed.hasDatabaseAccountId || !refreshed.hasDatabaseApiToken) {
+      return jsonResponse(
+        500,
         {
-          id: 'default',
-          auto_enabled: true,
-          cloudflare_daily_blocked_until: null,
-          cloudflare_last_error: null,
-          updated_at: nowIso,
-          updated_by: auth.owner.userId,
+          error: 'Persistence check failed: saved credentials could not be read back from admin_server_secrets.',
+          code: 'CLOUDFLARE_PERSISTENCE_FAILED',
         },
-        { onConflict: 'id' }
-      )
-      .then(() => {}, () => {});
+        corsHeaders
+      );
+    }
+
+    // Default automatic cover generation to ON once provider is confirmed persisted, and clear old cooldown
+    if (settings.tableReady) {
+      await auth.mainAdminClient
+        .from('ai_artwork_settings')
+        .upsert(
+          {
+            id: 'default',
+            auto_enabled: true,
+            cloudflare_daily_blocked_until: null,
+            cloudflare_last_error: null,
+            updated_at: nowIso,
+            updated_by: auth.owner.userId,
+          },
+          { onConflict: 'id' }
+        )
+        .then(() => {}, () => {});
+    }
 
     await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_saved', {
       account_hint: accountHint,
       token_hint: tokenHint,
     });
 
-    const [refreshed, settings] = await Promise.all([
-      resolveCloudflareConfig(auth.mainAdminClient),
-      readArtworkSettings(auth.mainAdminClient),
-    ]);
+    const refreshedSettings = await readArtworkSettings(auth.mainAdminClient);
     return jsonResponse(
       200,
       {
         ok: true,
         model: CLOUDFLARE_FLUX_MODEL,
         configured: refreshed.configured,
+        accountIdConfigured: refreshed.accountIdConfigured,
+        apiTokenConfigured: refreshed.apiTokenConfigured,
         source: refreshed.source,
+        accountIdSource: refreshed.accountIdSource,
+        apiTokenSource: refreshed.apiTokenSource,
         hasDatabaseConfig: refreshed.hasDatabaseConfig,
+        hasDatabaseAccountId: refreshed.hasDatabaseAccountId,
+        hasDatabaseApiToken: refreshed.hasDatabaseApiToken,
         hasEnvConfig: refreshed.hasEnvConfig,
         accountIdHint: refreshed.accountIdHint,
         tokenHint: refreshed.tokenHint,
         updatedAt: refreshed.updatedAt,
+        accountIdUpdatedAt: refreshed.accountIdUpdatedAt,
+        apiTokenUpdatedAt: refreshed.apiTokenUpdatedAt,
         secretsTableReady: refreshed.secretsTableReady,
-        queueTablesReady: settings.tableReady,
-        autoEnabled: settings.autoEnabled,
+        queueTablesReady: refreshedSettings.tableReady,
+        autoEnabled: refreshedSettings.autoEnabled,
       },
       corsHeaders
     );
   }
 
   if (action === 'cloudflare-remove-config') {
-    await auth.mainAdminClient
+    const { error: delErr } = await auth.mainAdminClient
       .from('admin_server_secrets')
       .delete()
       .in('key_name', [CF_ACCOUNT_KEY_NAME, CF_TOKEN_KEY_NAME]);
+
+    if (delErr) {
+      const code = String(delErr.code || '').toUpperCase();
+      const msg = String(delErr.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('does not exist')) {
+        return jsonResponse(
+          400,
+          {
+            error: 'Server secrets table is missing on JTEC Main. Run supabase/migrations/004_ai_music_manager_secrets.sql and 005_ai_artwork_pipeline.sql first.',
+            code: 'SECRETS_TABLE_MISSING',
+          },
+          corsHeaders
+        );
+      }
+      return jsonResponse(502, { error: `Supabase delete failed: ${delErr.message}` }, corsHeaders);
+    }
 
     await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_removed', {});
     const [refreshed, settings] = await Promise.all([
@@ -2436,12 +2544,20 @@ Deno.serve(async (req: Request) => {
         ok: true,
         model: CLOUDFLARE_FLUX_MODEL,
         configured: refreshed.configured,
+        accountIdConfigured: refreshed.accountIdConfigured,
+        apiTokenConfigured: refreshed.apiTokenConfigured,
         source: refreshed.source,
+        accountIdSource: refreshed.accountIdSource,
+        apiTokenSource: refreshed.apiTokenSource,
         hasDatabaseConfig: refreshed.hasDatabaseConfig,
+        hasDatabaseAccountId: refreshed.hasDatabaseAccountId,
+        hasDatabaseApiToken: refreshed.hasDatabaseApiToken,
         hasEnvConfig: refreshed.hasEnvConfig,
         accountIdHint: refreshed.accountIdHint,
         tokenHint: refreshed.tokenHint,
         updatedAt: refreshed.updatedAt,
+        accountIdUpdatedAt: refreshed.accountIdUpdatedAt,
+        apiTokenUpdatedAt: refreshed.apiTokenUpdatedAt,
         secretsTableReady: refreshed.secretsTableReady,
         queueTablesReady: settings.tableReady,
         autoEnabled: settings.autoEnabled,
@@ -2452,13 +2568,35 @@ Deno.serve(async (req: Request) => {
 
   if (action === 'cloudflare-test-connection') {
     const cf = await resolveCloudflareConfig(auth.mainAdminClient);
-    if (!cf.configured || !cf.accountId || !cf.apiToken) {
+    if (!cf.accountIdConfigured && !cf.apiTokenConfigured) {
       return jsonResponse(
         503,
         {
           ok: false,
           code: 'CLOUDFLARE_NOT_CONFIGURED',
-          error: 'Cloudflare Workers AI credentials are not configured yet.',
+          error: 'Cloudflare Account ID and API Token are not configured yet.',
+        },
+        corsHeaders
+      );
+    }
+    if (!cf.accountIdConfigured || !cf.accountId) {
+      return jsonResponse(
+        503,
+        {
+          ok: false,
+          code: 'MISSING_CLOUDFLARE_ACCOUNT_ID',
+          error: 'Cloudflare Account ID is missing. Save both Account ID and API Token.',
+        },
+        corsHeaders
+      );
+    }
+    if (!cf.apiTokenConfigured || !cf.apiToken) {
+      return jsonResponse(
+        503,
+        {
+          ok: false,
+          code: 'MISSING_CLOUDFLARE_API_TOKEN',
+          error: 'Cloudflare API Token is missing. Save both Account ID and API Token.',
         },
         corsHeaders
       );
@@ -2466,49 +2604,158 @@ Deno.serve(async (req: Request) => {
 
     const startedAt = Date.now();
     try {
-      const res = await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cf.accountId)}/ai/models/search?search=flux-1-schnell`,
-        {
-          method: 'GET',
-          headers: { 'Authorization': `Bearer ${cf.apiToken}` },
-        }
-      );
-      const data = await res.json();
+      const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cf.accountId)}/ai/run/${CLOUDFLARE_FLUX_MODEL}`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${cf.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          prompt: 'minimal geometric orb on dark obsidian studio background',
+          steps: 1,
+        }),
+      });
       const latencyMs = Date.now() - startedAt;
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
 
-      if (!res.ok || data?.success === false) {
-        const errMsg = Array.isArray(data?.errors)
-          ? data.errors.map((e: any) => e?.message).filter(Boolean).join('; ')
-          : `Cloudflare API returned HTTP ${res.status}`;
+      if (res.ok && contentType.startsWith('image/')) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const check = validateGeneratedImageBytes(bytes);
+        if (!check.ok) {
+          return jsonResponse(
+            502,
+            {
+              ok: false,
+              code: 'CLOUDFLARE_REQUEST_FAILED',
+              error: `FLUX endpoint responded but image verification failed: ${check.error}`,
+            },
+            corsHeaders
+          );
+        }
+
+        await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_tested', {
+          ok: true,
+          model: CLOUDFLARE_FLUX_MODEL,
+          latency_ms: latencyMs,
+        });
+
         return jsonResponse(
-          502,
+          200,
           {
-            ok: false,
-            code: 'CLOUDFLARE_REQUEST_FAILED',
-            error: `Cloudflare connection failed: ${sanitizeSecretMessage(errMsg, cf.apiToken, cf.accountId)}`,
+            ok: true,
+            model: CLOUDFLARE_FLUX_MODEL,
+            modelAvailable: true,
+            source: cf.source,
+            accountIdHint: cf.accountIdHint,
+            tokenHint: cf.tokenHint,
+            latencyMs,
           },
           corsHeaders
         );
       }
 
-      const models = Array.isArray(data?.result) ? data.result : [];
-      const foundFlux = models.some((m: any) => String(m?.name || '').includes('flux-1-schnell'));
-      await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_tested', {
-        ok: true,
-        found_flux: foundFlux,
-        latency_ms: latencyMs,
-      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success !== false && typeof data?.result?.image === 'string') {
+        const bin = atob(data.result.image);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const check = validateGeneratedImageBytes(bytes);
+        if (!check.ok) {
+          return jsonResponse(
+            502,
+            {
+              ok: false,
+              code: 'CLOUDFLARE_REQUEST_FAILED',
+              error: `FLUX endpoint returned invalid image data: ${check.error}`,
+            },
+            corsHeaders
+          );
+        }
 
-      return jsonResponse(
-        200,
-        {
+        await writeAuditLogBestEffort(auth.mainUserClient, 'cloudflare_config_tested', {
           ok: true,
           model: CLOUDFLARE_FLUX_MODEL,
-          modelAvailable: foundFlux,
-          source: cf.source,
-          accountIdHint: cf.accountIdHint,
-          tokenHint: cf.tokenHint,
-          latencyMs,
+          latency_ms: latencyMs,
+        });
+
+        return jsonResponse(
+          200,
+          {
+            ok: true,
+            model: CLOUDFLARE_FLUX_MODEL,
+            modelAvailable: true,
+            source: cf.source,
+            accountIdHint: cf.accountIdHint,
+            tokenHint: cf.tokenHint,
+            latencyMs,
+          },
+          corsHeaders
+        );
+      }
+
+      const rateInfo = parseCloudflareRateLimitHeaders(res.status, res.headers, data);
+      const errList = Array.isArray(data?.errors) ? data.errors : [];
+      const errCodes = errList.map((e: any) => Number(e?.code)).filter((n: number) => Number.isFinite(n));
+      const rawErrMsg = errList.map((e: any) => e?.message).filter(Boolean).join('; ') || `HTTP ${res.status}`;
+      const cleanErrMsg = sanitizeSecretMessage(rawErrMsg, cf.apiToken, cf.accountId);
+
+      if (rateInfo.isRateLimit || res.status === 429) {
+        return jsonResponse(
+          429,
+          {
+            ok: false,
+            code: rateInfo.isDailyQuotaExhausted ? 'CLOUDFLARE_DAILY_QUOTA_EXHAUSTED' : 'CLOUDFLARE_RATE_LIMITED',
+            error: rateInfo.isDailyQuotaExhausted
+              ? `Cloudflare daily free quota exhausted until ${new Date(rateInfo.retryAfterIso).toLocaleString()}. (${cleanErrMsg})`
+              : `Cloudflare rate limit active (retry in ${rateInfo.waitSeconds}s). (${cleanErrMsg})`,
+          },
+          corsHeaders
+        );
+      }
+
+      if (res.status === 401 || errCodes.includes(10000) || errCodes.includes(9106) || /authentication error|invalid token/i.test(cleanErrMsg)) {
+        return jsonResponse(
+          502,
+          {
+            ok: false,
+            code: 'CLOUDFLARE_INVALID_CREDENTIALS',
+            error: `Invalid Cloudflare credentials: API Token rejected by Cloudflare (${cleanErrMsg}).`,
+          },
+          corsHeaders
+        );
+      }
+
+      if (res.status === 403 || errCodes.includes(9109) || /permission|not authorized|unauthorized/i.test(cleanErrMsg)) {
+        return jsonResponse(
+          502,
+          {
+            ok: false,
+            code: 'CLOUDFLARE_INSUFFICIENT_PERMISSIONS',
+            error: `Insufficient Cloudflare token permissions: grant "Workers AI: Read & Edit" for this Account ID (${cleanErrMsg}).`,
+          },
+          corsHeaders
+        );
+      }
+
+      if (res.status === 404 || errCodes.includes(7003) || /could not route|account|not found/i.test(cleanErrMsg)) {
+        return jsonResponse(
+          502,
+          {
+            ok: false,
+            code: 'CLOUDFLARE_INVALID_ACCOUNT',
+            error: `Invalid Cloudflare Account ID or FLUX.1 schnell model unavailable (${cleanErrMsg}).`,
+          },
+          corsHeaders
+        );
+      }
+
+      return jsonResponse(
+        502,
+        {
+          ok: false,
+          code: 'CLOUDFLARE_REQUEST_FAILED',
+          error: `Cloudflare FLUX test failed: ${cleanErrMsg}`,
         },
         corsHeaders
       );
@@ -2517,8 +2764,8 @@ Deno.serve(async (req: Request) => {
         502,
         {
           ok: false,
-          code: 'CLOUDFLARE_REQUEST_FAILED',
-          error: `Cloudflare connection error: ${sanitizeSecretMessage(err, cf.apiToken, cf.accountId)}`,
+          code: 'CLOUDFLARE_NETWORK_UNAVAILABLE',
+          error: `Network unavailable while contacting Cloudflare Workers AI: ${sanitizeSecretMessage(err, cf.apiToken, cf.accountId)}`,
         },
         corsHeaders
       );
@@ -2938,7 +3185,20 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(200, { ok: true, stats: results }, corsHeaders);
   }
 
-  // All remaining actions require explicit valid targetProject (never JTEC Party)
+  // Reject unknown/unsupported actions explicitly before project validation so global actions never misreport INVALID_PROJECT
+  if (!PROJECT_SCOPED_ACTIONS.has(action)) {
+    return jsonResponse(
+      400,
+      {
+        error: `Action "${action}" is not supported by this deployed music-admin Edge Function.`,
+        code: 'UNKNOWN_ACTION',
+        version: EDGE_FUNCTION_VERSION,
+      },
+      corsHeaders
+    );
+  }
+
+  // All remaining project-scoped actions require explicit valid targetProject (never JTEC Party)
   const targetProject = body?.targetProject as ManagedCatalogTarget;
   if (!isManagedCatalogTarget(targetProject)) {
     return jsonResponse(

@@ -558,7 +558,7 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
     assert.ok(edgeSrc.includes('.from(cfg.artworkBucket)'));
     assert.equal(edgeSrc.includes('PARTY_SUPABASE'), false);
 
-    // Client API also strictly rejects jtec_party for upload/enqueue
+    // Client API also strictly rejects jtec_party & display labels for upload/enqueue/scan
     const aal2Owner = makeOwnerAal2Client();
     await assert.rejects(
       () =>
@@ -573,6 +573,21 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
         }),
       (err: any) => err instanceof MusicAdminError
     );
+
+    for (const invalidTarget of ['jtec_party', 'LOVE & CHILL', 'AFROBEAT', 'NASHEED', 'unknown']) {
+      await assert.rejects(
+        () =>
+          enqueueSongArtworkJob(aal2Owner, {
+            targetProject: invalidTarget as any,
+            songId: 'song-1',
+          }),
+        (err: any) => err instanceof MusicAdminError && err.code === 'invalid_project'
+      );
+      await assert.rejects(
+        () => scanMissingCoversForQueue(aal2Owner, invalidTarget as any),
+        (err: any) => err instanceof MusicAdminError && err.code === 'invalid_project'
+      );
+    }
 
     // Music Admin Edge Function uses Cloudflare FLUX.1 schnell and keeps JTEC Party out
     assert.equal(CLOUDFLARE_FLUX_MODEL, '@cf/black-forest-labs/flux-1-schnell');
