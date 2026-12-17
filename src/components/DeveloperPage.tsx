@@ -6,7 +6,7 @@ import {
   Wifi, Terminal, Search, ArrowUpDown, Edit2, Check, Eye,
   Ban, Unlock, Radio, Activity, LogOut,
   HeartPulse, Database, FileText, Trash2, Filter,
-  KeyRound, ShieldAlert, Copy, Music
+  KeyRound, ShieldAlert, Copy, Music, Sparkles
 } from 'lucide-react';
 import { 
   getJtecAdminClient, 
@@ -57,6 +57,7 @@ import { VersionsBuildsCard } from './developer/VersionsBuildsCard';
 import { PartyActivityPanel } from './developer/PartyActivityPanel';
 import { MusicManagerPanel } from './developer/MusicManagerPanel';
 import { PromotionsManagerPanel } from './developer/PromotionsManagerPanel';
+import { AiMusicManagerPanel } from './developer/AiMusicManagerPanel';
 
 export interface AppInstallRow {
   install_id: string;
@@ -88,7 +89,7 @@ interface DeveloperPageProps {
   onClose: () => void;
 }
 
-type DeveloperTab = 'health_logs' | 'usage' | 'min_version' | 'update_status' | 'connection' | 'party_activity' | 'music_manager' | 'promotions';
+type DeveloperTab = 'health_logs' | 'usage' | 'min_version' | 'update_status' | 'connection' | 'party_activity' | 'music_manager' | 'ai_music_manager' | 'promotions';
 
 export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose }) => {
   const [adminClient] = useState(() => getJtecAdminClient());
@@ -1793,6 +1794,19 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
 
               <button
                 type="button"
+                onClick={() => setActiveTab('ai_music_manager')}
+                className={`min-h-[44px] px-3.5 py-2.5 text-xs font-semibold transition flex items-center gap-2 border-b-2 cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'ai_music_manager'
+                    ? 'border-cyan-400 text-cyan-300 bg-cyan-500/8'
+                    : 'border-transparent text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>AI Music Manager</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab('promotions')}
                 className={`min-h-[44px] px-3.5 py-2.5 text-xs font-semibold transition flex items-center gap-2 border-b-2 cursor-pointer whitespace-nowrap shrink-0 ${
                   activeTab === 'promotions'
@@ -3444,6 +3458,27 @@ export const DeveloperPage: React.FC<DeveloperPageProps> = ({ isOpen, onClose })
 
             {activeTab === 'music_manager' && (
               <MusicManagerPanel
+                adminClient={adminClient}
+                onUnauthorized={async () => {
+                  const res = await verifyAdminAuthorization(adminClient, { checkInactivity: true });
+                  if (res.stage === 'authorized' || res.enforcementMode === 'unavailable') {
+                    return;
+                  }
+                  if (res.stage === 'mfa_required') {
+                    setSession(null);
+                    setAuthStage('mfa_required');
+                    setAuthResult(res);
+                    return;
+                  }
+                  clearSensitivePortalState();
+                  setAccessDenied(true);
+                  setAuthErrorMessage(res.reason || 'Admin session expired or missing 2FA (AAL2). Please sign in again.');
+                }}
+              />
+            )}
+
+            {activeTab === 'ai_music_manager' && (
+              <AiMusicManagerPanel
                 adminClient={adminClient}
                 onUnauthorized={async () => {
                   const res = await verifyAdminAuthorization(adminClient, { checkInactivity: true });

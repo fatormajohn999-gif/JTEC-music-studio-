@@ -129,10 +129,12 @@ export interface CloudSong {
   album?: string;
   duration: number;
   genre?: string;
+  mood?: string;
   cover_url?: string;
   audio_url: string;
   file_name: string;
   file_size?: number;
+  file_type?: string;
   file_hash?: string;
   file_path?: string;
   storage_path?: string;

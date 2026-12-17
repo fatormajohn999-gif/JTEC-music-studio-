@@ -20,6 +20,8 @@ import {
 } from './adminAuth';
 import {
   isAllowedMusicProject,
+  isManagedCatalogProject,
+  ManagedCatalogTarget,
   ManagedMusicCategory,
   SUPABASE_TUS_CHUNK_SIZE,
   SUPABASE_TUS_RETRY_DELAYS,
@@ -41,6 +43,8 @@ export type MusicAdminErrorCode =
   | 'unauthorized'
   | 'edge_unavailable'
   | 'project_unconfigured'
+  | 'gemini_not_configured'
+  | 'secrets_table_missing'
   | 'request_failed'
   | 'cancelled';
 
@@ -283,7 +287,7 @@ async function uploadFileResumableTus(params: {
   });
 }
 
-function makeUnauthenticatedClient(category: ManagedMusicCategory): SupabaseClient {
+function makeUnauthenticatedClient(category: ManagedCatalogTarget): SupabaseClient {
   const cfg = SupabaseService.getCategoryConfig(category);
   if (!cfg.isConfigured || !cfg.url || !cfg.anonKey) {
     throw new MusicAdminError('project_unconfigured', `${category} project URL or anon key is not configured.`);
@@ -326,7 +330,7 @@ async function requireOwnerAal2AccessToken(adminClient: SupabaseClient | null): 
   return { accessToken: authRes.session.access_token, client: adminClient };
 }
 
-async function invokeMusicAdminEdge<T = any>(
+export async function invokeMusicAdminEdge<T = any>(
   adminClient: SupabaseClient | null,
   body: Record<string, unknown>,
   options: MusicAdminApiOptions = {}
@@ -397,11 +401,29 @@ async function invokeMusicAdminEdge<T = any>(
     }
   }
 
-  if (response.status === 503 && String(payload?.code || '').toUpperCase() === 'PROJECT_NOT_CONFIGURED') {
+  const errCodeUpper = String(payload?.code || '').toUpperCase();
+
+  if (response.status === 503 && errCodeUpper === 'PROJECT_NOT_CONFIGURED') {
     throw new MusicAdminError(
       'project_unconfigured',
       payload?.error || 'Target project credentials are not configured on the server.',
       503
+    );
+  }
+
+  if (errCodeUpper === 'GEMINI_NOT_CONFIGURED') {
+    throw new MusicAdminError(
+      'gemini_not_configured',
+      payload?.error || 'Gemini API key is not configured on the server.',
+      response.status
+    );
+  }
+
+  if (errCodeUpper === 'SECRETS_TABLE_MISSING') {
+    throw new MusicAdminError(
+      'secrets_table_missing',
+      payload?.error || 'Server secrets table is missing on JTEC Main. Run supabase/migrations/004_ai_music_manager_secrets.sql first.',
+      response.status
     );
   }
 
@@ -1205,10 +1227,10 @@ export async function updateSongMetadataAdmin(
   adminClient: SupabaseClient | null,
   category: CloudCategoryKey,
   songId: string,
-  metadata: { title: string; artist: string; album: string; genre: string },
+  metadata: { title: string; artist: string; album: string; genre: string; mood?: string },
   options: MusicAdminApiOptions = {}
 ): Promise<void> {
-  if (!isAllowedMusicProject(category)) {
+  if (!isManagedCatalogProject(category)) {
     throw new MusicAdminError('request_failed', 'Protected or invalid music target project.');
   }
 
@@ -1231,13 +1253,16 @@ export async function updateSongMetadataAdmin(
       throw err;
     }
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       title: metadata.title.trim(),
       artist: metadata.artist.trim() || 'Unknown Artist',
       album: metadata.album.trim() || 'Single',
       genre: metadata.genre.trim() || 'Music',
       updated_at: new Date().toISOString(),
     };
+    if (typeof metadata.mood === 'string') {
+      payload.mood = metadata.mood.trim();
+    }
 
     const { error } = await executeAdaptiveMutation(payload, async (cand) =>
       await verifiedAdminClient.from(cfg.tableName || 'songs').update(cand).eq('id', songId)
@@ -1380,7 +1405,7 @@ export async function replaceSongCoverAdmin(
   jpegDataUrl: string,
   options: MusicAdminApiOptions = {}
 ): Promise<void> {
-  if (!isAllowedMusicProject(category)) {
+  if (!isManagedCatalogProject(category)) {
     throw new MusicAdminError('request_failed', 'Protected or invalid music target project.');
   }
 

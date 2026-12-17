@@ -15,6 +15,12 @@ export function isAllowedMusicProject(value: unknown): value is ManagedMusicCate
   );
 }
 
+export type ManagedCatalogTarget = ManagedMusicCategory | 'afrobeat';
+
+export function isManagedCatalogProject(value: unknown): value is ManagedCatalogTarget {
+  return isAllowedMusicProject(value) || value === 'afrobeat';
+}
+
 export const SUPABASE_TUS_CHUNK_SIZE = 6 * 1024 * 1024; // Required 6 MB chunk size for Supabase Storage TUS
 export const SUPABASE_TUS_RETRY_DELAYS = [0, 3000, 5000, 10000, 20000] as const;
 
@@ -284,10 +290,12 @@ export function normalizeCloudSongRow(
     artist: (typeof row.artist === 'string' && row.artist.trim()) ? row.artist : 'Unknown Artist',
     album: (typeof row.album === 'string' && row.album.trim()) ? row.album : 'Single',
     genre: (typeof row.genre === 'string' && row.genre.trim()) ? row.genre : 'Music',
+    mood: (typeof row.mood === 'string' && row.mood.trim()) ? row.mood.trim() : undefined,
     duration: Number(row.duration) || 0,
     file_name: (typeof row.file_name === 'string' && row.file_name.trim()) ? row.file_name : 'track.mp3',
     file_path: filePath,
     file_size: Number(row.file_size) || 0,
+    file_type: (typeof row.file_type === 'string' && row.file_type.trim()) ? row.file_type.trim() : undefined,
     audio_url: audioUrl,
     cover_url: coverUrl,
     file_hash: typeof row.file_hash === 'string' ? row.file_hash : '',

@@ -1,0 +1,495 @@
+import { describe, test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SupabaseClient, User } from '@supabase/supabase-js';
+import type { CloudSong } from '../../types/music';
+import { resetAdminLoginThrottle, touchAdminActivity } from '../adminAuth';
+import { scanCatalogDuplicates, auditCatalogQuality } from '../aiMusicDiagnostics';
+import { buildMusicBrainzQuery, searchMusicBrainzRecordings } from '../musicBrainz';
+
+class MemoryStorage implements Storage {
+  private map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  clear(): void {
+    this.map.clear();
+  }
+  getItem(key: string): string | null {
+    return this.map.has(key) ? this.map.get(key)! : null;
+  }
+  key(index: number): string | null {
+    return Array.from(this.map.keys())[index] ?? null;
+  }
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+}
+
+const mockLocalStorage = new MemoryStorage();
+const mockSessionStorage = new MemoryStorage();
+
+if (typeof (globalThis as any).localStorage === 'undefined') {
+  (globalThis as any).localStorage = mockLocalStorage;
+  (globalThis as any).sessionStorage = mockSessionStorage;
+  (globalThis as any).window = {
+    localStorage: mockLocalStorage,
+    sessionStorage: mockSessionStorage,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+}
+if (typeof (globalThis as any).navigator === 'undefined') {
+  (globalThis as any).navigator = { userAgent: 'Mozilla/5.0 Chrome/130.0 Linux', onLine: true };
+}
+
+const { SupabaseService } = await import('../supabase');
+const { MusicAdminError } = await import('../musicAdminApi');
+const {
+  getGeminiKeyStatus,
+  saveGeminiKey,
+  removeGeminiKey,
+  testGeminiConnection,
+  suggestSongMetadataWithAi,
+  generateSongCoverPreviewWithAi,
+} = await import('../aiMusicManagerApi');
+
+const ROOT = process.cwd();
+const readRepoFile = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+function makeSong(overrides: Partial<CloudSong> = {}): CloudSong {
+  return {
+    id: 'song-1',
+    title: 'Sample Track',
+    artist: 'Sample Artist',
+    album: 'Sample Album',
+    duration: 210,
+    genre: 'Afrobeats',
+    cover_url: 'https://cdn.example.com/covers/sample.jpg',
+    audio_url: 'https://cdn.example.com/music/sample.mp3',
+    file_name: 'sample.mp3',
+    file_size: 4_500_000,
+    file_type: 'audio/mpeg',
+    file_hash: 'sha256_0123456789abcdef0123456789abcdef',
+    created_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeOwnerAal2Client(): SupabaseClient {
+  const owner: User = {
+    id: 'owner-user-1',
+    aud: 'authenticated',
+    created_at: '2026-01-01T00:00:00Z',
+    email: 'fatormajohn999@gmail.com',
+    email_confirmed_at: '2026-01-01T00:00:00Z',
+    is_anonymous: false,
+    app_metadata: { provider: 'email', providers: ['email'] },
+    user_metadata: {},
+  };
+
+  return {
+    auth: {
+      getSession: async () => ({
+        data: {
+          session: {
+            access_token: 'owner-aal2-jwt',
+            refresh_token: 'owner-refresh',
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+            user: owner,
+          },
+        },
+        error: null,
+      }),
+      refreshSession: async () => ({ data: { session: null }, error: null }),
+      getUser: async () => ({ data: { user: owner }, error: null }),
+      signOut: async () => ({ error: null }),
+      mfa: {
+        getAuthenticatorAssuranceLevel: async () => ({
+          data: {
+            currentLevel: 'aal2',
+            nextLevel: 'aal2',
+            currentAuthenticationMethods: [{ method: 'totp' }],
+          },
+          error: null,
+        }),
+        listFactors: async () => ({
+          data: {
+            totp: [{ id: 'totp-1', status: 'verified', factor_type: 'totp' }],
+            all: [{ id: 'totp-1', status: 'verified', factor_type: 'totp' }],
+          },
+          error: null,
+        }),
+      },
+    },
+    rpc: async (fn: string) => {
+      if (fn === 'verify_admin_access') {
+        return {
+          data: {
+            is_admin: true,
+            is_anonymous: false,
+            is_active: true,
+            role: 'owner',
+            mfa_required: true,
+            has_verified_mfa: true,
+            needs_mfa_enrollment: false,
+            current_aal: 'aal2',
+          },
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    },
+  } as unknown as SupabaseClient;
+}
+
+describe('AI Music Manager — Diagnostics, MusicBrainz & Server-Side Gemini Security', () => {
+  const originalGetCategoryConfig = SupabaseService.getCategoryConfig;
+
+  beforeEach(() => {
+    mockLocalStorage.clear();
+    mockSessionStorage.clear();
+    mockLocalStorage.setItem('jtec-admin-stay-signed-in', 'true');
+    mockLocalStorage.setItem('jtec-admin-last-opened', String(Date.now()));
+    resetAdminLoginThrottle();
+    touchAdminActivity();
+  });
+
+  afterEach(() => {
+    SupabaseService.getCategoryConfig = originalGetCategoryConfig;
+  });
+
+  test('1. Duplicate Scanner matches SHA-256 hashes, normalized metadata, and filenames without auto-deleting', () => {
+    const songs: CloudSong[] = [
+      makeSong({
+        id: 'dup-hash-1',
+        title: 'Last Last',
+        artist: 'Burna Boy',
+        file_hash: 'sha256_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+      makeSong({
+        id: 'dup-hash-2',
+        title: 'Last Last (Copy)',
+        artist: 'Burna Boy',
+        file_hash: 'sha256_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+      // Synthetic timestamp fallback hashes must NOT trigger fake hash duplicates
+      makeSong({
+        id: 'synthetic-1',
+        title: 'Unique Song One',
+        artist: 'Artist A',
+        file_hash: 'sha256_1733200000000',
+        file_name: 'unique_one.mp3',
+        file_size: 100001,
+      }),
+      makeSong({
+        id: 'synthetic-2',
+        title: 'Unique Song Two',
+        artist: 'Artist B',
+        file_hash: 'sha256_1733200000000',
+        file_name: 'unique_two.mp3',
+        file_size: 100002,
+      }),
+      // Metadata duplicate with different hash
+      makeSong({
+        id: 'meta-1',
+        title: 'Essence (Official Audio)',
+        artist: 'Wizkid',
+        file_hash: 'sha256_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        file_name: 'essence_v1.mp3',
+        file_size: 3_100_000,
+      }),
+      makeSong({
+        id: 'meta-2',
+        title: 'Essence',
+        artist: 'Wizkid',
+        file_hash: 'sha256_cccccccccccccccccccccccccccccccc',
+        file_name: 'essence_v2.mp3',
+        file_size: 3_200_000,
+      }),
+      // Filename + size duplicate with differing metadata
+      makeSong({
+        id: 'file-1',
+        title: 'Track Alpha',
+        artist: 'Artist One',
+        file_hash: 'sha256_dddddddddddddddddddddddddddddddd',
+        file_name: '1733200001111_abc123_calm_night.mp3',
+        file_size: 5_123_456,
+      }),
+      makeSong({
+        id: 'file-2',
+        title: 'Track Beta',
+        artist: 'Artist Two',
+        file_hash: 'sha256_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        file_name: '1733200009999_xyz789_calm_night.mp3',
+        file_size: 5_123_456,
+      }),
+    ];
+
+    const report = scanCatalogDuplicates(songs);
+    assert.equal(report.totalTracks, 8);
+    assert.equal(report.exactHashGroupCount, 1);
+    assert.equal(report.metadataGroupCount, 1);
+    assert.equal(report.fileMatchGroupCount, 1);
+    assert.equal(report.duplicateGroupCount, 3);
+    assert.equal(songs.length, 8, 'Duplicate scanner must remain strictly read-only');
+  });
+
+  test('2. Music Quality Checker detects missing covers, messy/missing metadata, invalid formats, and unreachable audio URLs', async () => {
+    const songs: CloudSong[] = [
+      makeSong({
+        id: 'healthy',
+        cover_url: 'https://cdn.example.com/covers/ok.jpg',
+        audio_url: 'https://cdn.example.com/music/ok.mp3',
+      }),
+      makeSong({
+        id: 'broken-all',
+        title: 'Untitled',
+        artist: 'Unknown Artist',
+        genre: 'Music',
+        duration: 0,
+        cover_url: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+        audio_url: 'https://cdn.example.com/music/missing.exe',
+        file_name: 'missing.exe',
+        file_type: 'application/x-msdownload',
+        file_size: 512,
+      }),
+      makeSong({
+        id: 'range-fallback-ok',
+        title: 'my_track_320kbps.mp3',
+        audio_url: 'https://cdn.example.com/music/head-blocked.mp3',
+        file_name: 'head-blocked.mp3',
+      }),
+    ];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/ok.mp3')) {
+        return new Response(null, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+      }
+      if (url.endsWith('/missing.exe')) {
+        return new Response(null, { status: 404 });
+      }
+      if (url.endsWith('/head-blocked.mp3')) {
+        if (init?.method === 'HEAD') {
+          return new Response(null, { status: 405 });
+        }
+        return new Response('a', { status: 206, headers: { 'Content-Type': 'audio/mpeg' } });
+      }
+      return new Response(null, { status: 500 });
+    };
+
+    const report = await auditCatalogQuality(songs, {
+      checkAudioReachability: true,
+      fetchImpl: mockFetch,
+      concurrency: 2,
+    });
+
+    assert.equal(report.totalTracks, 3);
+    assert.equal(report.healthyTracks, 1);
+    assert.equal(report.tracksWithIssuesCount, 2);
+    assert.equal(report.countsByCategory.missing_cover, 1);
+    assert.equal(report.countsByCategory.missing_metadata, 2);
+    assert.equal(report.countsByCategory.invalid_format, 1);
+    assert.equal(report.countsByCategory.inaccessible_audio, 1);
+
+    const rangeTrack = report.items.find((i) => i.song.id === 'range-fallback-ok')!;
+    assert.equal(rangeTrack.audioReachable, true);
+    assert.equal(rangeTrack.issues.some((iss) => iss.code === 'MESSY_TITLE'), true);
+  });
+
+  test('3. MusicBrainz client builds clean queries and parses candidate metadata', async () => {
+    const query = buildMusicBrainzQuery({
+      title: 'Untitled',
+      artist: 'Unknown Artist',
+      fileName: '1733200000000_ab12cd_Asake - Lonely At The Top (Official Audio).mp3',
+      durationSeconds: 158,
+    });
+    assert.ok(query.includes('recording:"Lonely At The Top"'));
+    assert.ok(query.includes('artist:"Asake"'));
+    assert.ok(query.includes('dur:[148000 TO 168000]'));
+
+    const mockMbFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          recordings: [
+            {
+              id: 'rec-mbid-123',
+              score: 98,
+              title: 'Lonely at the Top',
+              length: 158000,
+              'artist-credit': [{ name: 'Asake' }],
+              releases: [
+                {
+                  id: 'rel-mbid-456',
+                  title: 'Work of Art',
+                  status: 'Official',
+                  date: '2023-06-15',
+                  country: 'NG',
+                  'release-group': { 'primary-type': 'Album' },
+                },
+              ],
+              tags: [{ name: 'afrobeats', count: 5 }],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const results = await searchMusicBrainzRecordings(
+      { title: 'Lonely at the Top', artist: 'Asake' },
+      { fetchImpl: mockMbFetch, minIntervalMs: 0 }
+    );
+    assert.equal(results.length, 1);
+    assert.equal(results[0].recordingId, 'rec-mbid-123');
+    assert.equal(results[0].album, 'Work of Art');
+    assert.equal(results[0].suggestedGenre, 'Afrobeats');
+    assert.equal(results[0].coverArtUrl, 'https://coverartarchive.org/release/rel-mbid-456/front-500');
+  });
+
+  test('4. Gemini API settings and AI calls stay strictly server-side and fail honestly when unconfigured', async () => {
+    SupabaseService.getCategoryConfig = (cat) => ({
+      url: `https://${cat}-test.supabase.co`,
+      anonKey: `${cat}-anon-key`,
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+
+    const aal2Owner = makeOwnerAal2Client();
+    const song = makeSong();
+
+    // Reject AI calls honestly with gemini_not_configured when server has no key (never invent fake AI output)
+    const unconfiguredFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ ok: false, code: 'GEMINI_NOT_CONFIGURED', error: 'Gemini API is not configured.' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    await assert.rejects(
+      () =>
+        suggestSongMetadataWithAi(
+          aal2Owner,
+          { catalog: 'love_chill', song },
+          { fetchImpl: unconfiguredFetch }
+        ),
+      (err: any) => err instanceof MusicAdminError && err.code === 'gemini_not_configured'
+    );
+
+    await assert.rejects(
+      () => generateSongCoverPreviewWithAi(aal2Owner, { song }, { fetchImpl: unconfiguredFetch }),
+      (err: any) => err instanceof MusicAdminError && err.code === 'gemini_not_configured'
+    );
+
+    // Save/Status/Test/Remove transmit to server endpoint and NEVER store keys in browser storage
+    const sentActions: string[] = [];
+    const serverKeyFetch: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || '{}'));
+      sentActions.push(payload.action);
+      if (payload.action === 'gemini-save-key') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            configured: true,
+            source: 'database',
+            hasDatabaseKey: true,
+            hasEnvKey: false,
+            keyHint: '••••WXYZ',
+            updatedAt: '2026-12-17T00:00:00Z',
+            secretsTableReady: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (payload.action === 'gemini-test-connection') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: 'gemini-4-hydrogen',
+            source: 'database',
+            keyHint: '••••WXYZ',
+            reply: 'OK',
+            latencyMs: 120,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          configured: false,
+          source: 'none',
+          hasDatabaseKey: false,
+          hasEnvKey: false,
+          keyHint: null,
+          updatedAt: null,
+          secretsTableReady: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const fakeKey = 'AIzaSyTestFakeServerKeyValue123456';
+    const saved = await saveGeminiKey(aal2Owner, fakeKey, { fetchImpl: serverKeyFetch });
+    assert.equal(saved.configured, true);
+    assert.equal(saved.keyHint, '••••WXYZ');
+
+    const tested = await testGeminiConnection(aal2Owner, { fetchImpl: serverKeyFetch });
+    assert.equal(tested.ok, true);
+    assert.equal(tested.model, 'gemini-4-hydrogen');
+
+    const removed = await removeGeminiKey(aal2Owner, { fetchImpl: serverKeyFetch });
+    assert.equal(removed.configured, false);
+
+    const status = await getGeminiKeyStatus(aal2Owner, { fetchImpl: serverKeyFetch });
+    assert.equal(status.secretsTableReady, true);
+    assert.deepEqual(sentActions, [
+      'gemini-save-key',
+      'gemini-test-connection',
+      'gemini-remove-key',
+      'gemini-status',
+    ]);
+
+    // Verify raw API key was NEVER written to localStorage or sessionStorage
+    for (let i = 0; i < mockLocalStorage.length; i++) {
+      const k = mockLocalStorage.key(i)!;
+      assert.equal(mockLocalStorage.getItem(k)?.includes(fakeKey), false);
+    }
+    for (let i = 0; i < mockSessionStorage.length; i++) {
+      const k = mockSessionStorage.key(i)!;
+      assert.equal(mockSessionStorage.getItem(k)?.includes(fakeKey), false);
+    }
+  });
+
+  test('5. Frontend code never imports @google/genai or exposes Gemini keys, and SQL migration forces RLS', () => {
+    const frontendFiles = [
+      'src/services/aiMusicManagerApi.ts',
+      'src/services/aiMusicDiagnostics.ts',
+      'src/services/musicBrainz.ts',
+      'src/components/developer/AiMusicManagerPanel.tsx',
+      'src/components/DeveloperPage.tsx',
+      '.env.example',
+    ];
+    for (const rel of frontendFiles) {
+      const content = readRepoFile(rel);
+      assert.equal(content.includes('@google/genai'), false, `${rel} must never import @google/genai in frontend`);
+      assert.equal(/VITE_GEMINI/i.test(content), false, `${rel} must never expose VITE_GEMINI env vars`);
+    }
+
+    const migrationSql = readRepoFile('supabase/migrations/004_ai_music_manager_secrets.sql');
+    assert.ok(migrationSql.includes('enable row level security'));
+    assert.ok(migrationSql.includes('force row level security'));
+    assert.ok(migrationSql.includes('revoke all on table public.admin_server_secrets from public, anon, authenticated'));
+    assert.ok(migrationSql.includes('using (false)'));
+
+    const edgeFn = readRepoFile('supabase/functions/music-admin/index.ts');
+    assert.ok(edgeFn.includes("from 'https://esm.sh/@google/genai@2.32.0'"));
+    assert.ok(edgeFn.includes('ai.interactions.create'));
+    assert.ok(edgeFn.includes("'gemini-4-hydrogen'"));
+    assert.ok(edgeFn.includes("'gemini-3.1-flash-lite-image'"));
+  });
+});

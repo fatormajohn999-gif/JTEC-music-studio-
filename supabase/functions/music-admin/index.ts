@@ -16,11 +16,13 @@
 // ==============================================================================
 
 import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import { GoogleGenAI } from 'https://esm.sh/@google/genai@2.32.0';
 
 type TargetProject = 'jtec_main' | 'nasheed' | 'love_chill';
+type ManagedCatalogTarget = TargetProject | 'afrobeat';
 
 interface ProjectServerConfig {
-  key: TargetProject;
+  key: ManagedCatalogTarget;
   label: string;
   url: string;
   adminKey: string;
@@ -40,7 +42,11 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-03-tus-bulk-v2';
+const EDGE_FUNCTION_VERSION = '2026-12-17-ai-music-manager-v3';
+
+function isManagedCatalogTarget(value: unknown): value is ManagedCatalogTarget {
+  return typeof value === 'string' && (ALLOWED_PROJECTS.has(value as TargetProject) || value === 'afrobeat');
+}
 
 function isOriginAllowed(origin: string | null): boolean {
   if (!origin) return false;
@@ -112,7 +118,7 @@ function getMainServerAuthConfig(): { url: string; anonKey: string; adminKey: st
   return { url, anonKey, adminKey };
 }
 
-function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
+function getTargetProjectConfig(project: ManagedCatalogTarget): ProjectServerConfig {
   if (project === 'jtec_main') {
     const main = getMainServerAuthConfig();
     const musicBucket = (Deno.env.get('MUSIC_ADMIN_MAIN_BUCKET') || 'music').trim();
@@ -155,6 +161,38 @@ function getTargetProjectConfig(project: TargetProject): ProjectServerConfig {
     return {
       key: 'nasheed',
       label: 'NASHEED',
+      url,
+      adminKey,
+      musicBucket,
+      artworkBucket: 'artwork',
+      tableName,
+      isConfigured: Boolean(url && adminKey),
+      hasUrl: Boolean(url),
+      hasAdminKey: Boolean(adminKey),
+      missingEnvHints,
+    };
+  }
+
+  if (project === 'afrobeat') {
+    const url = (
+      Deno.env.get('MUSIC_ADMIN_AFROBEAT_URL') ||
+      Deno.env.get('AFROBEAT_SUPABASE_URL') ||
+      ''
+    ).trim().replace(/\/+$/, '');
+    const adminKey = (
+      Deno.env.get('MUSIC_ADMIN_AFROBEAT_KEY') ||
+      Deno.env.get('AFROBEAT_ADMIN_KEY') ||
+      Deno.env.get('AFROBEAT_SERVICE_ROLE_KEY') ||
+      ''
+    ).trim();
+    const musicBucket = (Deno.env.get('MUSIC_ADMIN_AFROBEAT_BUCKET') || 'music').trim();
+    const tableName = (Deno.env.get('MUSIC_ADMIN_AFROBEAT_TABLE') || 'songs').trim();
+    const missingEnvHints: string[] = [];
+    if (!url) missingEnvHints.push('MUSIC_ADMIN_AFROBEAT_URL');
+    if (!adminKey) missingEnvHints.push('MUSIC_ADMIN_AFROBEAT_KEY');
+    return {
+      key: 'afrobeat',
+      label: 'AFROBEAT',
       url,
       adminKey,
       musicBucket,
@@ -687,6 +725,114 @@ async function probeProjectStatus(cfg: ProjectServerConfig): Promise<Record<stri
   return base;
 }
 
+const GEMINI_SECRET_KEY_NAME = 'gemini_api_key';
+
+function sanitizeSecretMessage(input: unknown, knownSecret?: string): string {
+  let msg =
+    typeof input === 'string'
+      ? input
+      : input instanceof Error
+      ? input.message
+      : typeof input === 'object' && input && 'message' in input
+      ? String((input as any).message)
+      : String(input || 'Unknown error');
+
+  if (knownSecret && knownSecret.length >= 6) {
+    msg = msg.split(knownSecret).join('[REDACTED_KEY]');
+  }
+  msg = msg.replace(/AIza[0-9A-Za-z\-_]{16,}/g, '[REDACTED_KEY]');
+  return msg;
+}
+
+function buildMaskedKeyHint(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (trimmed.length <= 4) return '••••';
+  return `••••${trimmed.slice(-4)}`;
+}
+
+async function resolveServerGeminiKey(mainAdminClient: SupabaseClient): Promise<{
+  apiKey: string | null;
+  configured: boolean;
+  source: 'database' | 'env' | 'none';
+  hasDatabaseKey: boolean;
+  hasEnvKey: boolean;
+  keyHint: string | null;
+  updatedAt: string | null;
+  secretsTableReady: boolean;
+}> {
+  const envKey = String(Deno.env.get('GEMINI_API_KEY') || '').trim();
+  let dbSecret = '';
+  let dbHint: string | null = null;
+  let dbUpdatedAt: string | null = null;
+  let secretsTableReady = true;
+
+  try {
+    const { data, error } = await mainAdminClient
+      .from('admin_server_secrets')
+      .select('secret_value, key_hint, updated_at')
+      .eq('key_name', GEMINI_SECRET_KEY_NAME)
+      .maybeSingle();
+
+    if (error) {
+      const code = String(error.code || '').toUpperCase();
+      const msg = String(error.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('does not exist')) {
+        secretsTableReady = false;
+      }
+    } else if (data && typeof data.secret_value === 'string' && data.secret_value.trim()) {
+      dbSecret = data.secret_value.trim();
+      dbHint = typeof data.key_hint === 'string' && data.key_hint ? data.key_hint : buildMaskedKeyHint(dbSecret);
+      dbUpdatedAt = typeof data.updated_at === 'string' ? data.updated_at : null;
+    }
+  } catch {
+    secretsTableReady = false;
+  }
+
+  const hasDatabaseKey = Boolean(dbSecret);
+  const hasEnvKey = Boolean(envKey);
+  const apiKey = dbSecret || envKey || null;
+  const source: 'database' | 'env' | 'none' = hasDatabaseKey ? 'database' : hasEnvKey ? 'env' : 'none';
+  const keyHint = dbHint || (hasEnvKey ? buildMaskedKeyHint(envKey) : null);
+
+  return {
+    apiKey,
+    configured: Boolean(apiKey),
+    source,
+    hasDatabaseKey,
+    hasEnvKey,
+    keyHint,
+    updatedAt: dbUpdatedAt,
+    secretsTableReady,
+  };
+}
+
+function createServerGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function extractGeneratedImageDataUrl(interaction: any): { dataUrl: string; mimeType: string } | null {
+  const out = interaction?.output_image;
+  if (out?.data) {
+    const mimeType = out.mime_type || 'image/png';
+    return { dataUrl: `data:${mimeType};base64,${out.data}`, mimeType };
+  }
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (const step of steps) {
+    if (step?.type === 'model_output' && Array.isArray(step.content)) {
+      for (const block of step.content) {
+        if (block?.type === 'image' && block?.data) {
+          const mimeType = block.mime_type || 'image/png';
+          return { dataUrl: `data:${mimeType};base64,${block.data}`, mimeType };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('Origin');
   const corsHeaders = buildCorsHeaders(origin);
@@ -716,17 +862,19 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(400, { error: 'Missing action.' }, corsHeaders);
   }
 
-  // 1. Server status across the 3 music projects (never touches JTEC Party)
+  // 1. Server status across the music projects (never touches JTEC Party)
   if (action === 'status') {
-    const [mainStatus, nasheedStatus, loveChillStatus] = await Promise.all([
+    const [mainStatus, nasheedStatus, loveChillStatus, afrobeatStatus] = await Promise.all([
       probeProjectStatus(getTargetProjectConfig('jtec_main')),
       probeProjectStatus(getTargetProjectConfig('nasheed')),
       probeProjectStatus(getTargetProjectConfig('love_chill')),
+      probeProjectStatus(getTargetProjectConfig('afrobeat')),
     ]);
-    const projects: Record<TargetProject, Record<string, unknown>> = {
+    const projects: Record<ManagedCatalogTarget, Record<string, unknown>> = {
       jtec_main: mainStatus,
       nasheed: nasheedStatus,
       love_chill: loveChillStatus,
+      afrobeat: afrobeatStatus,
     };
     return jsonResponse(
       200,
@@ -735,10 +883,373 @@ Deno.serve(async (req: Request) => {
     );
   }
 
+  // 1b. Server-side Gemini API Key Management (stored strictly server-side; never returned raw)
+  if (action === 'gemini-status') {
+    const status = await resolveServerGeminiKey(auth.mainAdminClient);
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        configured: status.configured,
+        source: status.source,
+        hasDatabaseKey: status.hasDatabaseKey,
+        hasEnvKey: status.hasEnvKey,
+        keyHint: status.keyHint,
+        updatedAt: status.updatedAt,
+        secretsTableReady: status.secretsTableReady,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'gemini-save-key') {
+    const rawKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!rawKey || rawKey.length < 20 || rawKey.length > 256 || /\s/.test(rawKey)) {
+      return jsonResponse(
+        400,
+        { error: 'Please enter a valid Gemini API key (at least 20 characters, no spaces).', code: 'INVALID_API_KEY' },
+        corsHeaders
+      );
+    }
+
+    const keyHint = buildMaskedKeyHint(rawKey);
+    const nowIso = new Date().toISOString();
+
+    const { error: upsertErr } = await auth.mainAdminClient
+      .from('admin_server_secrets')
+      .upsert(
+        {
+          key_name: GEMINI_SECRET_KEY_NAME,
+          secret_value: rawKey,
+          key_hint: keyHint,
+          updated_at: nowIso,
+          updated_by: auth.owner.userId,
+        },
+        { onConflict: 'key_name' }
+      );
+
+    if (upsertErr) {
+      const code = String(upsertErr.code || '').toUpperCase();
+      const msg = String(upsertErr.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('does not exist')) {
+        return jsonResponse(
+          400,
+          {
+            error: 'Server secrets table is missing on JTEC Main. Run supabase/migrations/004_ai_music_manager_secrets.sql in Supabase SQL Editor first.',
+            code: 'SECRETS_TABLE_MISSING',
+          },
+          corsHeaders
+        );
+      }
+      return jsonResponse(400, { error: sanitizeSecretMessage(upsertErr.message, rawKey) }, corsHeaders);
+    }
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'gemini_key_saved', {
+      key_hint: keyHint,
+    });
+
+    const refreshed = await resolveServerGeminiKey(auth.mainAdminClient);
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        configured: refreshed.configured,
+        source: refreshed.source,
+        hasDatabaseKey: refreshed.hasDatabaseKey,
+        hasEnvKey: refreshed.hasEnvKey,
+        keyHint: refreshed.keyHint,
+        updatedAt: refreshed.updatedAt,
+        secretsTableReady: refreshed.secretsTableReady,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'gemini-remove-key') {
+    const { error: delErr } = await auth.mainAdminClient
+      .from('admin_server_secrets')
+      .delete()
+      .eq('key_name', GEMINI_SECRET_KEY_NAME);
+
+    if (delErr) {
+      const code = String(delErr.code || '').toUpperCase();
+      const msg = String(delErr.message || '').toLowerCase();
+      if (code === '42P01' || msg.includes('admin_server_secrets') || msg.includes('does not exist')) {
+        return jsonResponse(
+          400,
+          {
+            error: 'Server secrets table is missing on JTEC Main. Run supabase/migrations/004_ai_music_manager_secrets.sql first.',
+            code: 'SECRETS_TABLE_MISSING',
+          },
+          corsHeaders
+        );
+      }
+      return jsonResponse(400, { error: delErr.message }, corsHeaders);
+    }
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'gemini_key_removed', {});
+    const refreshed = await resolveServerGeminiKey(auth.mainAdminClient);
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        configured: refreshed.configured,
+        source: refreshed.source,
+        hasDatabaseKey: refreshed.hasDatabaseKey,
+        hasEnvKey: refreshed.hasEnvKey,
+        keyHint: refreshed.keyHint,
+        updatedAt: refreshed.updatedAt,
+        secretsTableReady: refreshed.secretsTableReady,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'gemini-test-connection') {
+    const resolved = await resolveServerGeminiKey(auth.mainAdminClient);
+    if (!resolved.apiKey) {
+      return jsonResponse(
+        503,
+        {
+          ok: false,
+          code: 'GEMINI_NOT_CONFIGURED',
+          error: 'Gemini API is not configured. Save a Gemini API key in Gemini API Settings first.',
+        },
+        corsHeaders
+      );
+    }
+
+    const startedAt = Date.now();
+    try {
+      const ai = createServerGeminiClient(resolved.apiKey);
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: 'Reply with OK.',
+        store: false,
+      });
+
+      const latencyMs = Date.now() - startedAt;
+      await writeAuditLogBestEffort(auth.mainUserClient, 'gemini_key_tested', {
+        ok: true,
+        source: resolved.source,
+        latency_ms: latencyMs,
+      });
+
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          model: 'gemini-4-hydrogen',
+          source: resolved.source,
+          keyHint: resolved.keyHint,
+          reply: (interaction?.output_text || 'OK').trim().slice(0, 80),
+          latencyMs,
+        },
+        corsHeaders
+      );
+    } catch (err: any) {
+      return jsonResponse(
+        502,
+        {
+          ok: false,
+          code: 'GEMINI_REQUEST_FAILED',
+          error: `Gemini connection test failed: ${sanitizeSecretMessage(err, resolved.apiKey)}`,
+        },
+        corsHeaders
+      );
+    }
+  }
+
+  // 1c. Server-side AI Metadata Assistant (returns 503 GEMINI_NOT_CONFIGURED if no key configured)
+  if (action === 'ai-suggest-metadata') {
+    const resolved = await resolveServerGeminiKey(auth.mainAdminClient);
+    if (!resolved.apiKey) {
+      return jsonResponse(
+        503,
+        {
+          ok: false,
+          code: 'GEMINI_NOT_CONFIGURED',
+          error: 'Gemini API is not configured. Configure a Gemini API key in Developer Options -> AI Music Manager -> Gemini API Settings before running AI analysis.',
+        },
+        corsHeaders
+      );
+    }
+
+    const song = body?.song;
+    if (!song || typeof song !== 'object') {
+      return jsonResponse(400, { error: 'Song metadata payload is required.' }, corsHeaders);
+    }
+
+    const catalogLabel = String(body?.catalog || '').trim();
+    const musicBrainzContext = body?.musicBrainzMatch ? JSON.stringify(body.musicBrainzMatch).slice(0, 1200) : '';
+    const promptInput = [
+      'Analyze this music track record and suggest clean, accurate catalog metadata.',
+      `Catalog section: ${catalogLabel || 'General'}`,
+      `Current Title: ${String(song.title || '')}`,
+      `Current Artist: ${String(song.artist || '')}`,
+      `Current Album: ${String(song.album || '')}`,
+      `Current Genre: ${String(song.genre || '')}`,
+      `Current Mood: ${String(song.mood || '')}`,
+      `Original File Name: ${String(song.file_name || '')}`,
+      `Duration Seconds: ${Number(song.duration) || 0}`,
+      musicBrainzContext ? `Verified MusicBrainz Match Hint: ${musicBrainzContext}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const ai = createServerGeminiClient(resolved.apiKey);
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        system_instruction:
+          'You are a careful music catalog archivist. Clean noisy filenames (bitrate tags, URLs, track numbers, underscores), separate artist vs featured artist cleanly when clearly encoded in filename/title, preserve authentic Nigerian/Afrobeats, Nasheed, or Chill titles without inventing fake artists or albums, and return concise metadata including a 1-3 word mood descriptor (e.g. "Warm & Mellow", "Upbeat Groove", "Peaceful Devotion"). If MusicBrainz match info is provided and matches the file, prefer it.',
+        input: promptInput,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Cleaned track title without bitrate tags or file extension.' },
+              artist: { type: 'string', description: 'Primary artist name.' },
+              genre: { type: 'string', description: 'Concise primary genre.' },
+              album: { type: 'string', description: 'Album or Single name.' },
+              mood: { type: 'string', description: 'Short 1-3 word mood description.' },
+              reasoning: { type: 'string', description: 'Brief 1-sentence explanation of suggested edits.' },
+            },
+            required: ['title', 'artist', 'genre', 'album', 'mood', 'reasoning'],
+          },
+        },
+      });
+
+      const rawText = interaction?.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawText);
+
+      await writeAuditLogBestEffort(auth.mainUserClient, 'ai_metadata_analyzed', {
+        catalog: catalogLabel || null,
+        song_id: song.id || null,
+      });
+
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          model: 'gemini-4-hydrogen',
+          suggestion: {
+            title: String(parsed.title || song.title || '').trim(),
+            artist: String(parsed.artist || song.artist || '').trim(),
+            genre: String(parsed.genre || song.genre || '').trim(),
+            album: String(parsed.album || song.album || 'Single').trim(),
+            mood: String(parsed.mood || '').trim(),
+            reasoning: String(parsed.reasoning || '').trim(),
+          },
+        },
+        corsHeaders
+      );
+    } catch (err: any) {
+      return jsonResponse(
+        502,
+        {
+          ok: false,
+          code: 'GEMINI_REQUEST_FAILED',
+          error: `AI metadata analysis failed: ${sanitizeSecretMessage(err, resolved.apiKey)}`,
+        },
+        corsHeaders
+      );
+    }
+  }
+
+  // 1d. Server-side AI Cover Art Preview Generator (never writes to storage without explicit approval)
+  if (action === 'ai-generate-cover') {
+    const resolved = await resolveServerGeminiKey(auth.mainAdminClient);
+    if (!resolved.apiKey) {
+      return jsonResponse(
+        503,
+        {
+          ok: false,
+          code: 'GEMINI_NOT_CONFIGURED',
+          error: 'Gemini API is not configured. Configure a Gemini API key in Developer Options -> AI Music Manager -> Gemini API Settings before generating cover artwork.',
+        },
+        corsHeaders
+      );
+    }
+
+    const song = body?.song;
+    if (!song || typeof song !== 'object' || !String(song.title || '').trim()) {
+      return jsonResponse(400, { error: 'Song title and metadata are required to generate artwork.' }, corsHeaders);
+    }
+
+    const title = String(song.title || '').trim().slice(0, 120);
+    const artist = String(song.artist || 'Unknown Artist').trim().slice(0, 120);
+    const genre = String(song.genre || 'Music').trim().slice(0, 80);
+    const mood = String(song.mood || '').trim().slice(0, 80);
+    const styleNote = String(body?.stylePrompt || '').trim().slice(0, 240);
+    const variationSeed = String(body?.variationHint || Date.now()).slice(0, 40);
+
+    const artPrompt = [
+      `Design original square album cover artwork inspired by the song "${title}" by ${artist} in the ${genre} genre.`,
+      mood ? `Musical mood and atmosphere: ${mood}.` : '',
+      styleNote ? `Art direction note: ${styleNote}.` : '',
+      'Rich studio-grade lighting, cohesive color palette, modern editorial record sleeve aesthetic, purely visual composition with NO text, NO letters, NO artist name typography, NO logos, and NO watermarks.',
+      `Creative variation seed: ${variationSeed}.`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    try {
+      const ai = createServerGeminiClient(resolved.apiKey);
+      const interaction = await ai.interactions.create({
+        model: 'gemini-3.1-flash-lite-image',
+        input: artPrompt,
+        response_format: {
+          type: 'image',
+          aspect_ratio: '1:1',
+        },
+        store: false,
+      });
+
+      const generated = extractGeneratedImageDataUrl(interaction);
+      if (!generated) {
+        return jsonResponse(
+          502,
+          { ok: false, code: 'GEMINI_EMPTY_IMAGE', error: 'Gemini returned no image output. Try regenerating.' },
+          corsHeaders
+        );
+      }
+
+      await writeAuditLogBestEffort(auth.mainUserClient, 'ai_cover_generated', {
+        song_id: song.id || null,
+        title,
+      });
+
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          model: 'gemini-3.1-flash-lite-image',
+          imageDataUrl: generated.dataUrl,
+          mimeType: generated.mimeType,
+        },
+        corsHeaders
+      );
+    } catch (err: any) {
+      return jsonResponse(
+        502,
+        {
+          ok: false,
+          code: 'GEMINI_REQUEST_FAILED',
+          error: `AI cover generation failed: ${sanitizeSecretMessage(err, resolved.apiKey)}`,
+        },
+        corsHeaders
+      );
+    }
+  }
+
   // 2. Privileged recursive Storage Monitor stats across the 3 music projects
   if (action === 'storage-stats') {
     const results: Record<string, unknown> = {};
-    for (const key of ['jtec_main', 'nasheed', 'love_chill'] as TargetProject[]) {
+    for (const key of ['jtec_main', 'nasheed', 'love_chill', 'afrobeat'] as ManagedCatalogTarget[]) {
       const cfg = getTargetProjectConfig(key);
       if (!cfg.isConfigured) {
         results[key] = {
@@ -816,11 +1327,11 @@ Deno.serve(async (req: Request) => {
   }
 
   // All remaining actions require explicit valid targetProject (never JTEC Party)
-  const targetProject = body?.targetProject as TargetProject;
-  if (!ALLOWED_PROJECTS.has(targetProject)) {
+  const targetProject = body?.targetProject as ManagedCatalogTarget;
+  if (!isManagedCatalogTarget(targetProject)) {
     return jsonResponse(
       403,
-      { error: 'Invalid or protected target project. Only jtec_main, nasheed, and love_chill are permitted.', code: 'INVALID_PROJECT' },
+      { error: 'Invalid or protected target project. Only jtec_main, nasheed, love_chill, and afrobeat are permitted.', code: 'INVALID_PROJECT' },
       corsHeaders
     );
   }
@@ -993,13 +1504,16 @@ Deno.serve(async (req: Request) => {
         return jsonResponse(400, { error: 'Song ID and title are required.' }, corsHeaders);
       }
 
-      const updatePayload = {
+      const updatePayload: Record<string, unknown> = {
         title: meta.title.trim().slice(0, 250),
         artist: String(meta.artist || 'Unknown Artist').trim().slice(0, 250) || 'Unknown Artist',
         album: String(meta.album || 'Single').trim().slice(0, 250) || 'Single',
         genre: String(meta.genre || 'Music').trim().slice(0, 120) || 'Music',
         updated_at: new Date().toISOString(),
       };
+      if (typeof meta.mood === 'string') {
+        updatePayload.mood = meta.mood.trim().slice(0, 120);
+      }
 
       const { data: updated, error: updateErr } = await executeAdaptiveDbOp(updatePayload, (candidate) =>
         targetClient.from(cfg.tableName).update(candidate).eq('id', songId).select('*').maybeSingle()
