@@ -87,6 +87,7 @@ import {
 } from '../../services/aiMusicDiagnostics';
 import {
   hasValidRealCoverUrl,
+  inspectSongCoverFields,
   NARUTO_CHARACTER_NAMES,
   parseArtworkJobMeta,
 } from '../../services/artworkPipelineCore';
@@ -294,7 +295,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   );
 
   const missingCoversInSelectedCatalog = useMemo(
-    () => songs.reduce((acc, s) => (hasValidRealCoverUrl(s.cover_url) ? acc : acc + 1), 0),
+    () => songs.reduce((acc, s) => (inspectSongCoverFields(s).hasValidCover ? acc : acc + 1), 0),
     [songs]
   );
 
@@ -755,7 +756,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
 
   const handleEnqueueSelectedSong = async () => {
     if (!selectedSong) return;
-    const hasReal = hasValidRealCoverUrl(selectedSong.cover_url);
+    const hasReal = inspectSongCoverFields(selectedSong).hasValidCover;
     if (hasReal && !forceSingleOverwrite) {
       setBannerError('This song already has a real cover. Check "Stage regenerated cover for review" to create a replacement candidate.');
       return;
@@ -1286,8 +1287,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
               {Math.floor((selectedSong.duration || 0) / 60)}:
               {String(Math.floor((selectedSong.duration || 0) % 60)).padStart(2, '0')}
             </span>
-            <span className={hasValidRealCoverUrl(selectedSong.cover_url) ? 'text-emerald-300' : 'text-amber-300'}>
-              Cover: {hasValidRealCoverUrl(selectedSong.cover_url) ? 'Valid' : 'Missing'}
+            <span className={inspectSongCoverFields(selectedSong).hasValidCover ? 'text-emerald-300' : 'text-amber-300'}>
+              Cover: {inspectSongCoverFields(selectedSong).hasValidCover ? 'Valid' : 'Missing'}
             </span>
           </div>
         </div>
@@ -2042,7 +2043,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                           onClick={handleEnqueueSelectedSong}
                           disabled={
                             isQueueingSingle ||
-                            (hasValidRealCoverUrl(selectedSong.cover_url) && !forceSingleOverwrite)
+                            (inspectSongCoverFields(selectedSong).hasValidCover && !forceSingleOverwrite)
                           }
                           className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
                         >
@@ -2055,7 +2056,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                         <p className="text-slate-400">
                           Existing valid covers are never overwritten automatically. Regenerated covers are staged in the Gallery for your approval.
                         </p>
-                        {hasValidRealCoverUrl(selectedSong.cover_url) && (
+                        {inspectSongCoverFields(selectedSong).hasValidCover && (
                           <label className="inline-flex items-center gap-2 text-amber-200 cursor-pointer">
                             <input
                               type="checkbox"

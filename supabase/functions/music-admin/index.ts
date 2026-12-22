@@ -966,10 +966,84 @@ function createServerGeminiClient(apiKey: string): GoogleGenAI {
   });
 }
 
+const KNOWN_FALLBACK_COVER_FILENAMES = [
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'pwa-maskable-512.png',
+  'icon-192.png',
+  'icon-512.png',
+  'apple-touch-icon.png',
+  'favicon.svg',
+  'jtec-android-apk-icon.svg',
+  'jtec-android-apk-logo.svg',
+  'jtec-pwa-icon.svg',
+  'jtec-pwa-logo.svg',
+  'jtec-pwa-maskable.svg',
+  'jtec-website-logo.svg',
+] as const;
+
+const KNOWN_FALLBACK_FILENAME_SET = new Set<string>(KNOWN_FALLBACK_COVER_FILENAMES);
+
+const KNOWN_DEFAULT_COVER_PATH_PATTERN =
+  /(?:^|\/)(?:default[-_]?cover|placeholder(?:[-_]?cover|[-_]?art|[-_]?artwork)?|no[-_]?cover|missing[-_]?cover|fallback[-_]?cover|album[-_]?placeholder|cover[-_]?placeholder)(?:\.(?:png|jpe?g|webp|svg|avif|gif))?$/i;
+
+function extractNormalizedPathForCoverCheck(rawUrl: string): string {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+
+  let pathname = clean;
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+      const parsed = new URL(clean);
+      pathname = parsed.pathname;
+    } else {
+      pathname = clean.split(/[?#]/)[0];
+    }
+  } catch {
+    pathname = clean.split(/[?#]/)[0];
+  }
+
+  try {
+    pathname = decodeURIComponent(pathname);
+  } catch {
+    // Keep raw pathname if percent-encoding is malformed
+  }
+
+  return pathname.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '').toLowerCase();
+}
+
+function isKnownFallbackCoverUrl(rawUrl: unknown): boolean {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  if (/^data:image\/svg\+xml/i.test(clean)) return true;
+
+  const normalizedPath = extractNormalizedPathForCoverCheck(clean);
+  if (!normalizedPath) return false;
+
+  const segments = normalizedPath.split('/').filter(Boolean);
+  const basename = segments[segments.length - 1] || '';
+  if (basename && KNOWN_FALLBACK_FILENAME_SET.has(basename)) {
+    return true;
+  }
+
+  if (basename) {
+    const withoutUploadPrefix = basename.replace(/^\d{10,16}_[a-z0-9]{4,12}_/i, '');
+    if (withoutUploadPrefix && KNOWN_FALLBACK_FILENAME_SET.has(withoutUploadPrefix)) {
+      return true;
+    }
+  }
+
+  if (KNOWN_DEFAULT_COVER_PATH_PATTERN.test(normalizedPath)) {
+    return true;
+  }
+
+  return false;
+}
+
 function hasValidRealCoverUrl(rawUrl: unknown): boolean {
   const clean = String(rawUrl || '').trim();
   if (!clean) return false;
-  if (/^data:image\/svg\+xml/i.test(clean)) return false;
+  if (isKnownFallbackCoverUrl(clean)) return false;
   if (/^data:image\/(png|jpeg|jpg|webp|avif);base64,[a-z0-9+/=]{16,}/i.test(clean)) {
     return true;
   }
@@ -979,6 +1053,65 @@ function hasValidRealCoverUrl(rawUrl: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+function inspectSongCoverFields(
+  song: { artwork_url?: unknown; cover_url?: unknown } | null | undefined
+): {
+  hasValidCover: boolean;
+  validCoverUrl: string | null;
+  status: 'valid' | 'missing' | 'fallback' | 'invalid';
+  rawArtworkUrl: string;
+  rawCoverUrl: string;
+} {
+  const rawArtworkUrl = String(song?.artwork_url || '').trim();
+  const rawCoverUrl = String(song?.cover_url || '').trim();
+
+  if (hasValidRealCoverUrl(rawArtworkUrl)) {
+    return {
+      hasValidCover: true,
+      validCoverUrl: rawArtworkUrl,
+      status: 'valid',
+      rawArtworkUrl,
+      rawCoverUrl,
+    };
+  }
+  if (hasValidRealCoverUrl(rawCoverUrl)) {
+    return {
+      hasValidCover: true,
+      validCoverUrl: rawCoverUrl,
+      status: 'valid',
+      rawArtworkUrl,
+      rawCoverUrl,
+    };
+  }
+
+  const candidates = [rawArtworkUrl, rawCoverUrl].filter(Boolean);
+  if (candidates.length === 0 || candidates.some((u) => /^data:image\/svg\+xml/i.test(u))) {
+    return {
+      hasValidCover: false,
+      validCoverUrl: null,
+      status: 'missing',
+      rawArtworkUrl,
+      rawCoverUrl,
+    };
+  }
+  if (candidates.some((u) => isKnownFallbackCoverUrl(u))) {
+    return {
+      hasValidCover: false,
+      validCoverUrl: null,
+      status: 'fallback',
+      rawArtworkUrl,
+      rawCoverUrl,
+    };
+  }
+  return {
+    hasValidCover: false,
+    validCoverUrl: null,
+    status: 'invalid',
+    rawArtworkUrl,
+    rawCoverUrl,
+  };
 }
 
 function cleanTrackNoise(raw: string): string {
@@ -1996,8 +2129,8 @@ async function enqueueSongArtworkJobIfNeeded(params: {
   const songId = String(song?.id || '').trim();
   if (!songId) return { queued: false, skipped: true, reason: 'missing_song_id' };
 
-  const currentCover = String(song.artwork_url || song.cover_url || '').trim();
-  if (!forceRegenerate && hasValidRealCoverUrl(currentCover)) {
+  const coverCheck = inspectSongCoverFields(song);
+  if (!forceRegenerate && coverCheck.hasValidCover) {
     return { queued: false, skipped: true, reason: 'already_has_valid_cover' };
   }
 
@@ -2017,7 +2150,7 @@ async function enqueueSongArtworkJobIfNeeded(params: {
     appliedAt: null,
     reviewedAt: null,
     reviewNote: null,
-    previousCoverUrl: hasValidRealCoverUrl(currentCover) ? currentCover : null,
+    previousCoverUrl: coverCheck.validCoverUrl,
     autoApplied: false,
   });
 
@@ -2286,13 +2419,14 @@ async function processArtworkQueueBatch(params: {
         continue;
       }
 
-      const currentCover = String(songRow.artwork_url || songRow.cover_url || '').trim();
-      if (!claimed.force_regenerate && hasValidRealCoverUrl(currentCover)) {
+      const coverCheck = inspectSongCoverFields(songRow);
+      const currentCover = coverCheck.validCoverUrl || '';
+      if (!claimed.force_regenerate && coverCheck.hasValidCover && coverCheck.validCoverUrl) {
         await mainAdminClient
           .from('ai_artwork_jobs')
           .update({
             status: 'completed',
-            generated_cover_url: currentCover,
+            generated_cover_url: coverCheck.validCoverUrl,
             error_message: null,
             completed_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
@@ -2309,7 +2443,7 @@ async function processArtworkQueueBatch(params: {
         excludeCharacters: recentCharacters,
       });
 
-      const hadValidExistingCover = hasValidRealCoverUrl(currentCover);
+      const hadValidExistingCover = coverCheck.hasValidCover;
       const buildMetaPayload = (overrides: Partial<ArtworkJobMeta>): string =>
         encodeArtworkJobMetaServer({
           v: 2,
@@ -2490,8 +2624,8 @@ async function processArtworkQueueBatch(params: {
         .eq('id', claimed.song_id)
         .maybeSingle();
 
-      const recheckedCover = String(recheckedRow?.artwork_url || recheckedRow?.cover_url || '').trim();
-      const shouldStageForReview = Boolean(claimed.force_regenerate) || hasValidRealCoverUrl(recheckedCover);
+      const recheckedCoverCheck = inspectSongCoverFields(recheckedRow);
+      const shouldStageForReview = Boolean(claimed.force_regenerate) || recheckedCoverCheck.hasValidCover;
       const doneIso = new Date().toISOString();
 
       if (shouldStageForReview) {
@@ -2506,7 +2640,7 @@ async function processArtworkQueueBatch(params: {
               reviewStatus: 'pending_review',
               applied: false,
               autoApplied: false,
-              previousCoverUrl: hasValidRealCoverUrl(recheckedCover) ? recheckedCover : null,
+              previousCoverUrl: recheckedCoverCheck.validCoverUrl,
             }),
             error_message: null,
             completed_at: doneIso,
@@ -3861,8 +3995,8 @@ Deno.serve(async (req: Request) => {
         let alreadyQueued = 0;
 
         for (const row of rows) {
-          const cover = row?.artwork_url || row?.cover_url || '';
-          if (hasValidRealCoverUrl(cover)) continue;
+          const coverCheck = inspectSongCoverFields(row);
+          if (coverCheck.hasValidCover) continue;
           missing += 1;
           const res = await enqueueSongArtworkJobIfNeeded({
             mainAdminClient: auth.mainAdminClient,
@@ -4229,9 +4363,9 @@ Deno.serve(async (req: Request) => {
 
       const filePath = validateSafeObjectPath(String(song.storage_path || song.file_path || '').trim(), 'music');
       const audioUrl = String(song.public_url || song.audio_url || '').trim();
-      const rawCoverUrl = String(song.artwork_url || song.cover_url || '').trim();
-      // Never persist synthetic SVG placeholders as real artwork; leave empty so pipeline generates cover
-      const coverUrl = hasValidRealCoverUrl(rawCoverUrl) ? rawCoverUrl : '';
+      const coverCheck = inspectSongCoverFields(song);
+      // Never persist synthetic SVG placeholders or known fallback icon paths as real artwork; leave empty so pipeline generates cover
+      const coverUrl = coverCheck.hasValidCover && coverCheck.validCoverUrl ? coverCheck.validCoverUrl : '';
       const fileHash = String(song.file_hash || `sha256_${Date.now()}`).trim();
       const uploadedCoverPath = body?.uploadedCoverPath
         ? validateSafeObjectPath(String(body.uploadedCoverPath), 'artwork')

@@ -5,12 +5,16 @@ import path from 'node:path';
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import type { CloudSong } from '../../types/music';
 import { resetAdminLoginThrottle, touchAdminActivity } from '../adminAuth';
-import { scanCatalogDuplicates } from '../aiMusicDiagnostics';
+import { scanCatalogDuplicates, auditCatalogQuality } from '../aiMusicDiagnostics';
+import { normalizeCloudSongRow } from '../musicAdminCore';
 import {
   CLOUDFLARE_FLUX_MODEL,
   ALLOWED_AUTO_ARTWORK_CATALOGS,
   NARUTO_CHARACTER_NAMES,
+  KNOWN_FALLBACK_COVER_FILENAMES,
+  isKnownFallbackCoverUrl,
   hasValidRealCoverUrl,
+  inspectSongCoverFields,
   inferTrackIdentity,
   buildNinjaAnimeCoverPrompt,
   encodeArtworkJobMeta,
@@ -896,5 +900,182 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
 
     const marked = await markArtworkNotificationsRead(aal2Owner, { markAll: true }, { fetchImpl: apiFetch });
     assert.equal(marked.unreadNotifications, 0);
+  });
+
+  test('12. Fallback icon detection, dual-field cover preservation, and shared valid cover review', async () => {
+    // Empty values are missing
+    assert.equal(isKnownFallbackCoverUrl(''), false);
+    assert.equal(isKnownFallbackCoverUrl(null), false);
+    assert.equal(hasValidRealCoverUrl(''), false);
+    assert.equal(inspectSongCoverFields({ artwork_url: '', cover_url: null }).status, 'missing');
+    assert.equal(inspectSongCoverFields({ artwork_url: '', cover_url: null }).hasValidCover, false);
+
+    // Relative default fallback from FullPlayer.tsx
+    assert.equal(isKnownFallbackCoverUrl('./pwa-192x192.png'), true);
+    assert.equal(hasValidRealCoverUrl('./pwa-192x192.png'), false);
+    assert.equal(inspectSongCoverFields({ cover_url: './pwa-192x192.png' }).status, 'fallback');
+
+    // Full HTTPS URL ending in pwa-192x192.png (with and without query/hash params)
+    assert.equal(isKnownFallbackCoverUrl('https://jtec-music.com/pwa-192x192.png'), true);
+    assert.equal(isKnownFallbackCoverUrl('https://jtec-music.com/icons/pwa-192x192.png?v=123#icon'), true);
+    assert.equal(hasValidRealCoverUrl('https://jtec-music.com/pwa-192x192.png?v=123'), false);
+    assert.equal(
+      inspectSongCoverFields({ cover_url: 'https://jtec-music.com/pwa-192x192.png?v=123' }).status,
+      'fallback'
+    );
+
+    // Supabase Storage URL containing known fallback filename (direct & timestamp-prefixed)
+    assert.equal(
+      isKnownFallbackCoverUrl('https://jtec-main-live.supabase.co/storage/v1/object/public/artwork/pwa-192x192.png'),
+      true
+    );
+    assert.equal(
+      isKnownFallbackCoverUrl(
+        'https://jtec-main-live.supabase.co/storage/v1/object/public/artwork/covers/1730000000_ab12cd_pwa-192x192.png?download='
+      ),
+      true
+    );
+    assert.equal(
+      isKnownFallbackCoverUrl('https://jtec-main-live.supabase.co/storage/v1/object/public/artwork/covers/jtec-pwa-icon.svg'),
+      true
+    );
+    assert.equal(
+      isKnownFallbackCoverUrl('https://cdn.example.com/assets/default-cover.png'),
+      true
+    );
+    assert.equal(
+      isKnownFallbackCoverUrl('https://cdn.example.com/assets/placeholder_artwork.jpg'),
+      true
+    );
+
+    // Every confirmed JTEC fallback filename is detected
+    for (const fileName of KNOWN_FALLBACK_COVER_FILENAMES) {
+      assert.equal(isKnownFallbackCoverUrl(`./${fileName}`), true, `Expected ./${fileName} to be detected as fallback`);
+      assert.equal(
+        isKnownFallbackCoverUrl(`https://jtec-main-live.supabase.co/storage/v1/object/public/artwork/covers/${fileName}`),
+        true,
+        `Expected Supabase URL ending with ${fileName} to be detected as fallback`
+      );
+    }
+
+    // Procedural SVG placeholder is missing / invalid
+    const svgPlaceholder = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"></svg>';
+    assert.equal(isKnownFallbackCoverUrl(svgPlaceholder), true);
+    assert.equal(hasValidRealCoverUrl(svgPlaceholder), false);
+    assert.equal(inspectSongCoverFields({ cover_url: svgPlaceholder }).status, 'missing');
+
+    // Genuine HTTPS album artwork (including on JTEC's domain) stays valid
+    const jtecHostedValid = 'https://jtec-music.com/releases/midnight-rain-cover.jpg';
+    const sharedValidCover = 'https://jtec-main-live.supabase.co/storage/v1/object/public/artwork/covers/shared_album_ep.jpg';
+    assert.equal(isKnownFallbackCoverUrl(jtecHostedValid), false);
+    assert.equal(hasValidRealCoverUrl(jtecHostedValid), true);
+    assert.equal(inspectSongCoverFields({ cover_url: jtecHostedValid }).status, 'valid');
+    assert.equal(isKnownFallbackCoverUrl(sharedValidCover), false);
+    assert.equal(hasValidRealCoverUrl(sharedValidCover), true);
+
+    // Dual-field preservation: genuine artwork in EITHER artwork_url or cover_url wins
+    const fromArtworkUrl = inspectSongCoverFields({
+      artwork_url: jtecHostedValid,
+      cover_url: './pwa-192x192.png',
+    });
+    assert.equal(fromArtworkUrl.hasValidCover, true);
+    assert.equal(fromArtworkUrl.validCoverUrl, jtecHostedValid);
+
+    const fromCoverUrl = inspectSongCoverFields({
+      artwork_url: './pwa-192x192.png',
+      cover_url: sharedValidCover,
+    });
+    assert.equal(fromCoverUrl.hasValidCover, true);
+    assert.equal(fromCoverUrl.validCoverUrl, sharedValidCover);
+
+    // normalizeCloudSongRow must not let a fallback artwork_url shadow a genuine cover_url
+    const normalized = normalizeCloudSongRow({
+      id: 'norm-1',
+      title: 'Saved Cover',
+      artist: 'Artist',
+      artwork_url: './pwa-192x192.png',
+      cover_url: sharedValidCover,
+      audio_url: 'https://jtec-main-live.supabase.co/storage/v1/object/public/music/tracks/a.mp3',
+    });
+    assert.equal(normalized.cover_url, sharedValidCover);
+    assert.equal(normalized.artwork_url, './pwa-192x192.png');
+
+    // auditCatalogQuality flags fallback icons as missing_cover, preserves dual-field valid covers,
+    // and reports repeated valid covers in read-only sharedCoverReview (NOT as missing_cover)
+    const songs: CloudSong[] = [
+      {
+        id: 'q-fallback',
+        title: 'Fallback Track',
+        artist: 'Artist A',
+        album: 'Single',
+        duration: 180,
+        genre: 'Afrobeat',
+        cover_url: 'https://jtec-main-live.supabase.co/storage/v1/object/public/artwork/pwa-192x192.png?v=2',
+        audio_url: 'https://cdn.example.com/a.mp3',
+        file_name: 'a.mp3',
+        file_size: 4000000,
+        file_hash: 'hash_a_1234567890',
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'q-svg',
+        title: 'SVG Track',
+        artist: 'Artist B',
+        album: 'Single',
+        duration: 180,
+        genre: 'Chill',
+        cover_url: svgPlaceholder,
+        audio_url: 'https://cdn.example.com/b.mp3',
+        file_name: 'b.mp3',
+        file_size: 4000000,
+        file_hash: 'hash_b_1234567890',
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'q-dual-valid',
+        title: 'Dual Field Track',
+        artist: 'Artist C',
+        album: 'EP',
+        duration: 180,
+        genre: 'R&B',
+        artwork_url: './pwa-192x192.png',
+        cover_url: sharedValidCover,
+        audio_url: 'https://cdn.example.com/c.mp3',
+        file_name: 'c.mp3',
+        file_size: 4000000,
+        file_hash: 'hash_c_1234567890',
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'q-shared-valid-2',
+        title: 'Shared Album Track 2',
+        artist: 'Artist C',
+        album: 'EP',
+        duration: 190,
+        genre: 'R&B',
+        cover_url: sharedValidCover,
+        audio_url: 'https://cdn.example.com/d.mp3',
+        file_name: 'd.mp3',
+        file_size: 4000000,
+        file_hash: 'hash_d_1234567890',
+        created_at: '2026-12-01T00:00:00Z',
+      },
+    ];
+
+    const report = await auditCatalogQuality(songs, { checkAudioReachability: false });
+    assert.equal(report.countsByCategory.missing_cover, 2);
+    assert.equal(report.healthyTracks, 2);
+    const fallbackItem = report.items.find((r) => r.song.id === 'q-fallback');
+    const svgItem = report.items.find((r) => r.song.id === 'q-svg');
+    const dualValidItem = report.items.find((r) => r.song.id === 'q-dual-valid');
+    assert.ok(fallbackItem?.issues.some((i) => i.code === 'FALLBACK_ICON_COVER'));
+    assert.ok(svgItem?.issues.some((i) => i.code === 'GENERATED_PLACEHOLDER_COVER'));
+    assert.equal(
+      dualValidItem?.issues.some((i) => i.category === 'missing_cover'),
+      false
+    );
+    assert.equal(report.sharedCoverReview.length, 1);
+    assert.equal(report.sharedCoverReview[0].coverUrl, sharedValidCover);
+    assert.equal(report.sharedCoverReview[0].songIds.length, 2);
   });
 });

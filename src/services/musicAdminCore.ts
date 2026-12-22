@@ -1,4 +1,5 @@
 import { CloudSong } from '../types/music';
+import { inspectSongCoverFields } from './artworkPipelineCore';
 
 export type ManagedMusicCategory = 'jtec_main' | 'nasheed' | 'love_chill';
 
@@ -291,7 +292,11 @@ export function normalizeCloudSongRow(
 
   const artworkUrlCol = typeof row.artwork_url === 'string' ? row.artwork_url.trim() : '';
   const legacyCoverUrl = typeof row.cover_url === 'string' ? row.cover_url.trim() : '';
-  const coverUrl = artworkUrlCol || legacyCoverUrl;
+  const coverCheck = inspectSongCoverFields({
+    artwork_url: artworkUrlCol,
+    cover_url: legacyCoverUrl,
+  });
+  const coverUrl = coverCheck.validCoverUrl || artworkUrlCol || legacyCoverUrl;
 
   return {
     id: String(row.id),
@@ -307,6 +312,7 @@ export function normalizeCloudSongRow(
     file_type: (typeof row.file_type === 'string' && row.file_type.trim()) ? row.file_type.trim() : undefined,
     audio_url: audioUrl,
     cover_url: coverUrl,
+    artwork_url: artworkUrlCol || undefined,
     file_hash: typeof row.file_hash === 'string' ? row.file_hash : '',
     created_at: row.created_at || row.updated_at || new Date(0).toISOString(),
   };

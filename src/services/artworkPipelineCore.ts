@@ -67,14 +67,103 @@ export interface ArtworkDailyStats {
 }
 
 /**
+ * Exact confirmed JTEC application icon / logo fallback filenames (not genuine song covers).
+ * Verified from `src/components/FullPlayer.tsx` (`./pwa-192x192.png`), `public/manifest.json`,
+ * `public/icons/`, and `public/logos/`.
+ */
+export const KNOWN_FALLBACK_COVER_FILENAMES = [
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'pwa-maskable-512.png',
+  'icon-192.png',
+  'icon-512.png',
+  'apple-touch-icon.png',
+  'favicon.svg',
+  'jtec-android-apk-icon.svg',
+  'jtec-android-apk-logo.svg',
+  'jtec-pwa-icon.svg',
+  'jtec-pwa-logo.svg',
+  'jtec-pwa-maskable.svg',
+  'jtec-website-logo.svg',
+] as const;
+
+const KNOWN_FALLBACK_FILENAME_SET = new Set<string>(KNOWN_FALLBACK_COVER_FILENAMES);
+
+const KNOWN_DEFAULT_COVER_PATH_PATTERN =
+  /(?:^|\/)(?:default[-_]?cover|placeholder(?:[-_]?cover|[-_]?art|[-_]?artwork)?|no[-_]?cover|missing[-_]?cover|fallback[-_]?cover|album[-_]?placeholder|cover[-_]?placeholder)(?:\.(?:png|jpe?g|webp|svg|avif|gif))?$/i;
+
+function extractNormalizedPathForCoverCheck(rawUrl: string): string {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+
+  let pathname = clean;
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+      const parsed = new URL(clean);
+      pathname = parsed.pathname;
+    } else {
+      pathname = clean.split(/[?#]/)[0];
+    }
+  } catch {
+    pathname = clean.split(/[?#]/)[0];
+  }
+
+  try {
+    pathname = decodeURIComponent(pathname);
+  } catch {
+    // Keep raw pathname if percent-encoding is malformed
+  }
+
+  return pathname.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '').toLowerCase();
+}
+
+/**
+ * Checks whether a cover URL/path matches a known JTEC app icon asset,
+ * procedural SVG placeholder, or explicit default-cover/placeholder path.
+ * Handles relative paths (`./pwa-192x192.png`), absolute URLs, Supabase Storage URLs,
+ * and URLs with query/hash parameters. Does NOT classify repeated images or arbitrary
+ * images hosted on JTEC's domain as fallbacks.
+ */
+export function isKnownFallbackCoverUrl(rawUrl: string | null | undefined): boolean {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+
+  if (/^data:image\/svg\+xml/i.test(clean)) return true;
+
+  const normalizedPath = extractNormalizedPathForCoverCheck(clean);
+  if (!normalizedPath) return false;
+
+  const segments = normalizedPath.split('/').filter(Boolean);
+  const basename = segments[segments.length - 1] || '';
+  if (basename && KNOWN_FALLBACK_FILENAME_SET.has(basename)) {
+    return true;
+  }
+
+  // Match timestamp-prefixed uploads in Supabase Storage (e.g. `1730000000_ab12cd_pwa-192x192.png`)
+  if (basename) {
+    const withoutUploadPrefix = basename.replace(/^\d{10,16}_[a-z0-9]{4,12}_/i, '');
+    if (withoutUploadPrefix && KNOWN_FALLBACK_FILENAME_SET.has(withoutUploadPrefix)) {
+      return true;
+    }
+  }
+
+  if (KNOWN_DEFAULT_COVER_PATH_PATTERN.test(normalizedPath)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Checks whether a stored `cover_url` / `artwork_url` represents genuine raster artwork.
- * Empty values, procedural `data:image/svg+xml` placeholders, and malformed strings
- * are treated as missing real artwork so the automatic pipeline generates one.
+ * Empty values, procedural `data:image/svg+xml` placeholders, known JTEC app icon
+ * fallbacks (`./pwa-192x192.png`, etc.), default-cover/placeholder paths, and malformed
+ * strings are treated as missing real artwork so the automatic pipeline generates one.
  */
 export function hasValidRealCoverUrl(rawUrl: string | null | undefined): boolean {
   const clean = String(rawUrl || '').trim();
   if (!clean) return false;
-  if (/^data:image\/svg\+xml/i.test(clean)) return false;
+  if (isKnownFallbackCoverUrl(clean)) return false;
   if (/^data:image\/(png|jpeg|jpg|webp|avif);base64,[a-z0-9+/=]{16,}/i.test(clean)) {
     return true;
   }
@@ -84,6 +173,93 @@ export function hasValidRealCoverUrl(rawUrl: string | null | undefined): boolean
   } catch {
     return false;
   }
+}
+
+export type SongCoverInspectionStatus = 'valid' | 'missing' | 'fallback' | 'invalid';
+
+export interface SongCoverInspectionResult {
+  hasValidCover: boolean;
+  validCoverUrl: string | null;
+  status: SongCoverInspectionStatus;
+  rawArtworkUrl: string;
+  rawCoverUrl: string;
+  reason: string;
+}
+
+/**
+ * Inspects BOTH `artwork_url` and `cover_url` on a song record.
+ * If either contains genuine artwork, preserves and returns it.
+ * Otherwise classifies the record as missing, fallback, or invalid.
+ */
+export function inspectSongCoverFields(
+  song: { artwork_url?: string | null; cover_url?: string | null } | null | undefined
+): SongCoverInspectionResult {
+  const rawArtworkUrl = String(song?.artwork_url || '').trim();
+  const rawCoverUrl = String(song?.cover_url || '').trim();
+
+  if (hasValidRealCoverUrl(rawArtworkUrl)) {
+    return {
+      hasValidCover: true,
+      validCoverUrl: rawArtworkUrl,
+      status: 'valid',
+      rawArtworkUrl,
+      rawCoverUrl,
+      reason: 'Genuine artwork found in artwork_url.',
+    };
+  }
+  if (hasValidRealCoverUrl(rawCoverUrl)) {
+    return {
+      hasValidCover: true,
+      validCoverUrl: rawCoverUrl,
+      status: 'valid',
+      rawArtworkUrl,
+      rawCoverUrl,
+      reason: 'Genuine artwork found in cover_url.',
+    };
+  }
+
+  const candidates = [rawArtworkUrl, rawCoverUrl].filter(Boolean);
+  if (candidates.length === 0) {
+    return {
+      hasValidCover: false,
+      validCoverUrl: null,
+      status: 'missing',
+      rawArtworkUrl,
+      rawCoverUrl,
+      reason: 'No cover artwork URL stored.',
+    };
+  }
+
+  if (candidates.some((u) => /^data:image\/svg\+xml/i.test(u))) {
+    return {
+      hasValidCover: false,
+      validCoverUrl: null,
+      status: 'missing',
+      rawArtworkUrl,
+      rawCoverUrl,
+      reason: 'Uses procedural SVG placeholder instead of real artwork.',
+    };
+  }
+
+  if (candidates.some((u) => isKnownFallbackCoverUrl(u))) {
+    return {
+      hasValidCover: false,
+      validCoverUrl: null,
+      status: 'fallback',
+      rawArtworkUrl,
+      rawCoverUrl,
+      reason: 'Uses a known JTEC app icon or default fallback image instead of genuine song artwork.',
+    };
+  }
+
+  return {
+    hasValidCover: false,
+    validCoverUrl: null,
+    status: 'invalid',
+    rawArtworkUrl,
+    rawCoverUrl,
+    reason: 'Cover URL is neither HTTP(S) nor a valid raster image data URI.',
+  };
 }
 
 export interface TrackIdentityInput {

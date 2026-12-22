@@ -6,7 +6,7 @@
 
 import { CloudSong } from '../types/music';
 import { isDeterministicContentHash } from './musicAdminCore';
-import { hasValidRealCoverUrl } from './artworkPipelineCore';
+import { inspectSongCoverFields } from './artworkPipelineCore';
 
 export type DuplicateMatchReason = 'sha256_exact' | 'metadata_match' | 'file_match';
 
@@ -53,6 +53,13 @@ export interface QualityAuditTrackResult {
   audioCheckError?: string | null;
 }
 
+export interface SharedCoverReviewGroup {
+  coverUrl: string;
+  songIds: string[];
+  titles: string[];
+  reason: string;
+}
+
 export interface QualityAuditReport {
   auditedAt: string;
   totalTracks: number;
@@ -61,6 +68,7 @@ export interface QualityAuditReport {
   totalIssuesCount: number;
   checkedReachability: boolean;
   countsByCategory: Record<QualityIssueCategory, number>;
+  sharedCoverReview: SharedCoverReviewGroup[];
   items: QualityAuditTrackResult[];
 }
 
@@ -447,29 +455,38 @@ export async function auditCatalogQuality(
   const results: QualityAuditTrackResult[] = list.map((song) => {
     const issues: QualityIssue[] = [];
 
-    // 1. Missing or placeholder cover artwork
-    const coverUrl = String(song.cover_url || '').trim();
-    if (!coverUrl) {
-      issues.push({
-        category: 'missing_cover',
-        severity: 'warning',
-        code: 'NO_COVER_URL',
-        message: 'No cover artwork URL stored.',
-      });
-    } else if (coverUrl.startsWith('data:image/svg+xml')) {
-      issues.push({
-        category: 'missing_cover',
-        severity: 'warning',
-        code: 'GENERATED_PLACEHOLDER_COVER',
-        message: 'Uses procedural SVG placeholder instead of real artwork.',
-      });
-    } else if (!/^https?:\/\//i.test(coverUrl) && !/^data:image\//i.test(coverUrl)) {
-      issues.push({
-        category: 'missing_cover',
-        severity: 'error',
-        code: 'INVALID_COVER_URL',
-        message: 'Cover URL is neither HTTP(S) nor a valid image data URI.',
-      });
+    // 1. Missing, fallback, SVG placeholder, or invalid cover artwork (inspects BOTH artwork_url and cover_url)
+    const coverCheck = inspectSongCoverFields(song);
+    if (!coverCheck.hasValidCover) {
+      if (coverCheck.status === 'missing' && coverCheck.rawArtworkUrl === '' && coverCheck.rawCoverUrl === '') {
+        issues.push({
+          category: 'missing_cover',
+          severity: 'warning',
+          code: 'NO_COVER_URL',
+          message: coverCheck.reason,
+        });
+      } else if (coverCheck.status === 'missing') {
+        issues.push({
+          category: 'missing_cover',
+          severity: 'warning',
+          code: 'GENERATED_PLACEHOLDER_COVER',
+          message: coverCheck.reason,
+        });
+      } else if (coverCheck.status === 'fallback') {
+        issues.push({
+          category: 'missing_cover',
+          severity: 'warning',
+          code: 'FALLBACK_ICON_COVER',
+          message: coverCheck.reason,
+        });
+      } else {
+        issues.push({
+          category: 'missing_cover',
+          severity: 'error',
+          code: 'INVALID_COVER_URL',
+          message: coverCheck.reason,
+        });
+      }
     }
 
     // 2. Missing / generic / messy metadata
@@ -654,6 +671,32 @@ export async function auditCatalogQuality(
     }
   }
 
+  // Read-only review list for repeated genuine cover URLs (never auto-flagged as fake or missing)
+  const validCoverUsage = new Map<string, { songIds: string[]; titles: string[] }>();
+  for (const song of list) {
+    const coverCheck = inspectSongCoverFields(song);
+    if (!coverCheck.hasValidCover || !coverCheck.validCoverUrl) continue;
+    const key = coverCheck.validCoverUrl;
+    let entry = validCoverUsage.get(key);
+    if (!entry) {
+      entry = { songIds: [], titles: [] };
+      validCoverUsage.set(key, entry);
+    }
+    entry.songIds.push(song.id);
+    entry.titles.push(song.title || song.id);
+  }
+  const sharedCoverReview: SharedCoverReviewGroup[] = [];
+  for (const [coverUrl, usage] of validCoverUsage.entries()) {
+    if (usage.songIds.length >= 2) {
+      sharedCoverReview.push({
+        coverUrl,
+        songIds: usage.songIds,
+        titles: usage.titles,
+        reason: `Shared across ${usage.songIds.length} songs (preserved as valid; review manually if unintended).`,
+      });
+    }
+  }
+
   return {
     auditedAt: new Date().toISOString(),
     totalTracks: list.length,
@@ -662,6 +705,7 @@ export async function auditCatalogQuality(
     totalIssuesCount,
     checkedReachability: checkReachability,
     countsByCategory,
+    sharedCoverReview,
     items: results,
   };
 }

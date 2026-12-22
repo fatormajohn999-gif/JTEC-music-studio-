@@ -131,6 +131,7 @@ export interface CloudSong {
   genre?: string;
   mood?: string;
   cover_url?: string;
+  artwork_url?: string;
   audio_url: string;
   file_name: string;
   file_size?: number;

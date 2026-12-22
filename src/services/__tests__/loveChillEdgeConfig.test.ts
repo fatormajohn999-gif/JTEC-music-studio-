@@ -740,4 +740,78 @@ describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrob
     assert.ok(notifRaw.includes('quota_paused'), 'Quota pause notification should be persisted');
     assert.equal(notifRaw.includes('cf-tok-secret-123456'), false, 'Cloudflare API token must never leak into notifications');
   });
+
+  test('6. Edge Function scanner uses identical fallback rules, queues fallback icons, and preserves valid dual-field covers', async () => {
+    const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/artworkPipelineCore.ts'), 'utf8');
+    const edgeSrc = fs.readFileSync(path.resolve(process.cwd(), 'supabase/functions/music-admin/index.ts'), 'utf8');
+
+    const extractList = (src: string) => {
+      const m = src.match(/KNOWN_FALLBACK_COVER_FILENAMES\s*=\s*\[([\s\S]*?)\]\s*as const;/);
+      assert.ok(m, 'KNOWN_FALLBACK_COVER_FILENAMES constant must exist');
+      return Array.from(m[1].matchAll(/'([^']+)'/g)).map((x) => x[1]);
+    };
+    assert.deepEqual(
+      extractList(edgeSrc),
+      extractList(coreSrc),
+      'Edge Function KNOWN_FALLBACK_COVER_FILENAMES must match artworkPipelineCore.ts'
+    );
+
+    const extractPattern = (src: string) => {
+      const m = src.match(/KNOWN_DEFAULT_COVER_PATH_PATTERN\s*=\s*(\/[^;\n]+\/[a-z]*);/);
+      assert.ok(m, 'KNOWN_DEFAULT_COVER_PATH_PATTERN constant must exist');
+      return m[1];
+    };
+    assert.equal(
+      extractPattern(edgeSrc),
+      extractPattern(coreSrc),
+      'Edge Function KNOWN_DEFAULT_COVER_PATH_PATTERN must match artworkPipelineCore.ts'
+    );
+
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    state.songsByProjectUrl[mainUrl] = [
+      {
+        id: 'lc-fallback-storage',
+        title: 'Fallback In Storage',
+        artist: 'Luna Ray',
+        genre: 'Chill',
+        file_name: 'fb.mp3',
+        file_path: 'tracks/fb.mp3',
+        file_size: 4096,
+        artwork_url: `${mainUrl}/storage/v1/object/public/artwork/pwa-192x192.png?v=1`,
+        cover_url: `${mainUrl}/storage/v1/object/public/artwork/pwa-192x192.png?v=1`,
+      },
+      {
+        id: 'lc-dual-preserve',
+        title: 'Genuine In Cover Url',
+        artist: 'Sora',
+        genre: 'R&B',
+        file_name: 'dual.mp3',
+        file_path: 'tracks/dual.mp3',
+        file_size: 4096,
+        artwork_url: './pwa-192x192.png',
+        cover_url: `${mainUrl}/storage/v1/object/public/artwork/covers/genuine_album.jpg`,
+      },
+    ];
+
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      state
+    );
+
+    const scanRes = await invokeEdge(runtime.handler, {
+      action: 'scan-missing-covers',
+      targetProject: 'love_chill',
+    });
+    assert.equal(scanRes.status, 200);
+    assert.equal(scanRes.json.catalogs.love_chill.scanned, 2);
+    assert.equal(scanRes.json.catalogs.love_chill.missingCover, 1);
+    assert.equal(scanRes.json.catalogs.love_chill.queued, 1);
+
+    assert.equal(state.artworkJobs.length, 1);
+    assert.equal(state.artworkJobs[0].song_id, 'lc-fallback-storage');
+  });
 });
