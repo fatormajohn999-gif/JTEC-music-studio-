@@ -8,7 +8,7 @@ interface MockDbState {
   songsByProjectUrl: Record<string, Array<Record<string, any>>>;
   artworkUploadsByProjectUrl: Record<string, Array<{ bucket: string; path: string; bytes: Uint8Array; contentType: string }>>;
   artworkJobs: Array<Record<string, any>>;
-  artworkSettings: Record<string, any> | null;
+  artworkSettingsById: Record<string, Record<string, any>>;
   serverSecrets: Record<string, Record<string, any>>;
   ownerUser: { id: string; email: string };
 }
@@ -32,13 +32,14 @@ function createMockSupabaseFactory(state: MockDbState) {
     let payload: any = null;
     const eqFilters: Array<[string, any]> = [];
     const inFilters: Array<[string, any[]]> = [];
+    const lteFilters: Array<[string, any]> = [];
     let ilikeFilter: [string, string] | null = null;
     let orExpr: string | null = null;
     let limitCount: number | null = null;
 
     const getTableRows = (): Array<Record<string, any>> => {
       if (table === 'ai_artwork_jobs') return state.artworkJobs;
-      if (table === 'ai_artwork_settings') return state.artworkSettings ? [state.artworkSettings] : [];
+      if (table === 'ai_artwork_settings') return Object.values(state.artworkSettingsById);
       if (table === 'admin_server_secrets') return Object.values(state.serverSecrets);
       if (table === 'admin_users') {
         return [
@@ -62,6 +63,9 @@ function createMockSupabaseFactory(state: MockDbState) {
       }
       for (const [col, vals] of inFilters) {
         if (!vals.includes(row[col])) return false;
+      }
+      for (const [col, val] of lteFilters) {
+        if (row[col] == null || String(row[col]) > String(val)) return false;
       }
       if (ilikeFilter) {
         const [col, pattern] = ilikeFilter;
@@ -113,8 +117,10 @@ function createMockSupabaseFactory(state: MockDbState) {
 
       if (op === 'upsert') {
         if (table === 'ai_artwork_settings') {
-          state.artworkSettings = { ...(state.artworkSettings || {}), ...payload };
-          return { data: singleMode === 'maybeSingle' ? state.artworkSettings : [state.artworkSettings], error: null };
+          const rowId = String(payload.id || 'default');
+          state.artworkSettingsById[rowId] = { ...(state.artworkSettingsById[rowId] || {}), ...payload };
+          const saved = state.artworkSettingsById[rowId];
+          return { data: singleMode === 'maybeSingle' ? saved : [saved], error: null };
         }
         if (table === 'admin_server_secrets') {
           state.serverSecrets[payload.key_name] = { ...(state.serverSecrets[payload.key_name] || {}), ...payload };
@@ -172,6 +178,10 @@ function createMockSupabaseFactory(state: MockDbState) {
       },
       in: (col: string, vals: any[]) => {
         inFilters.push([col, vals]);
+        return builder;
+      },
+      lte: (col: string, val: any) => {
+        lteFilters.push([col, val]);
         return builder;
       },
       ilike: (col: string, pat: string) => {
@@ -285,7 +295,8 @@ function createMockSupabaseFactory(state: MockDbState) {
 
 function loadMusicAdminEdgeRuntime(
   envMap: Record<string, string | undefined>,
-  state: MockDbState
+  state: MockDbState,
+  opts: { cloudflareRateLimit429?: boolean } = {}
 ) {
   const srcPath = path.resolve(process.cwd(), 'supabase/functions/music-admin/index.ts');
   const rawTs = fs.readFileSync(srcPath, 'utf8');
@@ -312,6 +323,15 @@ function loadMusicAdminEdgeRuntime(
   const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
     const url = String(input);
     if (url.includes('api.cloudflare.com/client/v4/accounts/')) {
+      if (opts.cloudflareRateLimit429) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 3021, message: 'Daily free Neurons allocation exceeded for cf-tok-secret-123456' }],
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+        );
+      }
       return new Response(validPng, {
         status: 200,
         headers: { 'Content-Type': 'image/png', 'Ratelimit': '"default";r=49;t=60' },
@@ -391,7 +411,7 @@ async function invokeEdge(
 function makeBaseState(mainUrl: string): MockDbState {
   return {
     ownerUser: { id: 'owner-user-1', email: 'fatormajohn999@gmail.com' },
-    artworkSettings: { id: 'default', auto_enabled: true },
+    artworkSettingsById: { default: { id: 'default', auto_enabled: true } },
     artworkJobs: [],
     serverSecrets: {
       cloudflare_account_id: { key_name: 'cloudflare_account_id', secret_value: 'cf-acc-123456' },
@@ -600,5 +620,124 @@ describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrob
     assert.equal(afroCfg.url, afroUrl);
     assert.equal(afroCfg.adminKey, 'afrobeat-service-role');
     assert.notEqual(afroCfg.url, loveCfg.url);
+  });
+
+  test('5. Cover protection, gallery review (reject/approve), daily stats, concurrency lock & sanitized quota-pause notifications', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const originalCover = `${mainUrl}/storage/v1/object/public/artwork/covers/existing.jpg`;
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      state
+    );
+
+    // a) Missing-cover song auto-applies & writes persistent notification to notifications_log without touching 'default' settings
+    const enqMissing = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+    });
+    assert.equal(enqMissing.status, 200);
+    assert.equal(enqMissing.json.queued, true);
+
+    const proc1 = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(proc1.status, 200);
+    assert.equal(proc1.json.completed, 1);
+    assert.equal(state.artworkSettingsById.default.auto_enabled, true);
+    assert.ok(state.artworkSettingsById.notifications_log?.cloudflare_last_error, 'notifications_log row must exist separately');
+
+    // b) Force-regenerating a song with a valid existing cover stages candidate as pending_review and DOES NOT overwrite existing cover
+    const enqExisting = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-2',
+      forceRegenerate: true,
+      characterHint: 'Itachi Uchiha',
+    });
+    assert.equal(enqExisting.status, 200);
+    assert.equal(enqExisting.json.queued, true);
+    const existingJobId = enqExisting.json.job.id;
+
+    const proc2 = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(proc2.status, 200);
+    assert.equal(proc2.json.completed, 1);
+
+    const protectedSong = state.songsByProjectUrl[mainUrl].find((s) => s.id === 'lc-song-2')!;
+    assert.equal(protectedSong.cover_url, originalCover, 'Valid existing cover MUST NOT be overwritten without explicit approval');
+
+    // c) Gallery reports accurate stats (2 total, 1 pending review, 1 applied, 0 failed)
+    const galleryRes = await invokeEdge(runtime.handler, { action: 'artwork-gallery' });
+    assert.equal(galleryRes.status, 200);
+    assert.equal(galleryRes.json.dailyStats.totalGenerated, 2);
+    assert.equal(galleryRes.json.dailyStats.pendingReview, 1);
+    assert.equal(galleryRes.json.dailyStats.applied, 1);
+    assert.equal(galleryRes.json.dailyStats.failed, 0);
+    assert.ok(galleryRes.json.unreadNotifications >= 2);
+
+    // d) Reject leaves song cover untouched
+    const rejectRes = await invokeEdge(runtime.handler, {
+      action: 'artwork-review',
+      jobId: existingJobId,
+      decision: 'reject',
+      note: 'Want a brighter mood',
+    });
+    assert.equal(rejectRes.status, 200);
+    assert.equal(rejectRes.json.item.meta.reviewStatus, 'rejected');
+    assert.equal(protectedSong.cover_url, originalCover);
+
+    // e) Explicit approve updates song cover to generated URL
+    const approveRes = await invokeEdge(runtime.handler, {
+      action: 'artwork-review',
+      jobId: existingJobId,
+      decision: 'approve',
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.json.item.meta.reviewStatus, 'approved');
+    assert.equal(approveRes.json.item.meta.applied, true);
+    assert.notEqual(protectedSong.cover_url, originalCover);
+    assert.ok(protectedSong.cover_url.startsWith(`${mainUrl}/storage/v1/object/public/artwork/`));
+
+    // f) Fresh active lock returns busy: true without running a second concurrent job
+    state.artworkJobs.push({
+      id: 'job-active-lock',
+      target_project: 'love_chill',
+      song_id: 'lc-song-1',
+      status: 'generating',
+      attempts: 1,
+      max_attempts: 5,
+      updated_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+    });
+    const busyRes = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(busyRes.status, 200);
+    assert.equal(busyRes.json.busy, true);
+    assert.equal(busyRes.json.processed, 0);
+
+    // g) Quota 429 pauses queue safely, leaves job in retry_wait, and redacts Cloudflare token from notifications
+    const quotaState = makeBaseState(mainUrl);
+    const quotaRuntime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      quotaState,
+      { cloudflareRateLimit429: true }
+    );
+    await invokeEdge(quotaRuntime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+    });
+    const throttledRes = await invokeEdge(quotaRuntime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(throttledRes.status, 200);
+    assert.equal(throttledRes.json.throttled, true);
+    assert.equal(throttledRes.json.retryWait, 1);
+
+    const notifRaw = String(quotaState.artworkSettingsById.notifications_log?.cloudflare_last_error || '');
+    assert.ok(notifRaw.includes('quota_paused'), 'Quota pause notification should be persisted');
+    assert.equal(notifRaw.includes('cf-tok-secret-123456'), false, 'Cloudflare API token must never leak into notifications');
   });
 });

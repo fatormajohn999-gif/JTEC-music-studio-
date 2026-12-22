@@ -43,7 +43,7 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-17-ai-artwork-cloudflare-v6';
+const EDGE_FUNCTION_VERSION = '2026-12-22-ai-artwork-naruto-v7';
 const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 const PROJECT_SCOPED_ACTIONS = new Set([
@@ -1001,56 +1001,457 @@ function stableHashInt(text: string): number {
   return h >>> 0;
 }
 
-const NINJA_ARCHETYPES = [
-  'a nimble hooded shadow-shinobi runner with flowing silk scarf and luminous headband',
-  'a serene moonlit kunoichi warrior with twin katana scabbards and wind-tousled hair',
-  'a young mystic shinobi musician carrying a lacquered flute and etched scroll',
-  'an agile rooftop phantom ninja in sleek indigo cloak with glowing chakram runes',
-  'a lone wandering desert-wind shinobi with draped cloak and woven mask at half-draw',
-  'a spirited street-style cyber-ninja youth wearing modern acoustic headphones over ninja wraps',
-  'a disciplined temple-guard shinobi meditating with floating origami paper talismans',
-  'a swift forest-canopy scout ninja crouched on ancient cedar limbs with mist-wreathed blade',
-];
+type ArtworkReviewStatus = 'pending_review' | 'approved' | 'rejected' | 'applied';
+type ArtworkNotificationType =
+  | 'generated'
+  | 'saved'
+  | 'applied'
+  | 'approved'
+  | 'rejected'
+  | 'failed'
+  | 'quota_paused';
 
-const NINJA_POSES = [
-  'medium three-quarter portrait pausing mid-stride across wind-swept tiles, calm determined gaze',
-  'dynamic angled silhouette leaping cleanly across glowing silhouettes against sky light',
-  'relaxed meditative side-profile sitting gracefully on a lantern-lit ledge',
-  'expressive emotional close-to-mid shot turning slightly over shoulder as petals drift past',
-  'kinetic balanced stance holding a resonant instrument beside sheathed steel',
-  'warm intimate gaze looking up toward floating paper lanterns under soft rim lighting',
-];
+interface ArtworkJobMeta {
+  v: 2;
+  summary: string;
+  character: string;
+  style: string;
+  expression: string;
+  pose: string;
+  scene: string;
+  prompt: string;
+  reviewStatus: ArtworkReviewStatus;
+  applied: boolean;
+  appliedAt: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+  previousCoverUrl: string | null;
+  autoApplied: boolean;
+}
 
-const MOOD_PROFILES = [
+interface ArtworkNotificationItem {
+  id: string;
+  type: ArtworkNotificationType;
+  title: string;
+  message: string;
+  jobId: string | null;
+  songId: string | null;
+  songTitle: string | null;
+  targetProject: ManagedCatalogTarget | null;
+  coverUrl: string | null;
+  createdAt: string;
+  read: boolean;
+}
+
+interface NarutoCharacterProfile {
+  name: string;
+  visual: string;
+  moodTags: Array<'peaceful' | 'love' | 'energetic' | 'melancholy'>;
+  expressions: string[];
+  poses: string[];
+  scenes: string[];
+}
+
+const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
-    match: /(nasheed|spiritual|prayer|quran|devotion|peace|dua|dhikr|sabr|hymn|acoustic|faith|ramadan)/i,
+    name: 'Naruto Uzumaki',
+    visual: 'spiky golden-blond shinobi youth in black and orange high-collar ninja jacket with blue headband and glowing warm amber aura',
+    moodTags: ['energetic', 'peaceful'],
+    expressions: ['determined fiery grin', 'warm hopeful smile looking toward the sunrise', 'focused resolute eyes glowing with resolve'],
+    poses: ['dynamic mid-air lunge trailing golden wind swirls', 'confident standing portrait atop ancient cliff monument', 'relaxed back-turned glance over shoulder as wind lifts cloak'],
+    scenes: ['sun-drenched hidden leaf village rooftops at golden hour', 'misty mountain ridge overlooking glowing sea of clouds', 'shimmering waterfall valley lit by warm dusk rays'],
+  },
+  {
+    name: 'Sasuke Uchiha',
+    visual: 'dark-haired lone shinobi swordsman in crisp indigo-and-white open collar cloak with purple rope belt and sleek katana hilt',
+    moodTags: ['melancholy', 'energetic'],
+    expressions: ['stoic intense side-glance', 'brooding reflective gaze through falling rain', 'sharp fearless focus framed by crackling blue sparks'],
+    poses: ['calm crouch on rain-slicked torii beam gripping katana', 'three-quarter silhouette walking through misty corridor', 'dramatic close portrait lit by electric cobalt rim light'],
+    scenes: ['stormy midnight stone bridge crackling with distant lightning', 'ancient moonlit shrine courtyard drifting with ash and embers', 'dark rain-soaked bamboo avenue reflecting blue moonlight'],
+  },
+  {
+    name: 'Itachi Uchiha',
+    visual: 'serene raven-haired shinobi wanderer in flowing obsidian cloak lined with faint crimson cloud motifs, calm piercing gaze and low tied ponytail',
+    moodTags: ['melancholy', 'love', 'peaceful'],
+    expressions: ['bittersweet tranquil gaze', 'quiet contemplative half-profile', 'solemn compassionate eyes shadowed by moonlight'],
+    poses: ['still silhouette perched atop wooden power pole beneath full moon', 'gentle side-profile standing calmly as black feathers swirl around cloak', 'atmospheric medium portrait turning slightly into drifting mist'],
+    scenes: ['giant luminous crimson-tinted full moon over quiet tile rooftops', 'twilight cedar forest filled with drifting obsidian crows and embers', 'rain-softened lantern pathway leading into indigo fog'],
+  },
+  {
+    name: 'Kakashi Hatake',
+    visual: 'silver-haired laid-back shinobi mentor wearing dark green tactical vest, tilted metal headband, and fabric lower-face mask',
+    moodTags: ['love', 'peaceful', 'melancholy'],
+    expressions: ['relaxed crinkled-eye smile', 'quiet thoughtful glance at the horizon', 'sharp vigilant gaze through swirling mist'],
+    poses: ['casual lean against weathered stone rail holding a small pocketbook', 'balanced standing stance on mossy cedar branch', 'intimate portrait framed by warm twilight lantern bokeh'],
+    scenes: ['quiet cherry-blossom cliff overlooking misty pine valley', 'foggy stone memorial clearing under soft dawn rays', 'dusk rooftop balcony illuminated by warm paper lanterns'],
+  },
+  {
+    name: 'Minato Namikaze',
+    visual: 'bright-haired swift shinobi hero in billowing white flame-hemmed haori cloak over blue tactical gear, carrying a gleaming three-pronged kunai',
+    moodTags: ['peaceful', 'love', 'energetic'],
+    expressions: ['gentle confident smile', 'calm protective gaze in warm breeze', 'fierce lightning-fast focus'],
+    poses: ['heroic mid-stride stance with flowing white cloak billowing wide', 'graceful rooftop landing trailing golden spark ribbons', 'warm side-profile gazing across sunset valley'],
+    scenes: ['amber sunset canyon streaked with golden wind flashes', 'high cliff overlooking glowing village lanterns at twilight', 'bright storm-breaking sky filled with radiant gold rays'],
+  },
+  {
+    name: 'Hinata Hyuga',
+    visual: 'graceful indigo-haired kunoichi with gentle pale lavender eyes, wearing a lavender-and-cream hooded ninja jacket and flowing dark hair',
+    moodTags: ['love', 'peaceful'],
+    expressions: ['tender shy smile beneath drifting blossoms', 'serene hopeful gaze illuminated by moonlight', 'quiet determined resolve with soft aura'],
+    poses: ['delicate portrait catching glowing cherry blossom petals in open hands', 'graceful martial stance surrounded by soft pale-blue wind rings', 'peaceful side-profile sitting beside reflective mirror lake'],
+    scenes: ['moonlit sakura garden shimmering with floating lanterns', 'tranquil wooden veranda beside still indigo water at dusk', 'dreamy twilight meadow glowing with gentle fireflies'],
+  },
+  {
+    name: 'Gaara',
+    visual: 'auburn-haired desert shinobi guardian in deep crimson cloak carrying a carved sandstone gourd across his back, intense sea-green eyes',
+    moodTags: ['melancholy', 'peaceful', 'energetic'],
+    expressions: ['quiet solitary calm', 'fierce unwavering determination', 'soft reflective look toward open night sky'],
+    poses: ['regal silhouette standing atop swirling golden sand dunes', 'medium portrait framed by drifting desert dust catching sunset light', 'calm crossed-arm stance watching crescent moon rise'],
+    scenes: ['vast wind-sculpted desert canyon under violet starry sky', 'amber sandstorm citadel bathed in warm sunset glow', 'high sandstone parapet overlooking illuminated oasis town'],
+  },
+  {
+    name: 'Jiraiya',
+    visual: 'boisterous wild white-haired sage shinobi with twin crimson cheek markings, red sleeveless haori coat, and large rolled parchment scroll on his back',
+    moodTags: ['peaceful', 'energetic', 'love'],
+    expressions: ['hearty charismatic grin', 'wise nostalgic gaze toward sunset', 'spirited playful confidence'],
+    poses: ['relaxed seat on lantern-lit wooden ledge writing in a scroll', 'dynamic sage stance framed by billowing white hair and mist', 'heroic back silhouette gazing over misty mountain peaks'],
+    scenes: ['steaming bamboo hot-spring village glowing with amber dusk', 'ancient mossy mountain temple shrouded in golden clouds', 'sunset highway bridge bordered by fluttering crimson banners'],
+  },
+  {
+    name: 'Pain (Nagato)',
+    visual: 'copper-haired austere shinobi leader with subtle metallic studs, dark high-collared obsidian cloak drifting in relentless silver rain, glowing ringed eyes',
+    moodTags: ['melancholy', 'energetic'],
+    expressions: ['stoic solemn stillness', 'piercing dramatic intensity', 'distant sorrowful calm'],
+    poses: ['levitating silhouette against stormy towering skyline', 'three-quarter rain-soaked portrait looking downward from high ledge', 'dramatic wide shot overlooking industrial mist towers'],
+    scenes: ['rain-drenched steel-and-stone futurist pagoda skyline at midnight', 'towering storm clouds pierced by cold slate lightning rays', 'elevated gargoyle ledge reflecting neon twilight mist'],
+  },
+  {
+    name: 'Shikamaru Nara',
+    visual: 'laid-back pineapple-ponytail shinobi strategist in dark olive tactical vest, resting quietly with sharp intelligent eyes',
+    moodTags: ['peaceful', 'love'],
+    expressions: ['calm half-smiling smirk', 'thoughtful relaxed gaze at drifting clouds', 'composed tactical concentration'],
+    poses: ['leaning comfortably on grassy hillside watching twilight sky', 'seated cross-legged beside glowing lanterns and wooden board game', 'quiet rooftop silhouette bathed in afternoon breeze'],
+    scenes: ['sweeping green hilltop overlooking sunset clouds and village lights', 'cozy twilight courtyard framed by hanging warm lanterns', 'autumn forest clearing carpeted in crimson maple leaves'],
+  },
+  {
+    name: 'Tsunade',
+    visual: 'commanding blonde kunoichi leader in sage-green haori jacket over crisp cream wrap, warm amber eyes and small violet diamond forehead mark',
+    moodTags: ['love', 'peaceful', 'energetic'],
+    expressions: ['warm fearless smile', 'composed regal determination', 'reflective evening calm'],
+    poses: ['confident balcony portrait overlooking glowing village at dusk', 'graceful standing stance with silk haori catching evening breeze', 'dynamic sunlit close-up with radiant gold highlights'],
+    scenes: ['high wooden terrace overlooking warm lantern-lit skyline', 'golden hour blossom courtyard with drifting petals', 'majestic mountain pagoda balcony under starry dusk sky'],
+  },
+  {
+    name: 'Sakura Haruno',
+    visual: 'rose-pink-haired kunoichi warrior in crimson sleeveless tunic and white gloves, bright emerald eyes glowing with vitality and warmth',
+    moodTags: ['love', 'energetic', 'peaceful'],
+    expressions: ['radiant confident smile', 'gentle emotional twilight glance', 'determined fierce focus'],
+    poses: ['expressive portrait framed by swirling pink cherry blossoms', 'kinetic balanced landing trailing glowing jade light', 'quiet side-profile holding warm glowing lantern at dusk'],
+    scenes: ['blooming spring avenue bathed in rose-gold sunset light', 'misty stone garden reflecting sakura canopies in water', 'vibrant evening festival bridge glowing with soft coral lanterns'],
+  },
+  {
+    name: 'Killer Bee',
+    visual: 'energetic braided-hair shinobi rapper wearing tinted round shades, crisp white scarf, and shoulder blades slung across his back',
+    moodTags: ['energetic'],
+    expressions: ['joyful hyped grin', 'bold rhythmic swagger', 'cool relaxed vibe nodding to the beat'],
+    poses: ['dynamic rhythmic stance with flowing scarf and ink-wave trails', 'bold low-angle portrait framed by neon sound-wave brushstrokes', 'vibrant mid-stride pose clutching scrolled lyric notebook'],
+    scenes: ['electrifying cloud-peak canyon glowing with tangerine sunset and cyan lightning', 'vibrant rain-slicked pagoda street bursting with warm festival neon', 'dramatic misty mountain amphitheater swept by golden sound ripples'],
+  },
+  {
+    name: 'Rock Lee',
+    visual: 'earnest bowl-cut martial artist shinobi in emerald training jumpsuit, crisp white ankle wraps, bushy brows, and fiery orange scarf',
+    moodTags: ['energetic', 'peaceful'],
+    expressions: ['passionate unstoppable grin', 'focused intense martial determination', 'warm earnest smile under bright sky'],
+    poses: ['explosive high-kick silhouette bursting with wind pressure rings', 'disciplined warm-up stance atop dawn training ground', 'dynamic forward sprint kicking up glowing leaf swirls'],
+    scenes: ['radiant sunrise clearing ringed by towering ancient cedars', 'dusty golden-hour mountain path drifting with autumn leaves', 'misty waterfall training basin sparkling with morning spray'],
+  },
+  {
+    name: 'Obito Uchiha',
+    visual: 'masked enigmatic shinobi wanderer holding cracked ceramic half-mask beside dark spiky hair and billowing navy cloak',
+    moodTags: ['melancholy', 'love'],
+    expressions: ['haunted bittersweet gaze', 'quiet reflective solitude', 'intense brooding resolve'],
+    poses: ['dramatic twilight silhouette standing in swirling dark petals', 'three-quarter profile glancing back toward distant sunset horizon', 'contemplative portrait amid drifting embers and blue rain'],
+    scenes: ['shattered dusk cliff overlooking glowing crimson twilight clouds', 'quiet rain-swept stone path fading into deep violet mist', 'dramatic canyon bathed in split sunset gold and midnight blue'],
+  },
+  {
+    name: 'Madara Uchiha',
+    visual: 'imposing long-haired legendary shinobi in layered crimson lacquered armor plates and billowing indigo scarf, fierce commanding presence',
+    moodTags: ['energetic', 'melancholy'],
+    expressions: ['imperious calm confidence', 'dramatic blazing intensity', 'cool aloof stare over battlefield mist'],
+    poses: ['epic wide portrait standing atop jagged cliff overlooking storm horizon', 'dynamic flowing hair framed by swirling crimson embers', 'majestic side-profile lit by burning orange moonlight'],
+    scenes: ['colossal volcanic ridge lit by giant twilight moon and embers', 'ancient fog-choked valley framed by twin colossal stone statues', 'storm-torn crimson dusk sky reflecting off dark obsidian rock'],
+  },
+];
+
+const MOOD_PROFILES: Array<{
+  tag: 'peaceful' | 'love' | 'energetic' | 'melancholy';
+  match: RegExp;
+  mood: string;
+  atmosphere: string;
+  palette: string;
+}> = [
+  {
+    tag: 'peaceful',
+    match: /(nasheed|spiritual|prayer|quran|devotion|peace|dua|dhikr|sabr|hymn|acoustic|faith|ramadan|calm|dawn|serenity)/i,
     mood: 'Peaceful Devotion',
     atmosphere: 'serene moonlit contemplation, quiet spiritual warmth, drifting golden dust motes',
     palette: 'deep midnight indigo, soft crescent silver, antique warm gold, ivory highlights',
-    setting: 'high cliffside stone sanctuary overlooking silver clouds and calm reflective water',
   },
   {
-    match: /(love|romance|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|rain)/i,
+    tag: 'love',
+    match: /(love|romance|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|soft|sweet|baby|miss|kiss)/i,
     mood: 'Warm Velvet Midnight',
-    atmosphere: 'intimate lo-fi twilight romance, gentle lantern bokeh, drifting cherry blossoms in soft breeze',
+    atmosphere: 'intimate twilight romance, gentle lantern bokeh, drifting cherry blossoms in soft breeze',
     palette: 'velvet plum, dusky rose-coral, twilight teal, warm amber lantern glow',
-    setting: 'quiet lantern-lit wooden veranda beside misty mirror-lake under violet dusk sky',
   },
   {
-    match: /(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|vibe|bass|trap|hip\s*hop|drum|festival)/i,
+    tag: 'energetic',
+    match: /(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|vibe|bass|trap|hip\s*hop|drum|festival|fire|fast|run|beat)/i,
     mood: 'Electric Kinetic Groove',
-    atmosphere: 'vibrant rhythmic kinetic energy, glowing ink-brush motion trails and dynamic beat waves',
+    atmosphere: 'vibrant rhythmic kinetic energy, glowing ink-brush motion trails and dynamic wind shockwaves',
     palette: 'electric cyan, sunset tangerine, royal violet, deep obsidian shadows',
-    setting: 'neon-lit rain-slicked pagoda skyline blending ancestral eaves with futuristic horizon light',
   },
   {
-    match: /(sad|pain|tears|lonely|broken|alone|memory|ghost|shadow|dark|drill|storm|thunder)/i,
+    tag: 'melancholy',
+    match: /(sad|pain|tears|lonely|broken|alone|memory|ghost|shadow|dark|drill|storm|thunder|rain|sorry|goodbye|cry|hurt)/i,
     mood: 'Stormy Melancholy',
-    atmosphere: 'cinematic rainfall reflections, lone wind-blown cloak, brooding dramatic rim light',
+    atmosphere: 'cinematic rainfall reflections, wind-blown cloak, brooding dramatic rim light',
     palette: 'stormy slate blue, cold silver rain, subtle crimson ember accent, charcoal contrast',
-    setting: 'rain-drenched bamboo grove and mist-shrouded stone bridge at blue hour',
   },
 ];
+
+function encodeArtworkJobMetaServer(meta: ArtworkJobMeta): string {
+  return JSON.stringify({
+    v: 2,
+    summary: String(meta.summary || '').slice(0, 180),
+    character: String(meta.character || '').slice(0, 80),
+    style: String(meta.style || 'Naruto Shippuden-inspired anime').slice(0, 80),
+    expression: String(meta.expression || '').slice(0, 140),
+    pose: String(meta.pose || '').slice(0, 180),
+    scene: String(meta.scene || '').slice(0, 180),
+    prompt: String(meta.prompt || '').slice(0, 1400),
+    reviewStatus: meta.reviewStatus,
+    applied: Boolean(meta.applied),
+    appliedAt: meta.appliedAt || null,
+    reviewedAt: meta.reviewedAt || null,
+    reviewNote: meta.reviewNote ? String(meta.reviewNote).slice(0, 240) : null,
+    previousCoverUrl: meta.previousCoverUrl || null,
+    autoApplied: Boolean(meta.autoApplied),
+  });
+}
+
+function parseArtworkJobMetaServer(
+  rawPromptSummary: string | null | undefined,
+  jobStatus: string,
+  hasGeneratedCover: boolean,
+  fallbackGenre?: string | null,
+  fallbackMood?: string | null
+): ArtworkJobMeta {
+  const raw = String(rawPromptSummary || '').trim();
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.v === 2) {
+        const rs: ArtworkReviewStatus =
+          parsed.reviewStatus === 'pending_review' ||
+          parsed.reviewStatus === 'approved' ||
+          parsed.reviewStatus === 'rejected' ||
+          parsed.reviewStatus === 'applied'
+            ? parsed.reviewStatus
+            : hasGeneratedCover && jobStatus === 'completed'
+            ? 'applied'
+            : 'pending_review';
+        return {
+          v: 2,
+          summary: String(parsed.summary || '').trim(),
+          character: String(parsed.character || '').trim(),
+          style: String(parsed.style || 'Naruto Shippuden-inspired anime').trim(),
+          expression: String(parsed.expression || '').trim(),
+          pose: String(parsed.pose || '').trim(),
+          scene: String(parsed.scene || '').trim(),
+          prompt: String(parsed.prompt || '').trim(),
+          reviewStatus: rs,
+          applied: Boolean(parsed.applied),
+          appliedAt: typeof parsed.appliedAt === 'string' ? parsed.appliedAt : null,
+          reviewedAt: typeof parsed.reviewedAt === 'string' ? parsed.reviewedAt : null,
+          reviewNote: typeof parsed.reviewNote === 'string' ? parsed.reviewNote : null,
+          previousCoverUrl: typeof parsed.previousCoverUrl === 'string' ? parsed.previousCoverUrl : null,
+          autoApplied: Boolean(parsed.autoApplied),
+        };
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  const fallbackSummary =
+    raw || [fallbackGenre, fallbackMood].filter(Boolean).join(' · ') || 'Anime Cover';
+  const legacyApplied = jobStatus === 'completed' && hasGeneratedCover;
+  return {
+    v: 2,
+    summary: fallbackSummary,
+    character: '',
+    style: 'Anime cover',
+    expression: '',
+    pose: '',
+    scene: '',
+    prompt: '',
+    reviewStatus: legacyApplied ? 'applied' : 'pending_review',
+    applied: legacyApplied,
+    appliedAt: null,
+    reviewedAt: null,
+    reviewNote: null,
+    previousCoverUrl: null,
+    autoApplied: legacyApplied,
+  };
+}
+
+function computeArtworkDailyStatsServer(jobs: Array<Record<string, any>>) {
+  const now = new Date();
+  const utcDayPrefix = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    now.getUTCDate()
+  ).padStart(2, '0')}`;
+
+  const seenTotal = new Set<string>();
+  const seenToday = new Set<string>();
+  let pendingReview = 0;
+  let applied = 0;
+  let failed = 0;
+  let rejected = 0;
+  let pending = 0;
+  let processing = 0;
+  let retryWait = 0;
+
+  for (const job of jobs) {
+    const status = String(job.status || '');
+    if (status === 'pending') {
+      pending += 1;
+      continue;
+    }
+    if (status === 'analyzing' || status === 'generating' || status === 'saving') {
+      processing += 1;
+      continue;
+    }
+    if (status === 'retry_wait') {
+      retryWait += 1;
+      continue;
+    }
+    if (status === 'failed') {
+      failed += 1;
+      continue;
+    }
+    if (status !== 'completed') continue;
+
+    const coverUrl = String(job.generated_cover_url || '').trim();
+    const coverPath = String(job.generated_cover_path || '').trim();
+    if (!coverPath || !hasValidRealCoverUrl(coverUrl)) continue;
+
+    const dedupeKey = `${job.target_project}:${job.song_id}:${coverPath}`;
+    if (seenTotal.has(dedupeKey)) continue;
+    seenTotal.add(dedupeKey);
+
+    if (job.completed_at && String(job.completed_at).startsWith(utcDayPrefix)) {
+      seenToday.add(dedupeKey);
+    }
+
+    const meta = parseArtworkJobMetaServer(
+      job.prompt_summary,
+      status,
+      true,
+      job.analyzed_genre,
+      job.analyzed_mood
+    );
+    if (meta.reviewStatus === 'rejected') {
+      rejected += 1;
+    } else if (meta.applied || meta.reviewStatus === 'applied' || meta.reviewStatus === 'approved') {
+      applied += 1;
+    } else {
+      pendingReview += 1;
+    }
+  }
+
+  return {
+    generatedToday: seenToday.size,
+    pendingReview,
+    applied,
+    failed,
+    totalGenerated: seenTotal.size,
+    rejected,
+    pending,
+    processing,
+    retryWait,
+  };
+}
+
+const NOTIFICATIONS_SETTINGS_ID = 'notifications_log';
+const MAX_STORED_NOTIFICATIONS = 100;
+
+async function readArtworkNotifications(mainAdminClient: SupabaseClient): Promise<ArtworkNotificationItem[]> {
+  try {
+    const { data, error } = await mainAdminClient
+      .from('ai_artwork_settings')
+      .select('cloudflare_last_error')
+      .eq('id', NOTIFICATIONS_SETTINGS_ID)
+      .maybeSingle();
+    if (error || !data?.cloudflare_last_error) return [];
+    const parsed = JSON.parse(String(data.cloudflare_last_error));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendArtworkNotification(
+  mainAdminClient: SupabaseClient,
+  entry: Omit<ArtworkNotificationItem, 'id' | 'createdAt' | 'read'>,
+  secretsToRedact: Array<string | null | undefined> = []
+): Promise<void> {
+  try {
+    const existing = await readArtworkNotifications(mainAdminClient);
+    const nextItem: ArtworkNotificationItem = {
+      id: `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      type: entry.type,
+      title: sanitizeSecretMessage(entry.title, ...secretsToRedact).slice(0, 120),
+      message: sanitizeSecretMessage(entry.message, ...secretsToRedact).slice(0, 320),
+      jobId: entry.jobId || null,
+      songId: entry.songId || null,
+      songTitle: entry.songTitle ? String(entry.songTitle).slice(0, 160) : null,
+      targetProject: entry.targetProject || null,
+      coverUrl: entry.coverUrl || null,
+      createdAt: new Date().toISOString(),
+      read: false,
+    };
+    const merged = [nextItem, ...existing].slice(0, MAX_STORED_NOTIFICATIONS);
+    await mainAdminClient
+      .from('ai_artwork_settings')
+      .upsert(
+        {
+          id: NOTIFICATIONS_SETTINGS_ID,
+          auto_enabled: true,
+          cloudflare_last_error: JSON.stringify(merged),
+          updated_at: nextItem.createdAt,
+        },
+        { onConflict: 'id' }
+      );
+  } catch {
+    // Notification persistence failure must never break artwork processing
+  }
+}
+
+function enrichJobRow(row: Record<string, any>): Record<string, any> {
+  const hasCover = Boolean(row?.generated_cover_path) && hasValidRealCoverUrl(row?.generated_cover_url);
+  const meta = parseArtworkJobMetaServer(
+    row?.prompt_summary,
+    String(row?.status || ''),
+    hasCover,
+    row?.analyzed_genre,
+    row?.analyzed_mood
+  );
+  return {
+    ...row,
+    prompt_summary: meta.summary || row?.prompt_summary || '',
+    meta,
+  };
+}
 
 function buildOriginalNinjaPromptFromMetadata(input: {
   catalog: string;
@@ -1061,12 +1462,19 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   mood?: string;
   fileName?: string;
   geminiTheme?: string;
+  characterHint?: string;
+  excludeCharacters?: string[];
   variationSeed?: string | number;
 }): {
   cleanTitle: string;
   cleanArtist: string;
   genre: string;
   mood: string;
+  character: string;
+  expression: string;
+  pose: string;
+  scene: string;
+  style: string;
   prompt: string;
   numericSeed: number;
   promptSummary: string;
@@ -1112,20 +1520,40 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   const mood = String(input.mood || '').trim() || profile.mood;
   const seedKey = `${input.catalog}:${cleanTitle}:${cleanArtist}:${genre}:${mood}:${input.variationSeed ?? 1}`;
   const hash = stableHashInt(seedKey);
-  const archetype = NINJA_ARCHETYPES[hash % NINJA_ARCHETYPES.length];
-  const pose = NINJA_POSES[(hash >>> 3) % NINJA_POSES.length];
+
+  let chosenProfile: NarutoCharacterProfile | undefined;
+  const hintClean = String(input.characterHint || '').trim().toLowerCase();
+  if (hintClean && hintClean !== 'auto') {
+    chosenProfile = NARUTO_CHARACTER_PROFILES.find(
+      (p) => p.name.toLowerCase() === hintClean || p.name.toLowerCase().includes(hintClean)
+    );
+  }
+  if (!chosenProfile) {
+    const moodMatches = NARUTO_CHARACTER_PROFILES.filter((p) => p.moodTags.includes(profile.tag));
+    const pool = moodMatches.length > 0 ? moodMatches : NARUTO_CHARACTER_PROFILES;
+    const excluded = new Set((input.excludeCharacters || []).map((c) => c.trim().toLowerCase()));
+    const freshPool = pool.filter((p) => !excluded.has(p.name.toLowerCase()));
+    const activePool = freshPool.length > 0 ? freshPool : pool;
+    chosenProfile = activePool[hash % activePool.length];
+  }
+
+  const expression = chosenProfile.expressions[(hash >>> 4) % chosenProfile.expressions.length];
+  const pose = chosenProfile.poses[(hash >>> 7) % chosenProfile.poses.length];
+  const scene = chosenProfile.scenes[(hash >>> 10) % chosenProfile.scenes.length];
   const numericSeed = (hash % 2147483000) + 1;
+  const style = 'Naruto Shippuden-inspired anime';
 
   const atmosphere = input.geminiTheme ? `${profile.atmosphere}, ${input.geminiTheme}` : profile.atmosphere;
   const negativeGuard =
-    'completely original character design, not Naruto Uzumaki, not Sasuke, not Kakashi, not any copyrighted anime franchise character, no movie screenshots, no official anime promo posters, no text, no letters, no watermark, no typography';
+    'no copyrighted logos, no franchise title logos, no existing album covers, no copied movie screenshots, no official anime promo posters, no text, no letters, no watermark, no signature, no typography';
 
   const prompt = [
-    `High-craft original modern 2D anime album cover illustration in 1:1 square format inspired by ${genre} song moods (${mood}).`,
-    `Subject: ${archetype}, ${pose}.`,
-    `Environment & Composition: ${profile.setting}, clean focal silhouette designed for crystal-clear mobile thumbnail legibility, expressive shading and painted anime sky.`,
-    `Lighting & Palette: ${atmosphere}; color harmony of ${profile.palette}.`,
-    `Visual Craft: rich cel-shaded linework paired with painterly atmospheric depth, dramatic rim lighting, original ninja-themed anime aesthetics.`,
+    `Original Naruto Shippuden-inspired 2D anime album cover illustration in 1:1 square format crafted uniquely for the ${genre} track vibe (${mood}).`,
+    `Character & Direction: ${chosenProfile.name} — ${chosenProfile.visual}. Expression & emotion: ${expression}.`,
+    `Pose & Composition: ${pose}, distinctive framing and unique facial angle tailored for mobile thumbnail legibility (do not repeat generic front-facing portraits).`,
+    `Scene & Environment: ${scene}, expressive cel-shading and richly painted anime sky.`,
+    `Lighting & Color Harmony: ${atmosphere}; palette of ${profile.palette}.`,
+    `Art Quality: crisp hand-drawn Shippuden-era linework blended with atmospheric painterly depth, dramatic rim lighting, dynamic wind/particle storytelling.`,
     `Strict Constraints: ${negativeGuard}.`,
   ].join(' ');
 
@@ -1134,9 +1562,14 @@ function buildOriginalNinjaPromptFromMetadata(input: {
     cleanArtist,
     genre,
     mood,
+    character: chosenProfile.name,
+    expression,
+    pose,
+    scene,
+    style,
     prompt,
     numericSeed,
-    promptSummary: `${genre} · ${mood}`,
+    promptSummary: `${chosenProfile.name} · ${mood}`,
   };
 }
 
@@ -1294,10 +1727,16 @@ async function fetchMusicBrainzTagHintBestEffort(title: string, artist: string):
 async function analyzeSongIdentityForArtwork(
   song: Record<string, any>,
   catalog: string,
-  mainAdminClient: SupabaseClient
+  mainAdminClient: SupabaseClient,
+  options: { characterHint?: string; excludeCharacters?: string[] } = {}
 ): Promise<{
   genre: string;
   mood: string;
+  character: string;
+  expression: string;
+  pose: string;
+  scene: string;
+  style: string;
   prompt: string;
   numericSeed: number;
   promptSummary: string;
@@ -1321,7 +1760,7 @@ async function analyzeSongIdentityForArtwork(
         ai.interactions.create({
           model: 'gemini-4-hydrogen',
           system_instruction:
-            'Extract concise genre, 2-word mood, and 4-word visual atmospheric theme for album cover art. Return strict JSON only.',
+            'Extract concise genre, 2-word mood, and 4-word visual atmospheric theme for Naruto Shippuden-inspired anime album cover art. Return strict JSON only.',
           input: `Catalog: ${catalog}\nTitle: ${rawTitle}\nArtist: ${rawArtist}\nGenre: ${rawGenre}\nFile: ${fileName}\nMusicBrainz Tag: ${mbGenre || 'none'}`,
           store: false,
           response_format: {
@@ -1360,6 +1799,8 @@ async function analyzeSongIdentityForArtwork(
     mood: geminiMood || rawMood,
     fileName,
     geminiTheme,
+    characterHint: options.characterHint,
+    excludeCharacters: options.excludeCharacters,
     variationSeed: `${song.id || ''}_${Date.now()}`,
   });
 }
@@ -1549,8 +1990,9 @@ async function enqueueSongArtworkJobIfNeeded(params: {
   targetProject: ManagedCatalogTarget;
   song: Record<string, any>;
   forceRegenerate?: boolean;
+  characterHint?: string;
 }): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: Record<string, any> | null }> {
-  const { mainAdminClient, targetProject, song, forceRegenerate } = params;
+  const { mainAdminClient, targetProject, song, forceRegenerate, characterHint } = params;
   const songId = String(song?.id || '').trim();
   if (!songId) return { queued: false, skipped: true, reason: 'missing_song_id' };
 
@@ -1560,6 +2002,25 @@ async function enqueueSongArtworkJobIfNeeded(params: {
   }
 
   const nowIso = new Date().toISOString();
+  const cleanHint = characterHint && characterHint !== 'auto' ? String(characterHint).trim().slice(0, 80) : '';
+  const initialMeta = encodeArtworkJobMetaServer({
+    v: 2,
+    summary: cleanHint ? `Requested: ${cleanHint}` : 'Queued for Naruto Shippuden-inspired cover',
+    character: cleanHint,
+    style: 'Naruto Shippuden-inspired anime',
+    expression: '',
+    pose: '',
+    scene: '',
+    prompt: '',
+    reviewStatus: 'pending_review',
+    applied: false,
+    appliedAt: null,
+    reviewedAt: null,
+    reviewNote: null,
+    previousCoverUrl: hasValidRealCoverUrl(currentCover) ? currentCover : null,
+    autoApplied: false,
+  });
+
   const payload = {
     target_project: targetProject,
     song_id: songId,
@@ -1571,6 +2032,7 @@ async function enqueueSongArtworkJobIfNeeded(params: {
     attempts: 0,
     next_retry_at: null,
     error_message: null,
+    prompt_summary: initialMeta,
     force_regenerate: Boolean(forceRegenerate),
     updated_at: nowIso,
   };
@@ -1612,11 +2074,13 @@ async function processArtworkQueueBatch(params: {
   retryWait: number;
   failed: number;
   throttled: boolean;
+  busy?: boolean;
   blockedUntil: string | null;
   reason?: string;
 }> {
   const { mainAdminClient, mainUserClient, targetProjectFilter } = params;
-  const safeBatchSize = Math.min(Math.max(Math.floor(params.batchSize || 2), 1), 3);
+  // Strictly process 1 song at a time for safe concurrency & Cloudflare quota stability
+  const safeBatchSize = 1;
 
   const settings = await readArtworkSettings(mainAdminClient);
   if (!settings.tableReady) {
@@ -1631,7 +2095,8 @@ async function processArtworkQueueBatch(params: {
     };
   }
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   if (settings.cloudflareDailyBlockedUntil && settings.cloudflareDailyBlockedUntil > nowIso) {
     return {
       processed: 0,
@@ -1657,12 +2122,74 @@ async function processArtworkQueueBatch(params: {
     };
   }
 
+  // Recover any stale active job older than 5 minutes so a crashed worker never freezes the queue
+  try {
+    const staleBefore = new Date(nowMs - 5 * 60 * 1000).toISOString();
+    await mainAdminClient
+      .from('ai_artwork_jobs')
+      .update({
+        status: 'retry_wait',
+        next_retry_at: nowIso,
+        error_message: 'Recovered from interrupted worker run; retrying safely.',
+        updated_at: nowIso,
+      })
+      .in('status', ['analyzing', 'generating', 'saving'])
+      .lte('updated_at', staleBefore);
+  } catch {
+    // Non-blocking stale recovery
+  }
+
+  // Concurrency guard: if another active job updated within the last 90 seconds, wait cleanly
+  try {
+    const activeSince = new Date(nowMs - 90 * 1000).toISOString();
+    const { data: activeJobs } = await mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('id, updated_at')
+      .in('status', ['analyzing', 'generating', 'saving'])
+      .limit(5);
+    const hasFreshLock = Array.isArray(activeJobs) && activeJobs.some((j: any) => j?.updated_at && String(j.updated_at) > activeSince);
+    if (hasFreshLock) {
+      return {
+        processed: 0,
+        completed: 0,
+        retryWait: 0,
+        failed: 0,
+        throttled: false,
+        busy: true,
+        blockedUntil: null,
+        reason: 'Another artwork job is currently running. Processing one song at a time.',
+      };
+    }
+  } catch {
+    // Proceed cleanly to atomic optimistic claim below
+  }
+
+  // Read recent generated characters so consecutive songs never repeat the same character/face
+  const recentCharacters: string[] = [];
+  try {
+    const { data: recentRows } = await mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('prompt_summary')
+      .eq('status', 'completed')
+      .order('completed_at', { ascending: false })
+      .limit(10);
+    for (const r of recentRows || []) {
+      const m = parseArtworkJobMetaServer(r?.prompt_summary, 'completed', true);
+      if (m.character && !recentCharacters.includes(m.character)) {
+        recentCharacters.push(m.character);
+      }
+      if (recentCharacters.length >= 6) break;
+    }
+  } catch {
+    // Non-blocking character variety lookup
+  }
+
   let candidateQuery = mainAdminClient
     .from('ai_artwork_jobs')
     .select('*')
     .or(`status.eq.pending,and(status.eq.retry_wait,next_retry_at.is.null),and(status.eq.retry_wait,next_retry_at.lte.${nowIso})`)
     .order('created_at', { ascending: true })
-    .limit(safeBatchSize * 2);
+    .limit(5);
 
   if (targetProjectFilter) {
     candidateQuery = candidateQuery.eq('target_project', targetProjectFilter);
@@ -1775,8 +2302,33 @@ async function processArtworkQueueBatch(params: {
         continue;
       }
 
-      // 2. Analyze track identity & build original anime ninja prompt
-      const analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient);
+      // 2. Analyze track identity & build distinct Naruto Shippuden-inspired anime prompt
+      const priorMeta = parseArtworkJobMetaServer(claimed.prompt_summary, claimed.status, false);
+      const analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient, {
+        characterHint: priorMeta.character || undefined,
+        excludeCharacters: recentCharacters,
+      });
+
+      const hadValidExistingCover = hasValidRealCoverUrl(currentCover);
+      const buildMetaPayload = (overrides: Partial<ArtworkJobMeta>): string =>
+        encodeArtworkJobMetaServer({
+          v: 2,
+          summary: analysis.promptSummary,
+          character: analysis.character,
+          style: analysis.style,
+          expression: analysis.expression,
+          pose: analysis.pose,
+          scene: analysis.scene,
+          prompt: analysis.prompt,
+          reviewStatus: 'pending_review',
+          applied: false,
+          appliedAt: null,
+          reviewedAt: null,
+          reviewNote: null,
+          previousCoverUrl: hadValidExistingCover ? currentCover : null,
+          autoApplied: false,
+          ...overrides,
+        });
 
       await mainAdminClient
         .from('ai_artwork_jobs')
@@ -1784,7 +2336,7 @@ async function processArtworkQueueBatch(params: {
           status: 'generating',
           analyzed_genre: analysis.genre,
           analyzed_mood: analysis.mood,
-          prompt_summary: analysis.promptSummary,
+          prompt_summary: buildMetaPayload({ reviewStatus: 'pending_review', applied: false }),
           updated_at: new Date().toISOString(),
         })
         .eq('id', claimed.id);
@@ -1825,6 +2377,21 @@ async function processArtworkQueueBatch(params: {
             })
             .eq('id', claimed.id);
 
+          await appendArtworkNotification(
+            mainAdminClient,
+            {
+              type: 'quota_paused',
+              title: gen.dailyExhausted ? 'Daily quota reached — paused' : 'Cloudflare rate limit — waiting',
+              message: `${gen.error} Pending jobs remain queued and resume after ${new Date(retryIso).toLocaleString()}.`,
+              jobId: claimed.id,
+              songId: claimed.song_id,
+              songTitle: claimed.song_title || songRow.title || 'Track',
+              targetProject: project,
+              coverUrl: null,
+            },
+            [cf.apiToken, cf.accountId]
+          );
+
           retryWait += 1;
           throttled = true;
           blockedUntil = retryIso;
@@ -1855,6 +2422,20 @@ async function processArtworkQueueBatch(params: {
               updated_at: new Date().toISOString(),
             })
             .eq('id', claimed.id);
+          await appendArtworkNotification(
+            mainAdminClient,
+            {
+              type: 'failed',
+              title: 'Cover generation failed',
+              message: `${songRow.title || claimed.song_title || 'Track'}: ${gen.error}`,
+              jobId: claimed.id,
+              songId: claimed.song_id,
+              songTitle: claimed.song_title || songRow.title || 'Track',
+              targetProject: project,
+              coverUrl: null,
+            },
+            [cf.apiToken, cf.accountId]
+          );
           failed += 1;
         }
         continue;
@@ -1902,7 +2483,7 @@ async function processArtworkQueueBatch(params: {
         throw new Error('Generated cover URL failed target project origin validation.');
       }
 
-      // Final race guard: ensure song didn't receive a valid cover while generating
+      // Final race guard: NEVER overwrite a valid existing cover without explicit gallery approval
       const { data: recheckedRow } = await targetClient
         .from(cfg.tableName)
         .select('id, cover_url, artwork_url')
@@ -1910,25 +2491,60 @@ async function processArtworkQueueBatch(params: {
         .maybeSingle();
 
       const recheckedCover = String(recheckedRow?.artwork_url || recheckedRow?.cover_url || '').trim();
-      if (!claimed.force_regenerate && hasValidRealCoverUrl(recheckedCover)) {
-        await targetClient.storage.from(cfg.artworkBucket).remove([coverPath]).catch(() => {});
+      const shouldStageForReview = Boolean(claimed.force_regenerate) || hasValidRealCoverUrl(recheckedCover);
+      const doneIso = new Date().toISOString();
+
+      if (shouldStageForReview) {
+        // Save candidate in Gallery as `pending_review` — existing song cover stays 100% untouched!
         await mainAdminClient
           .from('ai_artwork_jobs')
           .update({
             status: 'completed',
-            generated_cover_url: recheckedCover,
-            completed_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
+            generated_cover_path: coverPath,
+            generated_cover_url: trustedPublicUrl,
+            prompt_summary: buildMetaPayload({
+              reviewStatus: 'pending_review',
+              applied: false,
+              autoApplied: false,
+              previousCoverUrl: hasValidRealCoverUrl(recheckedCover) ? recheckedCover : null,
+            }),
+            error_message: null,
+            completed_at: doneIso,
+            updated_at: doneIso,
           })
           .eq('id', claimed.id);
+
+        await appendArtworkNotification(
+          mainAdminClient,
+          {
+            type: 'saved',
+            title: 'New cover ready for review',
+            message: `${analysis.character} cover saved for "${songRow.title || claimed.song_title || 'Track'}". Existing cover was preserved until you approve.`,
+            jobId: claimed.id,
+            songId: claimed.song_id,
+            songTitle: claimed.song_title || songRow.title || 'Track',
+            targetProject: project,
+            coverUrl: trustedPublicUrl,
+          },
+          [cf.apiToken, cf.accountId]
+        );
+
+        await writeAuditLogBestEffort(mainUserClient, 'ai_artwork_staged_for_review', {
+          project,
+          song_id: claimed.song_id,
+          cover_path: coverPath,
+          character: analysis.character,
+        });
+
         completed += 1;
         continue;
       }
 
+      // Song genuinely has no valid cover -> apply automatically to the target catalog record
       const updatePayload: Record<string, unknown> = {
         cover_url: trustedPublicUrl,
         artwork_url: trustedPublicUrl,
-        updated_at: new Date().toISOString(),
+        updated_at: doneIso,
       };
       const { error: dbUpdateErr } = await executeAdaptiveDbOp(updatePayload, (candPayload) =>
         targetClient.from(cfg.tableName).update(candPayload).eq('id', claimed.song_id).select('id').maybeSingle()
@@ -1945,16 +2561,38 @@ async function processArtworkQueueBatch(params: {
           status: 'completed',
           generated_cover_path: coverPath,
           generated_cover_url: trustedPublicUrl,
+          prompt_summary: buildMetaPayload({
+            reviewStatus: 'applied',
+            applied: true,
+            appliedAt: doneIso,
+            autoApplied: true,
+          }),
           error_message: null,
-          completed_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
+          completed_at: doneIso,
+          updated_at: doneIso,
         })
         .eq('id', claimed.id);
+
+      await appendArtworkNotification(
+        mainAdminClient,
+        {
+          type: 'applied',
+          title: 'Cover generated & applied',
+          message: `${analysis.character} cover saved to ${cfg.label} and applied to "${songRow.title || claimed.song_title || 'Track'}".`,
+          jobId: claimed.id,
+          songId: claimed.song_id,
+          songTitle: claimed.song_title || songRow.title || 'Track',
+          targetProject: project,
+          coverUrl: trustedPublicUrl,
+        },
+        [cf.apiToken, cf.accountId]
+      );
 
       await writeAuditLogBestEffort(mainUserClient, 'ai_artwork_auto_saved', {
         project,
         song_id: claimed.song_id,
         cover_path: coverPath,
+        character: analysis.character,
       });
 
       completed += 1;
@@ -1982,6 +2620,20 @@ async function processArtworkQueueBatch(params: {
             updated_at: new Date().toISOString(),
           })
           .eq('id', claimed.id);
+        await appendArtworkNotification(
+          mainAdminClient,
+          {
+            type: 'failed',
+            title: 'Cover generation failed',
+            message: `${claimed.song_title || 'Track'}: ${msg}`,
+            jobId: claimed.id,
+            songId: claimed.song_id,
+            songTitle: claimed.song_title || 'Track',
+            targetProject: project,
+            coverUrl: null,
+          },
+          [cf.apiToken, cf.accountId]
+        );
         failed += 1;
       }
     }
@@ -2865,14 +3517,26 @@ Deno.serve(async (req: Request) => {
       jobsQuery = jobsQuery.eq('status', statusFilter);
     }
 
-    const [pendingCount, processingCount, retryWaitCount, completedCount, failedCount, jobsRes] = await Promise.all([
+    const [pendingCount, processingCount, retryWaitCount, completedCount, failedCount, jobsRes, statsRes, notifications] = await Promise.all([
       countStatus(['pending']),
       countStatus(['analyzing', 'generating', 'saving']),
       countStatus(['retry_wait']),
       countStatus(['completed']),
       countStatus(['failed']),
       jobsQuery,
+      (() => {
+        let sq = auth.mainAdminClient
+          .from('ai_artwork_jobs')
+          .select('status, target_project, song_id, generated_cover_path, generated_cover_url, prompt_summary, analyzed_genre, analyzed_mood, completed_at')
+          .limit(2000);
+        if (catalogFilter) sq = sq.eq('target_project', catalogFilter);
+        return sq;
+      })(),
+      readArtworkNotifications(auth.mainAdminClient),
     ]);
+
+    const dailyStats = computeArtworkDailyStatsServer(Array.isArray(statsRes?.data) ? statsRes.data : []);
+    const unreadNotifications = notifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
 
     return jsonResponse(
       200,
@@ -2895,11 +3559,256 @@ Deno.serve(async (req: Request) => {
           failed: failedCount,
           total: pendingCount + processingCount + retryWaitCount + completedCount + failedCount,
         },
-        jobs: jobsRes.data || [],
+        dailyStats,
+        unreadNotifications,
+        notifications: notifications.slice(0, 50),
+        jobs: (jobsRes.data || []).map((row: Record<string, any>) => enrichJobRow(row)),
         totalJobs: Number(jobsRes.count) || 0,
       },
       corsHeaders
     );
+  }
+
+  if (action === 'artwork-gallery') {
+    const settings = await readArtworkSettings(auth.mainAdminClient);
+    if (!settings.tableReady) {
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          queueTablesReady: false,
+          items: [],
+          totalItems: 0,
+          dailyStats: computeArtworkDailyStatsServer([]),
+          notifications: [],
+          unreadNotifications: 0,
+        },
+        corsHeaders
+      );
+    }
+
+    const limit = Math.min(Math.max(Number(body?.limit) || 24, 1), 100);
+    const offset = Math.max(Number(body?.offset) || 0, 0);
+    const reviewFilter = typeof body?.reviewFilter === 'string' ? body.reviewFilter.trim() : 'all';
+    const catalogFilter =
+      typeof body?.catalogFilter === 'string' && isManagedCatalogTarget(body.catalogFilter)
+        ? body.catalogFilter
+        : null;
+
+    let q = auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(500);
+    if (catalogFilter) q = q.eq('target_project', catalogFilter);
+
+    const [rowsRes, notifications] = await Promise.all([q, readArtworkNotifications(auth.mainAdminClient)]);
+    if (rowsRes.error) {
+      return jsonResponse(400, { error: rowsRes.error.message }, corsHeaders);
+    }
+
+    const allRows = Array.isArray(rowsRes.data) ? rowsRes.data : [];
+    const dailyStats = computeArtworkDailyStatsServer(allRows);
+    const unreadNotifications = notifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
+
+    const galleryRows = allRows
+      .filter((r: any) => r.status === 'completed' && r.generated_cover_path && hasValidRealCoverUrl(r.generated_cover_url))
+      .map((r: any) => enrichJobRow(r))
+      .filter((r: any) => {
+        if (!reviewFilter || reviewFilter === 'all') return true;
+        if (reviewFilter === 'applied') return r.meta.applied || r.meta.reviewStatus === 'applied' || r.meta.reviewStatus === 'approved';
+        return r.meta.reviewStatus === reviewFilter;
+      });
+
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        queueTablesReady: true,
+        items: galleryRows.slice(offset, offset + limit),
+        totalItems: galleryRows.length,
+        dailyStats,
+        notifications: notifications.slice(0, 60),
+        unreadNotifications,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'artwork-review') {
+    const jobId = String(body?.jobId || '').trim();
+    const decision = String(body?.decision || '').trim();
+    const note = typeof body?.note === 'string' ? body.note.trim().slice(0, 240) : null;
+
+    if (!jobId || (decision !== 'approve' && decision !== 'reject')) {
+      return jsonResponse(
+        400,
+        { error: 'Valid jobId and decision ("approve" or "reject") are required.' },
+        corsHeaders
+      );
+    }
+
+    const { data: jobRow, error: jobErr } = await auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*')
+      .eq('id', jobId)
+      .maybeSingle();
+
+    if (jobErr || !jobRow) {
+      return jsonResponse(404, { error: 'Artwork gallery item not found.' }, corsHeaders);
+    }
+
+    const project = jobRow.target_project as ManagedCatalogTarget;
+    if (!isManagedCatalogTarget(project)) {
+      return jsonResponse(403, { error: 'Invalid or protected target project.', code: 'INVALID_PROJECT' }, corsHeaders);
+    }
+
+    const coverUrl = String(jobRow.generated_cover_url || '').trim();
+    if (!jobRow.generated_cover_path || !hasValidRealCoverUrl(coverUrl)) {
+      return jsonResponse(400, { error: 'This job does not contain a saved generated cover image.' }, corsHeaders);
+    }
+
+    const currentMeta = parseArtworkJobMetaServer(
+      jobRow.prompt_summary,
+      String(jobRow.status || ''),
+      true,
+      jobRow.analyzed_genre,
+      jobRow.analyzed_mood
+    );
+    const nowIso = new Date().toISOString();
+
+    if (decision === 'reject') {
+      const updatedMeta = encodeArtworkJobMetaServer({
+        ...currentMeta,
+        reviewStatus: 'rejected',
+        applied: currentMeta.applied,
+        reviewedAt: nowIso,
+        reviewNote: note,
+      });
+
+      const { data: updatedJob, error: updErr } = await auth.mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({ prompt_summary: updatedMeta, updated_at: nowIso })
+        .eq('id', jobId)
+        .select('*')
+        .maybeSingle();
+
+      if (updErr) {
+        return jsonResponse(400, { error: updErr.message }, corsHeaders);
+      }
+
+      await appendArtworkNotification(auth.mainAdminClient, {
+        type: 'rejected',
+        title: 'Cover rejected',
+        message: `Rejected generated cover for "${jobRow.song_title || 'Track'}". Existing song artwork was kept unchanged.`,
+        jobId,
+        songId: jobRow.song_id,
+        songTitle: jobRow.song_title || 'Track',
+        targetProject: project,
+        coverUrl,
+      });
+
+      await writeAuditLogBestEffort(auth.mainUserClient, 'ai_artwork_rejected', {
+        project,
+        song_id: jobRow.song_id,
+        job_id: jobId,
+      });
+
+      return jsonResponse(200, { ok: true, item: enrichJobRow(updatedJob || jobRow) }, corsHeaders);
+    }
+
+    // Approve & apply explicitly to the target catalog song record
+    const targetCfg = getTargetProjectConfig(project);
+    if (!targetCfg.isConfigured) {
+      return jsonResponse(
+        503,
+        { error: `Server credentials missing for ${targetCfg.label}.`, code: 'PROJECT_NOT_CONFIGURED' },
+        corsHeaders
+      );
+    }
+
+    if (!coverUrl.startsWith(targetCfg.url)) {
+      return jsonResponse(
+        400,
+        { error: 'Generated cover URL origin does not match target catalog project.' },
+        corsHeaders
+      );
+    }
+
+    const targetClient = makeTargetClient(targetCfg);
+    const updatePayload: Record<string, unknown> = {
+      cover_url: coverUrl,
+      artwork_url: coverUrl,
+      updated_at: nowIso,
+    };
+    const { error: songUpdateErr } = await executeAdaptiveDbOp(updatePayload, (candPayload) =>
+      targetClient.from(targetCfg.tableName).update(candPayload).eq('id', jobRow.song_id).select('id').maybeSingle()
+    );
+
+    if (songUpdateErr) {
+      return jsonResponse(400, { error: `Failed to apply cover to song: ${songUpdateErr.message}` }, corsHeaders);
+    }
+
+    const updatedMeta = encodeArtworkJobMetaServer({
+      ...currentMeta,
+      reviewStatus: 'approved',
+      applied: true,
+      appliedAt: nowIso,
+      reviewedAt: nowIso,
+      reviewNote: note,
+    });
+
+    const { data: updatedJob, error: updErr } = await auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .update({ prompt_summary: updatedMeta, updated_at: nowIso })
+      .eq('id', jobId)
+      .select('*')
+      .maybeSingle();
+
+    if (updErr) {
+      return jsonResponse(400, { error: updErr.message }, corsHeaders);
+    }
+
+    await appendArtworkNotification(auth.mainAdminClient, {
+      type: 'approved',
+      title: 'Cover approved & applied',
+      message: `Applied ${currentMeta.character || 'anime'} cover to "${jobRow.song_title || 'Track'}" in ${targetCfg.label}.`,
+      jobId,
+      songId: jobRow.song_id,
+      songTitle: jobRow.song_title || 'Track',
+      targetProject: project,
+      coverUrl,
+    });
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'ai_artwork_approved_applied', {
+      project,
+      song_id: jobRow.song_id,
+      job_id: jobId,
+    });
+
+    return jsonResponse(200, { ok: true, item: enrichJobRow(updatedJob || jobRow) }, corsHeaders);
+  }
+
+  if (action === 'artwork-notifications-mark-read') {
+    const notificationId = typeof body?.notificationId === 'string' ? body.notificationId.trim() : '';
+    const markAll = Boolean(body?.markAll);
+    const existing = await readArtworkNotifications(auth.mainAdminClient);
+    const updated = existing.map((n) =>
+      markAll || (notificationId && n.id === notificationId) ? { ...n, read: true } : n
+    );
+    await auth.mainAdminClient
+      .from('ai_artwork_settings')
+      .upsert(
+        {
+          id: NOTIFICATIONS_SETTINGS_ID,
+          auto_enabled: true,
+          cloudflare_last_error: JSON.stringify(updated),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+    const unreadNotifications = updated.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
+    return jsonResponse(200, { ok: true, unreadNotifications, notifications: updated.slice(0, 60) }, corsHeaders);
   }
 
   if (action === 'scan-missing-covers') {
@@ -3077,6 +3986,7 @@ Deno.serve(async (req: Request) => {
     const targetProject = body?.targetProject as ManagedCatalogTarget;
     const songId = String(body?.songId || '').trim();
     const forceRegenerate = Boolean(body?.forceRegenerate);
+    const characterHint = typeof body?.characterHint === 'string' ? body.characterHint.trim().slice(0, 80) : undefined;
     if (!isManagedCatalogTarget(targetProject) || !songId) {
       return jsonResponse(400, { error: 'Valid targetProject and songId are required.' }, corsHeaders);
     }
@@ -3106,9 +4016,10 @@ Deno.serve(async (req: Request) => {
       targetProject,
       song: songRow,
       forceRegenerate,
+      characterHint,
     });
 
-    return jsonResponse(200, { ok: true, ...res }, corsHeaders);
+    return jsonResponse(200, { ok: true, ...res, job: res.job ? enrichJobRow(res.job) : null }, corsHeaders);
   }
 
   // 2. Privileged recursive Storage Monitor stats across the 3 music projects

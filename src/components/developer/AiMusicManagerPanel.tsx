@@ -28,6 +28,13 @@ import {
   Power,
   ChevronLeft,
   ChevronRight,
+  Bell,
+  X,
+  CheckCheck,
+  ThumbsUp,
+  ThumbsDown,
+  LayoutGrid,
+  ListOrdered,
 } from 'lucide-react';
 import {
   SupabaseService,
@@ -47,12 +54,19 @@ import {
   GeminiKeyStatus,
   GeminiConnectionTestResult,
   ArtworkQueueStatusResponse,
+  ArtworkGalleryResponse,
+  ArtworkNotification,
+  ArtworkReviewStatus,
+  AiArtworkJob,
   AiMetadataSuggestion,
   getCloudflareConfigStatus,
   saveCloudflareConfig,
   removeCloudflareConfig,
   testCloudflareConnection,
   getArtworkQueueStatus,
+  getArtworkGallery,
+  reviewArtworkJob,
+  markArtworkNotificationsRead,
   setArtworkAutoEnabled,
   scanMissingCoversForQueue,
   processArtworkQueueBatch,
@@ -71,7 +85,11 @@ import {
   QualityAuditReport,
   QualityIssueCategory,
 } from '../../services/aiMusicDiagnostics';
-import { hasValidRealCoverUrl } from '../../services/artworkPipelineCore';
+import {
+  hasValidRealCoverUrl,
+  NARUTO_CHARACTER_NAMES,
+  parseArtworkJobMeta,
+} from '../../services/artworkPipelineCore';
 import {
   MusicBrainzCandidate,
   searchMusicBrainzRecordings,
@@ -90,6 +108,8 @@ type AiManagerSubTab =
   | 'quality_checker'
   | 'provider_settings';
 
+type ArtworkViewTab = 'gallery' | 'queue' | 'alerts';
+type GalleryFilterType = 'all' | ArtworkReviewStatus;
 type QualityFilterType = 'all_issues' | QualityIssueCategory | 'healthy';
 type JobFilterType = 'all' | 'pending' | 'processing' | 'retry_wait' | 'completed' | 'failed';
 
@@ -105,18 +125,20 @@ export type CloudflareLifecycleState =
 
 const DIAGNOSTICS_PAGE_SIZE = 20;
 const QUEUE_PAGE_SIZE = 20;
+const GALLERY_PAGE_SIZE = 16;
 const PICKER_MAX_OPTIONS = 80;
 
 const AI_MANAGER_NAV_ITEMS: ReadonlyArray<{
   id: AiManagerSubTab;
   label: string;
+  shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'artwork_pipeline', label: 'Artwork Queue', icon: ImageIcon },
-  { id: 'metadata_assistant', label: 'Metadata & MusicBrainz', icon: Wand2 },
-  { id: 'duplicate_scanner', label: 'Duplicate Scanner', icon: CopyCheck },
-  { id: 'quality_checker', label: 'Quality Checker', icon: ShieldCheck },
-  { id: 'provider_settings', label: 'AI Providers', icon: Cloud },
+  { id: 'artwork_pipeline', label: 'Artwork Queue', shortLabel: 'Artwork', icon: ImageIcon },
+  { id: 'metadata_assistant', label: 'Metadata & MusicBrainz', shortLabel: 'Metadata', icon: Wand2 },
+  { id: 'duplicate_scanner', label: 'Duplicate Scanner', shortLabel: 'Dupes', icon: CopyCheck },
+  { id: 'quality_checker', label: 'Quality Checker', shortLabel: 'Quality', icon: ShieldCheck },
+  { id: 'provider_settings', label: 'AI Providers', shortLabel: 'AI', icon: Cloud },
 ];
 
 export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
@@ -159,7 +181,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [cfTestResult, setCfTestResult] = useState<CloudflareConnectionTestResult | null>(null);
   const [cfTestError, setCfTestError] = useState<string | null>(null);
 
-  // Automatic Artwork Queue state
+  // Automatic Artwork Queue, Gallery, Stats & Notifications state
+  const [artworkView, setArtworkView] = useState<ArtworkViewTab>('gallery');
   const [queueStatus, setQueueStatus] = useState<ArtworkQueueStatusResponse | null>(null);
   const [isLoadingQueue, setIsLoadingQueue] = useState(false);
   const [isTogglingAuto, setIsTogglingAuto] = useState(false);
@@ -169,7 +192,24 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [jobFilter, setJobFilter] = useState<JobFilterType>('all');
   const [queuePage, setQueuePage] = useState(0);
   const [forceSingleOverwrite, setForceSingleOverwrite] = useState(false);
+  const [characterHint, setCharacterHint] = useState<string>('auto');
   const [isQueueingSingle, setIsQueueingSingle] = useState(false);
+
+  const [galleryData, setGalleryData] = useState<ArtworkGalleryResponse | null>(null);
+  const [isLoadingGallery, setIsLoadingGallery] = useState(false);
+  const [galleryFilter, setGalleryFilter] = useState<GalleryFilterType>('all');
+  const [galleryPage, setGalleryPage] = useState(0);
+
+  const [notifications, setNotifications] = useState<ArtworkNotification[]>([]);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [liveToast, setLiveToast] = useState<ArtworkNotification | null>(null);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const notifsInitializedRef = useRef(false);
+  const [isMarkingRead, setIsMarkingRead] = useState(false);
+
+  const [previewJob, setPreviewJob] = useState<AiArtworkJob | null>(null);
+  const [isReviewingJob, setIsReviewingJob] = useState(false);
+  const [reviewNoteInput, setReviewNoteInput] = useState('');
 
   // Optional Gemini Text Settings state
   const [geminiStatus, setGeminiStatus] = useState<GeminiKeyStatus | null>(null);
@@ -307,8 +347,43 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     }
   }, [adminClient]);
 
+  const syncNotificationsFromPayload = useCallback(
+    (
+      nextList?: ArtworkNotification[],
+      nextUnread?: number,
+      emitLiveToast = false
+    ) => {
+      if (!Array.isArray(nextList)) return;
+      setNotifications(nextList);
+      const computedUnread =
+        typeof nextUnread === 'number'
+          ? nextUnread
+          : nextList.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
+      setUnreadNotifications(computedUnread);
+
+      if (!notifsInitializedRef.current) {
+        notifsInitializedRef.current = true;
+        for (const n of nextList) {
+          seenNotifIdsRef.current.add(n.id);
+        }
+        return;
+      }
+
+      if (emitLiveToast) {
+        const newestUnread = nextList.find((n) => !n.read && !seenNotifIdsRef.current.has(n.id));
+        if (newestUnread) {
+          setLiveToast(newestUnread);
+        }
+      }
+      for (const n of nextList) {
+        seenNotifIdsRef.current.add(n.id);
+      }
+    },
+    []
+  );
+
   const refreshQueueStatus = useCallback(
-    async (silent = false) => {
+    async (silent = false, emitToast = false) => {
       if (!silent) setIsLoadingQueue(true);
       try {
         const res = await getArtworkQueueStatus(adminClient, {
@@ -318,6 +393,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         });
         if (isMountedRef.current) {
           setQueueStatus(res);
+          syncNotificationsFromPayload(res.notifications, res.unreadNotifications, emitToast);
         }
       } catch (err) {
         if (!silent) {
@@ -329,7 +405,33 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         }
       }
     },
-    [adminClient, handleFailure, jobFilter, queuePage]
+    [adminClient, handleFailure, jobFilter, queuePage, syncNotificationsFromPayload]
+  );
+
+  const refreshGallery = useCallback(
+    async (silent = false, emitToast = false) => {
+      if (!silent) setIsLoadingGallery(true);
+      try {
+        const res = await getArtworkGallery(adminClient, {
+          limit: GALLERY_PAGE_SIZE,
+          offset: galleryPage * GALLERY_PAGE_SIZE,
+          reviewFilter: galleryFilter,
+        });
+        if (isMountedRef.current) {
+          setGalleryData(res);
+          syncNotificationsFromPayload(res.notifications, res.unreadNotifications, emitToast);
+        }
+      } catch (err) {
+        if (!silent) {
+          handleFailure(err, 'Unable to load generated artwork gallery.');
+        }
+      } finally {
+        if (isMountedRef.current && !silent) {
+          setIsLoadingGallery(false);
+        }
+      }
+    },
+    [adminClient, galleryFilter, galleryPage, handleFailure, syncNotificationsFromPayload]
   );
 
   const loadCatalogSongs = useCallback(async () => {
@@ -390,6 +492,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   loadCatalogSongsRef.current = loadCatalogSongs;
   const refreshQueueStatusRef = useRef(refreshQueueStatus);
   refreshQueueStatusRef.current = refreshQueueStatus;
+  const refreshGalleryRef = useRef(refreshGallery);
+  refreshGalleryRef.current = refreshGallery;
 
   // Global provider statuses load independently of catalog selection or tab navigation
   useEffect(() => {
@@ -398,8 +502,13 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
 
   // Queue status loads on mount and when filter/page changes
   useEffect(() => {
-    void refreshQueueStatus(false);
+    void refreshQueueStatus(false, false);
   }, [refreshQueueStatus]);
+
+  // Artwork gallery & daily stats load on mount and when filter/page changes
+  useEffect(() => {
+    void refreshGallery(false, false);
+  }, [refreshGallery]);
 
   // Catalog songs load strictly when adminClient or activeCategory changes (never on sub-tab switches)
   useEffect(() => {
@@ -450,8 +559,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       workerRunningRef.current = true;
       try {
         const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
-        if (isMountedRef.current) {
-          await refreshQueueStatusRef.current(true);
+        if (isMountedRef.current && !res.busy) {
+          await refreshQueueStatusRef.current(true, true);
+          await refreshGalleryRef.current(true, true);
           if (res.completed > 0) {
             void loadCatalogSongsRef.current();
           }
@@ -602,8 +712,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     setBannerSuccess(null);
     setIsProcessingQueue(true);
     try {
-      const res = await processArtworkQueueBatch(adminClient, { batchSize: 2 });
-      if (res.throttled) {
+      const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
+      if (res.busy) {
+        setBannerSuccess('Another artwork job is currently processing. Please wait a moment and try again.');
+      } else if (res.throttled) {
         setBannerError(
           res.reason ||
             `Cloudflare quota pause active until ${res.blockedUntil ? new Date(res.blockedUntil).toLocaleString() : 'reset'}.`
@@ -612,15 +724,15 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         setBannerSuccess('No eligible artwork jobs waiting right now.');
       } else {
         setBannerSuccess(
-          `Processed ${res.processed} job(s): ${res.completed} completed, ${res.retryWait} waiting retry, ${res.failed} failed.`
+          `Processed ${res.processed} job: ${res.completed} completed, ${res.retryWait} waiting retry, ${res.failed} failed.`
         );
         if (res.completed > 0) {
           void loadCatalogSongs();
         }
       }
-      await refreshQueueStatus(true);
+      await Promise.all([refreshQueueStatus(true, true), refreshGallery(true, true)]);
     } catch (err) {
-      handleFailure(err, 'Queue batch run failed.');
+      handleFailure(err, 'Queue run failed.');
     } finally {
       if (isMountedRef.current) setIsProcessingQueue(false);
     }
@@ -633,7 +745,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     try {
       const res = await retryFailedArtworkJobs(adminClient, { includeRetryWait: true });
       setBannerSuccess(`Reset ${res.resetCount} failed / waiting job(s) back to Pending.`);
-      await refreshQueueStatus(true);
+      await refreshQueueStatus(true, false);
     } catch (err) {
       handleFailure(err, 'Could not retry failed artwork jobs.');
     } finally {
@@ -645,7 +757,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     if (!selectedSong) return;
     const hasReal = hasValidRealCoverUrl(selectedSong.cover_url);
     if (hasReal && !forceSingleOverwrite) {
-      setBannerError('This song already has a real cover. Check "Allow regenerating existing cover" to override explicitly.');
+      setBannerError('This song already has a real cover. Check "Stage regenerated cover for review" to create a replacement candidate.');
       return;
     }
 
@@ -657,18 +769,158 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         targetProject: activeCategory,
         songId: selectedSong.id,
         forceRegenerate: hasReal && forceSingleOverwrite,
+        characterHint: characterHint !== 'auto' ? characterHint : undefined,
       });
       if (res.queued) {
-        setBannerSuccess(`Queued automatic ninja anime artwork generation for "${selectedSong.title}".`);
+        setBannerSuccess(
+          hasReal
+            ? `Queued Naruto Shippuden-inspired cover candidate for "${selectedSong.title}". Existing cover stays untouched until you approve.`
+            : `Queued Naruto Shippuden-inspired artwork generation for "${selectedSong.title}".`
+        );
       } else {
         setBannerSuccess(`Track status: ${res.reason || 'Already queued or has cover'}.`);
       }
-      await refreshQueueStatus(true);
+      await refreshQueueStatus(true, false);
     } catch (err) {
       handleFailure(err, 'Failed to queue song artwork job.');
     } finally {
       if (isMountedRef.current) setIsQueueingSingle(false);
     }
+  };
+
+  const handleOpenPreview = (job: AiArtworkJob) => {
+    setPreviewJob(job);
+    setReviewNoteInput(job.meta?.reviewNote || '');
+  };
+
+  const handleReviewArtwork = async (job: AiArtworkJob, decision: 'approve' | 'reject') => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsReviewingJob(true);
+    try {
+      const res = await reviewArtworkJob(adminClient, {
+        jobId: job.id,
+        decision,
+        note: reviewNoteInput.trim() || undefined,
+      });
+      if (!isMountedRef.current) return;
+      setPreviewJob(res.job);
+      syncNotificationsFromPayload(res.notifications, res.unreadNotifications, false);
+      setBannerSuccess(
+        decision === 'approve'
+          ? `Approved & applied cover to "${job.song_title || 'track'}" in ${job.target_project}.`
+          : `Rejected cover candidate for "${job.song_title || 'track'}". Existing song cover left untouched.`
+      );
+      await Promise.all([refreshGallery(true, false), refreshQueueStatus(true, false)]);
+      if (decision === 'approve') {
+        void loadCatalogSongs();
+      }
+    } catch (err) {
+      handleFailure(err, `Failed to ${decision} artwork cover.`);
+    } finally {
+      if (isMountedRef.current) setIsReviewingJob(false);
+    }
+  };
+
+  const handleRegenerateFromPreview = async (job: AiArtworkJob) => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsReviewingJob(true);
+    try {
+      const res = await enqueueSongArtworkJob(adminClient, {
+        targetProject: job.target_project,
+        songId: job.song_id,
+        forceRegenerate: true,
+        characterHint: characterHint !== 'auto' ? characterHint : undefined,
+      });
+      if (!isMountedRef.current) return;
+      if (res.queued) {
+        setBannerSuccess(
+          `Queued fresh cover regeneration for "${job.song_title || 'track'}". Current cover remains protected until you approve.`
+        );
+        setPreviewJob(null);
+        setArtworkView('queue');
+      } else {
+        setBannerSuccess(res.reason || 'A regeneration job is already queued for this track.');
+      }
+      await refreshQueueStatus(true, false);
+    } catch (err) {
+      handleFailure(err, 'Failed to queue cover regeneration.');
+    } finally {
+      if (isMountedRef.current) setIsReviewingJob(false);
+    }
+  };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    try {
+      const res = await markArtworkNotificationsRead(adminClient, { notificationId });
+      if (isMountedRef.current) {
+        syncNotificationsFromPayload(res.notifications, res.unreadNotifications, false);
+      }
+    } catch {
+      // Non-blocking
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    setIsMarkingRead(true);
+    try {
+      const res = await markArtworkNotificationsRead(adminClient, { markAll: true });
+      if (isMountedRef.current) {
+        syncNotificationsFromPayload(res.notifications, res.unreadNotifications, false);
+      }
+    } catch (err) {
+      handleFailure(err, 'Could not mark notifications as read.');
+    } finally {
+      if (isMountedRef.current) setIsMarkingRead(false);
+    }
+  };
+
+  const handleNotificationClick = (notif: ArtworkNotification) => {
+    setLiveToast(null);
+    if (!notif.read) {
+      void handleMarkNotificationRead(notif.id);
+    }
+    setSubTab('artwork_pipeline');
+
+    const match =
+      galleryData?.items.find((j) => j.id === notif.jobId) ||
+      queueStatus?.jobs.find((j) => j.id === notif.jobId) ||
+      null;
+
+    if (match && match.generated_cover_url) {
+      handleOpenPreview(match);
+      return;
+    }
+    if (notif.coverUrl && notif.jobId) {
+      handleOpenPreview({
+        id: notif.jobId,
+        target_project: notif.targetProject || activeCategory,
+        song_id: notif.songId || '',
+        song_title: notif.songTitle || notif.title,
+        song_artist: '',
+        song_genre: '',
+        file_name: null,
+        status: 'completed',
+        attempts: 1,
+        max_attempts: 5,
+        next_retry_at: null,
+        error_message: null,
+        generated_cover_path: null,
+        generated_cover_url: notif.coverUrl,
+        analyzed_genre: null,
+        analyzed_mood: null,
+        prompt_summary: notif.message,
+        force_regenerate: false,
+        created_at: notif.createdAt,
+        started_at: null,
+        updated_at: notif.createdAt,
+        completed_at: notif.createdAt,
+        meta: parseArtworkJobMeta(null, 'completed', true),
+      });
+      return;
+    }
+    setArtworkView('queue');
   };
 
   // --- Handlers: Optional Gemini Settings ---
@@ -891,6 +1143,18 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const quotaBlockedUntil = queueStatus?.quota?.blockedUntil || null;
   const isQuotaBlocked = Boolean(quotaBlockedUntil && Date.parse(quotaBlockedUntil) > Date.now());
   const totalQueuePages = Math.max(1, Math.ceil((queueStatus?.totalJobs || 0) / QUEUE_PAGE_SIZE));
+  const totalGalleryPages = Math.max(1, Math.ceil((galleryData?.totalItems || 0) / GALLERY_PAGE_SIZE));
+  const dailyStats = galleryData?.dailyStats ?? queueStatus?.dailyStats ?? {
+    generatedToday: 0,
+    pendingReview: 0,
+    applied: 0,
+    failed: queueStatus?.counts?.failed ?? 0,
+    totalGenerated: 0,
+    rejected: 0,
+    pending: queueStatus?.counts?.pending ?? 0,
+    processing: queueStatus?.counts?.processing ?? 0,
+    retryWait: queueStatus?.counts?.retry_wait ?? 0,
+  };
 
   const cfLifecycleState: CloudflareLifecycleState = useMemo(() => {
     if (isSavingCf) return 'SAVING';
@@ -1059,6 +1323,25 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => {
+                setSubTab('artwork_pipeline');
+                setArtworkView('alerts');
+                setLiveToast(null);
+              }}
+              className="relative min-h-[36px] px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+              aria-label="Artwork Notifications"
+              title="Open Artwork Notifications"
+            >
+              <Bell className={`w-3.5 h-3.5 ${unreadNotifications > 0 ? 'text-cyan-400' : 'text-slate-400'}`} />
+              {unreadNotifications > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-cyan-500 text-slate-950 text-[10px] font-bold font-mono tabular-nums leading-none">
+                  {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSubTab('provider_settings')}
               className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition ${cfLifecycleBadge.tone}`}
               title="Open AI Providers & Cloudflare Settings"
@@ -1072,14 +1355,15 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
               onClick={() => {
                 void refreshProviderStatuses();
                 void loadCatalogSongs();
-                void refreshQueueStatus(false);
+                void refreshQueueStatus(false, false);
+                void refreshGallery(false, false);
               }}
-              disabled={isLoadingSongs || isLoadingQueue || isLoadingCfStatus}
+              disabled={isLoadingSongs || isLoadingQueue || isLoadingGallery || isLoadingCfStatus}
               className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer transition"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${
-                  isLoadingSongs || isLoadingQueue || isLoadingCfStatus ? 'animate-spin text-cyan-400' : ''
+                  isLoadingSongs || isLoadingQueue || isLoadingGallery || isLoadingCfStatus ? 'animate-spin text-cyan-400' : ''
                 }`}
               />
               <span>Reload</span>
@@ -1154,8 +1438,41 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
           </div>
         )}
 
+        {/* Clickable Live Artwork Notification Banner */}
+        {liveToast && (
+          <div className="p-3 rounded-xl bg-cyan-950/60 border border-cyan-500/45 text-xs text-cyan-100 flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => handleNotificationClick(liveToast)}
+              className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
+            >
+              {liveToast.coverUrl ? (
+                <img
+                  src={liveToast.coverUrl}
+                  alt={liveToast.songTitle || 'Generated cover'}
+                  className="w-9 h-9 rounded-md object-cover border border-cyan-500/40 shrink-0"
+                />
+              ) : (
+                <Bell className="w-4 h-4 text-cyan-300 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <p className="font-semibold text-white truncate">{liveToast.title}</p>
+                <p className="text-[11px] text-cyan-200/85 truncate">{liveToast.message} — Tap to view</p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLiveToast(null)}
+              aria-label="Dismiss notification"
+              className="p-1 text-cyan-300 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* =========================================================================
-            TOOL 1: AUTOMATIC AI ARTWORK PIPELINE & QUEUE
+            TOOL 1: AUTOMATIC AI ARTWORK PIPELINE, GALLERY, STATS & NOTIFICATIONS
            ========================================================================= */}
         {subTab === 'artwork_pipeline' && (
           <div className="space-y-4 min-w-0">
@@ -1288,209 +1605,560 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
               </div>
             </div>
 
-            {/* Live Job Queue Counts */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+            {/* Daily Artwork Statistics (excludes failed & skipped duplicate jobs) */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
               <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[11px] text-slate-400 block">Pending Jobs</span>
+                <span className="text-[11px] text-slate-400 block">Today</span>
                 <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
-                  {queueStatus?.counts?.pending ?? 0}
+                  {dailyStats.generatedToday}
                 </strong>
               </div>
               <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[11px] text-slate-400 block">Processing</span>
-                <strong className="text-lg font-bold text-sky-300 font-mono tabular-nums">
-                  {queueStatus?.counts?.processing ?? 0}
-                </strong>
-              </div>
-              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[11px] text-slate-400 block">Retry Wait</span>
+                <span className="text-[11px] text-slate-400 block">Review</span>
                 <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
-                  {queueStatus?.counts?.retry_wait ?? 0}
+                  {dailyStats.pendingReview}
                 </strong>
               </div>
               <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                <span className="text-[11px] text-slate-400 block">Completed</span>
+                <span className="text-[11px] text-slate-400 block">Applied</span>
                 <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
-                  {queueStatus?.counts?.completed ?? 0}
+                  {dailyStats.applied}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[11px] text-slate-400 block">Failed</span>
+                <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
+                  {dailyStats.failed}
                 </strong>
               </div>
               <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 col-span-2 sm:col-span-1">
-                <span className="text-[11px] text-slate-400 block">Failed Jobs</span>
-                <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
-                  {queueStatus?.counts?.failed ?? 0}
+                <span className="text-[11px] text-slate-400 block">Total</span>
+                <strong className="text-lg font-bold text-white font-mono tabular-nums">
+                  {dailyStats.totalGenerated}
                 </strong>
               </div>
             </div>
 
-            {/* Queue Filter & Paginated List */}
-            <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 min-w-0">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      { id: 'all', label: 'All Jobs' },
-                      { id: 'pending', label: 'Pending' },
-                      { id: 'processing', label: 'Processing' },
-                      { id: 'retry_wait', label: 'Retry Wait' },
-                      { id: 'completed', label: 'Completed' },
-                      { id: 'failed', label: 'Failed' },
-                    ] as const
-                  ).map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => {
-                        setJobFilter(f.id);
-                        setQueuePage(0);
-                      }}
-                      className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition ${
-                        jobFilter === f.id
-                          ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
-                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
-                </div>
+            {/* Compact Sub-View Segmented Toggle */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-900 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setArtworkView('gallery')}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  artworkView === 'gallery'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+                <span>Gallery</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setArtworkView('queue')}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  artworkView === 'queue'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <ListOrdered className="w-3.5 h-3.5 shrink-0" />
+                <span>Queue ({(queueStatus?.counts?.pending ?? 0) + (queueStatus?.counts?.processing ?? 0)})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setArtworkView('alerts')}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  artworkView === 'alerts'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5 shrink-0" />
+                <span>Alerts{unreadNotifications > 0 ? ` (${unreadNotifications})` : ''}</span>
+              </button>
+            </div>
 
-                <span className="text-xs font-mono tabular-nums text-slate-400">
-                  Page {queuePage + 1} / {totalQueuePages} ({queueStatus?.totalJobs ?? 0} total)
-                </span>
-              </div>
-
-              {!queueStatus || queueStatus.jobs.length === 0 ? (
-                <div className="p-6 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
-                  <p className="font-semibold text-slate-200">No Artwork Jobs in This View</p>
-                  <p>New music uploads without a cover enqueue automatically, or click &quot;Scan&quot; above to recover existing songs.</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
-                  {queueStatus.jobs.map((job) => {
-                    const statusTone =
-                      job.status === 'completed'
-                        ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
-                        : job.status === 'failed'
-                        ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
-                        : job.status === 'retry_wait'
-                        ? 'text-amber-200 bg-amber-500/15 border-amber-500/30'
-                        : job.status === 'pending'
-                        ? 'text-cyan-200 bg-cyan-500/15 border-cyan-500/30'
-                        : 'text-sky-200 bg-sky-500/15 border-sky-500/30';
-
-                    return (
-                      <div
-                        key={job.id}
-                        className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs min-w-0"
+            {/* SUB-VIEW A: ARTWORK GALLERY & HISTORY */}
+            {artworkView === 'gallery' && (
+              <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-4 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'pending_review', label: `Pending Review (${dailyStats.pendingReview})` },
+                        { id: 'applied', label: 'Applied' },
+                        { id: 'approved', label: 'Approved' },
+                        { id: 'rejected', label: 'Rejected' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setGalleryFilter(f.id);
+                          setGalleryPage(0);
+                        }}
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                          galleryFilter === f.id
+                            ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
                       >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center">
-                            {job.generated_cover_url ? (
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-xs font-mono tabular-nums text-slate-400">
+                    Page {galleryPage + 1} / {totalGalleryPages} ({galleryData?.totalItems ?? 0})
+                  </span>
+                </div>
+
+                {!galleryData || galleryData.items.length === 0 ? (
+                  <div className="p-8 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
+                    <ImageIcon className="w-7 h-7 text-slate-600 mx-auto" />
+                    <p className="font-semibold text-slate-200">No Generated Covers Here Yet</p>
+                    <p>Scan catalogs or queue a track to generate Naruto Shippuden-inspired 1:1 album artwork.</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+                    {galleryData.items.map((item) => {
+                      const meta =
+                        item.meta ||
+                        parseArtworkJobMeta(
+                          item.prompt_summary,
+                          item.status,
+                          Boolean(item.generated_cover_url),
+                          item.analyzed_genre,
+                          item.analyzed_mood
+                        );
+                      const statusLabel =
+                        meta.reviewStatus === 'rejected'
+                          ? 'REJECTED'
+                          : meta.reviewStatus === 'approved'
+                          ? 'APPROVED'
+                          : meta.applied || meta.reviewStatus === 'applied'
+                          ? 'APPLIED'
+                          : 'PENDING REVIEW';
+                      const badgeTone =
+                        statusLabel === 'REJECTED'
+                          ? 'bg-rose-950/85 border-rose-500/40 text-rose-200'
+                          : statusLabel === 'APPLIED' || statusLabel === 'APPROVED'
+                          ? 'bg-emerald-950/85 border-emerald-500/40 text-emerald-200'
+                          : 'bg-amber-950/85 border-amber-500/40 text-amber-200';
+
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleOpenPreview(item)}
+                          className="group rounded-xl bg-slate-950 border border-slate-800 hover:border-cyan-400/70 overflow-hidden text-left transition cursor-pointer flex flex-col min-w-0"
+                        >
+                          <div className="relative aspect-square w-full bg-slate-900 overflow-hidden">
+                            {item.generated_cover_url ? (
                               <img
-                                src={job.generated_cover_url}
-                                alt={job.song_title || 'Cover'}
+                                src={item.generated_cover_url}
+                                alt={item.song_title || 'Generated cover'}
                                 loading="lazy"
                                 decoding="async"
+                                className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-200"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center">
+                                <ImageIcon className="w-6 h-6 text-slate-600" />
+                              </div>
+                            )}
+                            <span
+                              className={`absolute top-2 left-2 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold uppercase ${badgeTone}`}
+                            >
+                              {statusLabel}
+                            </span>
+                            {meta.character && (
+                              <span className="absolute bottom-2 left-2 right-2 px-1.5 py-0.5 rounded bg-slate-950/85 border border-slate-700/80 text-[10px] font-medium text-cyan-200 truncate">
+                                {meta.character}
+                              </span>
+                            )}
+                          </div>
+                          <div className="p-2.5 space-y-0.5 min-w-0">
+                            <p className="text-xs font-semibold text-white truncate">
+                              {item.song_title || 'Untitled'}
+                            </p>
+                            <p className="text-[11px] text-slate-400 truncate">
+                              {item.song_artist || 'Unknown'} · {item.target_project}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {totalGalleryPages > 1 && (
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setGalleryPage((p) => Math.max(0, p - 1))}
+                      disabled={galleryPage === 0}
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Prev</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGalleryPage((p) => Math.min(totalGalleryPages - 1, p + 1))}
+                      disabled={galleryPage >= totalGalleryPages - 1}
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>Next</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* SUB-VIEW B: JOB QUEUE & SINGLE-TRACK OVERRIDE */}
+            {artworkView === 'queue' && (
+              <div className="space-y-4 min-w-0">
+                {/* Live Job Queue Counts */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Pending Jobs</span>
+                    <strong className="text-lg font-bold text-cyan-300 font-mono tabular-nums">
+                      {queueStatus?.counts?.pending ?? 0}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Processing</span>
+                    <strong className="text-lg font-bold text-sky-300 font-mono tabular-nums">
+                      {queueStatus?.counts?.processing ?? 0}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Retry Wait</span>
+                    <strong className="text-lg font-bold text-amber-300 font-mono tabular-nums">
+                      {queueStatus?.counts?.retry_wait ?? 0}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-[11px] text-slate-400 block">Completed</span>
+                    <strong className="text-lg font-bold text-emerald-400 font-mono tabular-nums">
+                      {queueStatus?.counts?.completed ?? 0}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 col-span-2 sm:col-span-1">
+                    <span className="text-[11px] text-slate-400 block">Failed Jobs</span>
+                    <strong className="text-lg font-bold text-rose-400 font-mono tabular-nums">
+                      {queueStatus?.counts?.failed ?? 0}
+                    </strong>
+                  </div>
+                </div>
+
+                {/* Queue Filter & Paginated List */}
+                <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: 'All Jobs' },
+                          { id: 'pending', label: 'Pending' },
+                          { id: 'processing', label: 'Processing' },
+                          { id: 'retry_wait', label: 'Retry Wait' },
+                          { id: 'completed', label: 'Completed' },
+                          { id: 'failed', label: 'Failed' },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => {
+                            setJobFilter(f.id);
+                            setQueuePage(0);
+                          }}
+                          className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                            jobFilter === f.id
+                              ? 'bg-slate-800 border-cyan-400/70 text-cyan-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <span className="text-xs font-mono tabular-nums text-slate-400">
+                      Page {queuePage + 1} / {totalQueuePages} ({queueStatus?.totalJobs ?? 0} total)
+                    </span>
+                  </div>
+
+                  {!queueStatus || queueStatus.jobs.length === 0 ? (
+                    <div className="p-6 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
+                      <p className="font-semibold text-slate-200">No Artwork Jobs in This View</p>
+                      <p>New music uploads without a cover enqueue automatically, or click &quot;Scan&quot; above to recover existing songs.</p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                      {queueStatus.jobs.map((job) => {
+                        const meta =
+                          job.meta ||
+                          parseArtworkJobMeta(
+                            job.prompt_summary,
+                            job.status,
+                            Boolean(job.generated_cover_url),
+                            job.analyzed_genre,
+                            job.analyzed_mood
+                          );
+                        const statusTone =
+                          job.status === 'completed'
+                            ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
+                            : job.status === 'failed'
+                            ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
+                            : job.status === 'retry_wait'
+                            ? 'text-amber-200 bg-amber-500/15 border-amber-500/30'
+                            : job.status === 'pending'
+                            ? 'text-cyan-200 bg-cyan-500/15 border-cyan-500/30'
+                            : 'text-sky-200 bg-sky-500/15 border-sky-500/30';
+
+                        return (
+                          <div
+                            key={job.id}
+                            className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs min-w-0"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => job.generated_cover_url && handleOpenPreview(job)}
+                                disabled={!job.generated_cover_url}
+                                className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center cursor-pointer disabled:cursor-default"
+                                title={job.generated_cover_url ? 'Preview artwork' : undefined}
+                              >
+                                {job.generated_cover_url ? (
+                                  <img
+                                    src={job.generated_cover_url}
+                                    alt={job.song_title || 'Cover'}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <ImageIcon className="w-4 h-4 text-slate-600" />
+                                )}
+                              </button>
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="font-semibold text-white truncate">
+                                  {job.song_title || 'Untitled'}{' '}
+                                  <span className="font-normal text-slate-400">· {job.song_artist || 'Unknown'}</span>
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-400 truncate">
+                                  {job.target_project}
+                                  {meta.character ? ` · ${meta.character}` : ''}
+                                  {meta.summary ? ` · ${meta.summary}` : ''}
+                                  {job.attempts > 0 ? ` · Attempt ${job.attempts}/${job.max_attempts}` : ''}
+                                </p>
+                                {job.error_message && (
+                                  <p className="text-[11px] text-amber-300/90 break-words">{job.error_message}</p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {job.next_retry_at && job.status === 'retry_wait' && (
+                                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                  Retry: {new Date(job.next_retry_at).toLocaleTimeString()}
+                                </span>
+                              )}
+                              {job.generated_cover_url && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenPreview(job)}
+                                  className="px-2 py-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 text-cyan-200 text-[11px] font-medium cursor-pointer"
+                                >
+                                  Preview
+                                </button>
+                              )}
+                              <span className={`px-2 py-0.5 rounded border text-[11px] font-mono uppercase ${statusTone}`}>
+                                {job.status}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {totalQueuePages > 1 && (
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setQueuePage((p) => Math.max(0, p - 1))}
+                        disabled={queuePage === 0}
+                        className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Prev</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQueuePage((p) => Math.min(totalQueuePages - 1, p + 1))}
+                        disabled={queuePage >= totalQueuePages - 1}
+                        className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Single-Track Queue Override & Naruto Character Picker */}
+                <div className="space-y-3 min-w-0">
+                  {renderSongSelectorCard()}
+                  {selectedSong && (
+                    <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 text-xs min-w-0">
+                      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                        <div className="space-y-1.5 flex-1 min-w-0">
+                          <label htmlFor="naruto-character-select" className="font-semibold text-white block">
+                            Naruto Shippuden-Inspired Character Direction
+                          </label>
+                          <select
+                            id="naruto-character-select"
+                            value={characterHint}
+                            onChange={(e) => setCharacterHint(e.target.value)}
+                            className="w-full sm:max-w-xs min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-cyan-400"
+                          >
+                            <option value="auto">Auto (varied by mood, no repeats)</option>
+                            {NARUTO_CHARACTER_NAMES.map((charName) => (
+                              <option key={charName} value={charName}>
+                                {charName}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleEnqueueSelectedSong}
+                          disabled={
+                            isQueueingSingle ||
+                            (hasValidRealCoverUrl(selectedSong.cover_url) && !forceSingleOverwrite)
+                          }
+                          className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>{isQueueingSingle ? 'Queueing...' : 'Queue Selected Track'}</span>
+                        </button>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                        <p className="text-slate-400">
+                          Existing valid covers are never overwritten automatically. Regenerated covers are staged in the Gallery for your approval.
+                        </p>
+                        {hasValidRealCoverUrl(selectedSong.cover_url) && (
+                          <label className="inline-flex items-center gap-2 text-amber-200 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={forceSingleOverwrite}
+                              onChange={(e) => setForceSingleOverwrite(e.target.checked)}
+                              className="rounded border-slate-600 bg-slate-950 text-cyan-500"
+                            />
+                            <span>Stage regenerated cover for review (existing cover stays safe)</span>
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* SUB-VIEW C: PERSISTENT NOTIFICATIONS HISTORY */}
+            {artworkView === 'alerts' && (
+              <div className="p-3.5 sm:p-5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-3 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">Artwork Notification History</h3>
+                    <p className="text-xs text-slate-400">
+                      Tap any notification to preview the generated artwork and review details.
+                    </p>
+                  </div>
+                  {unreadNotifications > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleMarkAllNotificationsRead}
+                      disabled={isMarkingRead}
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-cyan-200 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" />
+                      <span>{isMarkingRead ? 'Updating...' : 'Mark All Read'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {notifications.length === 0 ? (
+                  <div className="p-8 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
+                    <Bell className="w-7 h-7 text-slate-600 mx-auto" />
+                    <p className="font-semibold text-slate-200">No Notifications Yet</p>
+                    <p>Generated, saved, applied, rejected, quota-paused, and failed artwork events will appear here.</p>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                    {notifications.map((notif) => {
+                      const tone =
+                        notif.type === 'failed'
+                          ? 'text-rose-300'
+                          : notif.type === 'quota_paused' || notif.type === 'rejected'
+                          ? 'text-amber-300'
+                          : notif.type === 'applied' || notif.type === 'approved'
+                          ? 'text-emerald-300'
+                          : 'text-cyan-300';
+
+                      return (
+                        <button
+                          key={notif.id}
+                          type="button"
+                          onClick={() => handleNotificationClick(notif)}
+                          className={`w-full p-3 text-left flex items-start gap-3 hover:bg-slate-900/70 transition cursor-pointer min-w-0 ${
+                            notif.read ? 'opacity-75' : 'bg-cyan-950/15'
+                          }`}
+                        >
+                          <div className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center">
+                            {notif.coverUrl ? (
+                              <img
+                                src={notif.coverUrl}
+                                alt={notif.songTitle || notif.title}
+                                loading="lazy"
                                 className="w-full h-full object-cover"
                               />
                             ) : (
-                              <ImageIcon className="w-4 h-4 text-slate-600" />
+                              <Bell className={`w-4 h-4 ${tone}`} />
                             )}
                           </div>
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="font-semibold text-white truncate">
-                              {job.song_title || 'Untitled'}{' '}
-                              <span className="font-normal text-slate-400">· {job.song_artist || 'Unknown'}</span>
-                            </p>
-                            <p className="text-[11px] font-mono text-slate-400 truncate">
-                              Catalog: {job.target_project}
-                              {job.prompt_summary ? ` · ${job.prompt_summary}` : ''}
-                              {job.attempts > 0 ? ` · Attempt ${job.attempts}/${job.max_attempts}` : ''}
-                            </p>
-                            {job.error_message && (
-                              <p className="text-[11px] text-amber-300/90 break-words">{job.error_message}</p>
-                            )}
+                          <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <p className={`text-xs font-semibold truncate ${notif.read ? 'text-slate-200' : 'text-white'}`}>
+                                {notif.title}
+                              </p>
+                              <span className="text-[10px] font-mono text-slate-400 shrink-0 tabular-nums">
+                                {new Date(notif.createdAt).toLocaleString()}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-400 break-words">{notif.message}</p>
                           </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {job.next_retry_at && job.status === 'retry_wait' && (
-                            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                              Retry: {new Date(job.next_retry_at).toLocaleTimeString()}
-                            </span>
+                          {!notif.read && (
+                            <span
+                              aria-label="Unread"
+                              className="w-2 h-2 rounded-full bg-cyan-400 shrink-0 mt-1.5"
+                            />
                           )}
-                          <span className={`px-2 py-0.5 rounded border text-[11px] font-mono uppercase ${statusTone}`}>
-                            {job.status}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {totalQueuePages > 1 && (
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setQueuePage((p) => Math.max(0, p - 1))}
-                    disabled={queuePage === 0}
-                    className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" />
-                    <span>Prev</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setQueuePage((p) => Math.min(totalQueuePages - 1, p + 1))}
-                    disabled={queuePage >= totalQueuePages - 1}
-                    className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Next</span>
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Optional Single-Track Explicit Enqueue / Regenerate Override */}
-            <div className="space-y-3 min-w-0">
-              {renderSongSelectorCard()}
-              {selectedSong && (
-                <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs min-w-0">
-                  <div className="space-y-1 min-w-0">
-                    <p className="font-semibold text-white truncate">Single-Track Queue Override ({selectedSong.title})</p>
-                    <p className="text-slate-400">
-                      Existing valid artwork is protected automatically. Check override only if you explicitly want to replace this track&apos;s current cover.
-                    </p>
-                    {hasValidRealCoverUrl(selectedSong.cover_url) && (
-                      <label className="inline-flex items-center gap-2 text-amber-200 pt-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={forceSingleOverwrite}
-                          onChange={(e) => setForceSingleOverwrite(e.target.checked)}
-                          className="rounded border-slate-600 bg-slate-950 text-cyan-500"
-                        />
-                        <span>Allow regenerating and replacing existing cover for this song</span>
-                      </label>
-                    )}
+                        </button>
+                      );
+                    })}
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={handleEnqueueSelectedSong}
-                    disabled={
-                      isQueueingSingle ||
-                      (hasValidRealCoverUrl(selectedSong.cover_url) && !forceSingleOverwrite)
-                    }
-                    className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>{isQueueingSingle ? 'Queueing...' : 'Queue Selected Track'}</span>
-                  </button>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1679,7 +2347,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   </div>
                 )}
 
-                <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
+                <div className="space-y-2.5">
                   {mbResults.length === 0 && !isSearchingMb && !mbError && (
                     <p className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-800 rounded-lg">
                       Run a MusicBrainz lookup to compare official recording matches.
@@ -2503,15 +3171,16 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       {/* Compact Fixed Bottom 5-Icon Navigation Bar INSIDE AI Music Manager Panel */}
       <nav
         aria-label="AI Music Manager tools"
-        className="shrink-0 sticky bottom-0 z-20 rounded-t-xl sm:rounded-xl border border-slate-800 bg-slate-950/95 backdrop-blur-md px-1.5 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1"
+        className="shrink-0 sticky bottom-0 z-20 rounded-t-xl sm:rounded-xl border border-slate-800 bg-slate-950/95 backdrop-blur-md px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-0.5 sm:gap-1"
       >
         {AI_MANAGER_NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = subTab === item.id;
           const showAlertDot =
-            item.id === 'provider_settings' &&
-            !isLoadingCfStatus &&
-            (!isCfConfigured || Boolean(cfLoadError) || Boolean(cfTestError));
+            (item.id === 'provider_settings' &&
+              !isLoadingCfStatus &&
+              (!isCfConfigured || Boolean(cfLoadError) || Boolean(cfTestError))) ||
+            (item.id === 'artwork_pipeline' && unreadNotifications > 0);
 
           return (
             <button
@@ -2525,25 +3194,31 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
               aria-current={active ? 'page' : undefined}
               aria-pressed={active}
               title={item.label}
-              className={`relative w-full min-h-[44px] py-2 rounded-lg border transition flex items-center justify-center cursor-pointer active:scale-95 ${
+              className={`relative w-full min-w-0 min-h-[48px] py-1.5 px-0.5 rounded-lg border transition flex flex-col items-center justify-center gap-1 cursor-pointer active:scale-95 ${
                 active
                   ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300'
                   : 'bg-transparent border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-900/70'
               }`}
             >
-              <Icon className="w-5 h-5 shrink-0" />
-              <span className="sr-only">{item.label}</span>
+              <Icon className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+              <span className="text-[10px] leading-none font-medium truncate max-w-full">
+                {item.shortLabel}
+              </span>
               {active && (
                 <span
                   aria-hidden="true"
-                  className="absolute bottom-1 left-1/2 -translate-x-1/2 w-5 h-0.5 rounded-full bg-cyan-400"
+                  className="absolute bottom-0.5 left-1/2 -translate-x-1/2 w-4 h-0.5 rounded-full bg-cyan-400"
                 />
               )}
               {showAlertDot && (
                 <span
                   aria-hidden="true"
-                  className={`absolute top-1.5 right-2.5 w-2 h-2 rounded-full ${
-                    cfLoadError || cfTestError ? 'bg-rose-400' : 'bg-amber-400'
+                  className={`absolute top-1 right-1.5 w-2 h-2 rounded-full ${
+                    item.id === 'artwork_pipeline'
+                      ? 'bg-cyan-400'
+                      : cfLoadError || cfTestError
+                      ? 'bg-rose-400'
+                      : 'bg-amber-400'
                   }`}
                 />
               )}
@@ -2551,6 +3226,194 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
           );
         })}
       </nav>
+
+      {/* Artwork Preview & Approval Modal */}
+      {previewJob && (() => {
+        const meta =
+          previewJob.meta ||
+          parseArtworkJobMeta(
+            previewJob.prompt_summary,
+            previewJob.status,
+            Boolean(previewJob.generated_cover_url),
+            previewJob.analyzed_genre,
+            previewJob.analyzed_mood
+          );
+        const isApplied = meta.applied || meta.reviewStatus === 'applied' || meta.reviewStatus === 'approved';
+        const isRejected = meta.reviewStatus === 'rejected';
+        const statusLabel = isRejected ? 'REJECTED' : isApplied ? 'APPLIED' : 'PENDING REVIEW';
+        const statusTone = isRejected
+          ? 'bg-rose-950/70 border-rose-500/40 text-rose-200'
+          : isApplied
+          ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
+          : 'bg-amber-950/70 border-amber-500/40 text-amber-200';
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Artwork Cover Preview"
+            className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <div className="w-full sm:max-w-2xl max-h-[92vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl bg-slate-900 border border-slate-700 p-4 sm:p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                      {previewJob.song_title || 'Generated Cover'}
+                    </h3>
+                    <span className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold uppercase ${statusTone}`}>
+                      {statusLabel}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 truncate mt-0.5">
+                    {previewJob.song_artist || 'Unknown Artist'} · {previewJob.target_project}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewJob(null)}
+                  aria-label="Close preview"
+                  className="p-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3`}>
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-cyan-300 block">
+                    Generated Cover (1:1)
+                  </span>
+                  <div className="aspect-square w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+                    {previewJob.generated_cover_url ? (
+                      <img
+                        src={previewJob.generated_cover_url}
+                        alt={previewJob.song_title || 'Generated cover'}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center">
+                        <ImageIcon className="w-8 h-8 text-slate-600" />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {meta.previousCoverUrl && hasValidRealCoverUrl(meta.previousCoverUrl) ? (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-medium text-slate-400 block">
+                      Existing Song Cover (Protected)
+                    </span>
+                    <div className="aspect-square w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+                      <img
+                        src={meta.previousCoverUrl}
+                        alt="Existing song cover"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-2 flex flex-col justify-between">
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] uppercase font-mono text-slate-400">Artwork Details</p>
+                      <p className="text-slate-200"><span className="text-slate-400">Character:</span> {meta.character || 'Auto'}</p>
+                      <p className="text-slate-200"><span className="text-slate-400">Style:</span> {meta.style}</p>
+                      {previewJob.analyzed_mood && (
+                        <p className="text-slate-200"><span className="text-slate-400">Mood:</span> {previewJob.analyzed_mood}</p>
+                      )}
+                      {meta.expression && (
+                        <p className="text-slate-200"><span className="text-slate-400">Expression:</span> {meta.expression}</p>
+                      )}
+                      {meta.pose && (
+                        <p className="text-slate-200"><span className="text-slate-400">Pose:</span> {meta.pose}</p>
+                      )}
+                      {meta.scene && (
+                        <p className="text-slate-200"><span className="text-slate-400">Scene:</span> {meta.scene}</p>
+                      )}
+                    </div>
+                    <p className="text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800">
+                      Generated: {new Date(previewJob.completed_at || previewJob.updated_at).toLocaleString()}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {meta.previousCoverUrl && hasValidRealCoverUrl(meta.previousCoverUrl) && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] uppercase font-mono text-slate-400">Artwork Details</p>
+                    <p className="text-[11px] font-mono text-slate-400">
+                      {new Date(previewJob.completed_at || previewJob.updated_at).toLocaleString()}
+                    </p>
+                  </div>
+                  <p className="text-slate-200"><span className="text-slate-400">Character:</span> {meta.character || 'Auto'} · <span className="text-slate-400">Style:</span> {meta.style}</p>
+                  {(previewJob.analyzed_mood || meta.expression) && (
+                    <p className="text-slate-200">
+                      {previewJob.analyzed_mood ? <><span className="text-slate-400">Mood:</span> {previewJob.analyzed_mood} </> : null}
+                      {meta.expression ? <><span className="text-slate-400">· Expression:</span> {meta.expression}</> : null}
+                    </p>
+                  )}
+                  {meta.pose && <p className="text-slate-200"><span className="text-slate-400">Pose:</span> {meta.pose}</p>}
+                  {meta.scene && <p className="text-slate-200"><span className="text-slate-400">Scene:</span> {meta.scene}</p>}
+                </div>
+              )}
+
+              {meta.prompt && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1 text-xs">
+                  <p className="text-[11px] font-mono uppercase text-slate-400">Prompt</p>
+                  <p className="text-slate-300 leading-relaxed break-words">{meta.prompt}</p>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label htmlFor="artwork-review-note" className="text-xs font-medium text-slate-300 block">
+                  Review Note (optional)
+                </label>
+                <input
+                  id="artwork-review-note"
+                  type="text"
+                  value={reviewNoteInput}
+                  onChange={(e) => setReviewNoteInput(e.target.value)}
+                  placeholder="Optional note for approval or rejection..."
+                  className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => handleReviewArtwork(previewJob, 'approve')}
+                  disabled={isReviewingJob || !previewJob.generated_cover_url}
+                  className="min-h-[42px] flex-1 sm:flex-none px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <ThumbsUp className="w-3.5 h-3.5" />
+                  <span>{isApplied ? 'Re-Apply Cover' : 'Approve & Apply'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleReviewArtwork(previewJob, 'reject')}
+                  disabled={isReviewingJob}
+                  className="min-h-[42px] flex-1 sm:flex-none px-4 py-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/70 border border-rose-500/40 text-rose-200 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <ThumbsDown className="w-3.5 h-3.5" />
+                  <span>Reject</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleRegenerateFromPreview(previewJob)}
+                  disabled={isReviewingJob}
+                  className="min-h-[42px] w-full sm:w-auto sm:ml-auto px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-cyan-500/40 text-cyan-200 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Regenerate</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

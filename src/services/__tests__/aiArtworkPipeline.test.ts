@@ -9,9 +9,13 @@ import { scanCatalogDuplicates } from '../aiMusicDiagnostics';
 import {
   CLOUDFLARE_FLUX_MODEL,
   ALLOWED_AUTO_ARTWORK_CATALOGS,
+  NARUTO_CHARACTER_NAMES,
   hasValidRealCoverUrl,
   inferTrackIdentity,
   buildNinjaAnimeCoverPrompt,
+  encodeArtworkJobMeta,
+  parseArtworkJobMeta,
+  computeArtworkDailyStats,
   parseCloudflareRateLimitHeaders,
   computeNextUtcMidnightIso,
   computeExponentialBackoffSeconds,
@@ -65,6 +69,9 @@ const {
 } = await import('../bulkUploadManager');
 const {
   getArtworkQueueStatus,
+  getArtworkGallery,
+  reviewArtworkJob,
+  markArtworkNotificationsRead,
   setArtworkAutoEnabled,
   scanMissingCoversForQueue,
   processArtworkQueueBatch,
@@ -593,7 +600,9 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
     assert.equal(CLOUDFLARE_FLUX_MODEL, '@cf/black-forest-labs/flux-1-schnell');
   });
 
-  test('10a. Original ninja anime prompt generator differentiates genres/moods, forbids Naruto/text, and validates image magic bytes', () => {
+  test('10a. Naruto Shippuden-inspired anime prompt generator supports diverse characters, avoids repeats/logos/text, and validates image bytes', () => {
+    assert.ok(NARUTO_CHARACTER_NAMES.length >= 16, 'Expected at least 16 distinct character profiles');
+
     const nasheedId = inferTrackIdentity({
       catalog: 'nasheed',
       title: 'Peaceful Dawn',
@@ -603,7 +612,17 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
       catalog: 'afrobeat',
       title: 'Lagos Dance Party',
       artist: 'DJ Kola',
+      excludeCharacters: [nasheedId.character],
     });
+    const hintedId = inferTrackIdentity({
+      catalog: 'love_chill',
+      title: 'Rainy Midnight',
+      artist: 'Sora',
+      characterHint: 'Itachi Uchiha',
+    });
+
+    assert.notEqual(nasheedId.character, afrobeatId.character, 'excludeCharacters must avoid repeating the same character');
+    assert.equal(hintedId.character, 'Itachi Uchiha', 'Explicit characterHint must be respected');
 
     const nasheedPrompt = buildNinjaAnimeCoverPrompt(nasheedId, 1);
     const afrobeatPrompt = buildNinjaAnimeCoverPrompt(afrobeatId, 2);
@@ -611,8 +630,10 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
     assert.notEqual(nasheedPrompt.prompt, afrobeatPrompt.prompt);
     assert.notEqual(nasheedPrompt.numericSeed, afrobeatPrompt.numericSeed);
     assert.ok(nasheedPrompt.prompt.includes('1:1 square'));
-    assert.ok(nasheedPrompt.prompt.includes('original ninja-themed anime'));
-    assert.ok(nasheedPrompt.prompt.includes('not Naruto Uzumaki'));
+    assert.ok(nasheedPrompt.prompt.includes('Naruto Shippuden-inspired'));
+    assert.ok(nasheedPrompt.prompt.includes('no copyrighted logos'));
+    assert.ok(nasheedPrompt.prompt.includes('no existing album covers'));
+    assert.ok(nasheedPrompt.prompt.includes('no copied movie screenshots'));
     assert.ok(nasheedPrompt.prompt.includes('no text, no letters, no watermark'));
 
     // Valid PNG magic header
@@ -671,5 +692,209 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
     assert.equal(report.totalTracks, 1500);
     assert.equal(report.metadataGroupCount, 1);
     assert.ok(elapsedMs < 750, `Expected indexed duplicate scan < 750ms, took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  test('11. Zero-migration metadata encoding, accurate daily stats, gallery, review & notification client APIs', async () => {
+    // a) v2 JSON metadata round-trip + legacy plain-text fallback
+    const encoded = encodeArtworkJobMeta({
+      v: 2,
+      summary: 'Afrobeat · Kakashi Hatake',
+      character: 'Kakashi Hatake',
+      style: 'Naruto Shippuden-inspired anime',
+      expression: 'relaxed crinkled-eye smile',
+      pose: 'casual lean on stone rail',
+      scene: 'quiet cherry-blossom cliff',
+      prompt: 'Original Naruto Shippuden-inspired 2D anime cover',
+      reviewStatus: 'pending_review',
+      applied: false,
+      appliedAt: null,
+      reviewedAt: null,
+      reviewNote: null,
+      previousCoverUrl: 'https://cdn.example.com/old.jpg',
+      autoApplied: false,
+    });
+    const parsed = parseArtworkJobMeta(encoded, 'completed', true);
+    assert.equal(parsed.character, 'Kakashi Hatake');
+    assert.equal(parsed.reviewStatus, 'pending_review');
+    assert.equal(parsed.applied, false);
+    assert.equal(parsed.previousCoverUrl, 'https://cdn.example.com/old.jpg');
+
+    const legacy = parseArtworkJobMeta('R&B · Warm Velvet Midnight', 'completed', true);
+    assert.equal(legacy.summary, 'R&B · Warm Velvet Midnight');
+    assert.equal(legacy.reviewStatus, 'applied');
+    assert.equal(legacy.applied, true);
+
+    // b) Daily stats exclude failed jobs, no-op skipped completions, and duplicate cover paths
+    const fixedNow = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const todayIso = '2026-12-22T09:00:00.000Z';
+    const yesterdayIso = '2026-12-21T09:00:00.000Z';
+    const pendingMeta = encodeArtworkJobMeta({
+      v: 2,
+      summary: 'Pending review cover',
+      character: 'Hinata Hyuga',
+      style: 'Naruto Shippuden-inspired anime',
+      expression: 'tender smile',
+      pose: 'catching petals',
+      scene: 'sakura garden',
+      prompt: 'prompt',
+      reviewStatus: 'pending_review',
+      applied: false,
+      appliedAt: null,
+      reviewedAt: null,
+      reviewNote: null,
+      previousCoverUrl: 'https://cdn.example.com/prev.jpg',
+      autoApplied: false,
+    });
+    const rejectedMeta = encodeArtworkJobMeta({
+      v: 2,
+      summary: 'Rejected cover',
+      character: 'Sasuke Uchiha',
+      style: 'Naruto Shippuden-inspired anime',
+      expression: 'stoic',
+      pose: 'standing',
+      scene: 'bridge',
+      prompt: 'prompt',
+      reviewStatus: 'rejected',
+      applied: false,
+      appliedAt: null,
+      reviewedAt: todayIso,
+      reviewNote: 'Try warmer lighting',
+      previousCoverUrl: null,
+      autoApplied: false,
+    });
+
+    const stats = computeArtworkDailyStats(
+      [
+        {
+          status: 'completed',
+          target_project: 'love_chill',
+          song_id: 's1',
+          generated_cover_path: 'covers/ai_s1_a.png',
+          generated_cover_url: 'https://jtec.supabase.co/storage/v1/object/public/artwork/covers/ai_s1_a.png',
+          prompt_summary: pendingMeta,
+          completed_at: todayIso,
+        },
+        // Duplicate of s1 path — must NOT be double counted
+        {
+          status: 'completed',
+          target_project: 'love_chill',
+          song_id: 's1',
+          generated_cover_path: 'covers/ai_s1_a.png',
+          generated_cover_url: 'https://jtec.supabase.co/storage/v1/object/public/artwork/covers/ai_s1_a.png',
+          prompt_summary: pendingMeta,
+          completed_at: todayIso,
+        },
+        // Auto-applied yesterday
+        {
+          status: 'completed',
+          target_project: 'nasheed',
+          song_id: 's2',
+          generated_cover_path: 'covers/ai_s2_a.png',
+          generated_cover_url: 'https://nasheed.supabase.co/storage/v1/object/public/artwork/covers/ai_s2_a.png',
+          prompt_summary: 'Nasheed · Peaceful',
+          completed_at: yesterdayIso,
+        },
+        // Rejected today
+        {
+          status: 'completed',
+          target_project: 'love_chill',
+          song_id: 's3',
+          generated_cover_path: 'covers/ai_s3_a.png',
+          generated_cover_url: 'https://jtec.supabase.co/storage/v1/object/public/artwork/covers/ai_s3_a.png',
+          prompt_summary: rejectedMeta,
+          completed_at: todayIso,
+        },
+        // No-op skipped completion (no cover path) — must NOT count
+        {
+          status: 'completed',
+          target_project: 'love_chill',
+          song_id: 's4',
+          generated_cover_path: null,
+          generated_cover_url: null,
+          prompt_summary: 'Skipped — valid cover already exists',
+          completed_at: todayIso,
+        },
+        // Failed job — must only increment failed
+        {
+          status: 'failed',
+          target_project: 'love_chill',
+          song_id: 's5',
+          generated_cover_path: null,
+          generated_cover_url: null,
+          completed_at: null,
+        },
+      ],
+      fixedNow
+    );
+
+    assert.equal(stats.totalGenerated, 3);
+    assert.equal(stats.generatedToday, 2);
+    assert.equal(stats.pendingReview, 1);
+    assert.equal(stats.applied, 1);
+    assert.equal(stats.rejected, 1);
+    assert.equal(stats.failed, 1);
+
+    // c) Client APIs: getArtworkGallery, reviewArtworkJob (handles `item` payload), markArtworkNotificationsRead
+    const aal2Owner = makeOwnerAal2Client();
+    const apiFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (body.action === 'artwork-gallery') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            items: [{ id: 'job-gal-1', target_project: 'love_chill', song_id: 's1', status: 'completed', meta: parsed }],
+            totalItems: 1,
+            dailyStats: stats,
+            unreadNotifications: 1,
+            notifications: [
+              {
+                id: 'n1',
+                type: 'saved',
+                title: 'Cover ready',
+                message: 'Saved candidate',
+                jobId: 'job-gal-1',
+                songId: 's1',
+                songTitle: 'Song One',
+                targetProject: 'love_chill',
+                coverUrl: 'https://jtec.supabase.co/storage/v1/object/public/artwork/covers/ai_s1_a.png',
+                createdAt: todayIso,
+                read: false,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (body.action === 'artwork-review') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            item: {
+              id: body.jobId,
+              target_project: 'love_chill',
+              song_id: 's1',
+              status: 'completed',
+              meta: { ...parsed, reviewStatus: body.decision === 'approve' ? 'approved' : 'rejected', applied: body.decision === 'approve' },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (body.action === 'artwork-notifications-mark-read') {
+        return new Response(JSON.stringify({ ok: true, unreadNotifications: 0, notifications: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const gal = await getArtworkGallery(aal2Owner, { limit: 16, offset: 0, reviewFilter: 'pending_review' }, { fetchImpl: apiFetch });
+    assert.equal(gal.totalItems, 1);
+    assert.equal(gal.unreadNotifications, 1);
+
+    const approved = await reviewArtworkJob(aal2Owner, { jobId: 'job-gal-1', decision: 'approve', note: 'Looks great' }, { fetchImpl: apiFetch });
+    assert.equal(approved.job.id, 'job-gal-1');
+    assert.equal(approved.applied, true);
+
+    const marked = await markArtworkNotificationsRead(aal2Owner, { markAll: true }, { fetchImpl: apiFetch });
+    assert.equal(marked.unreadNotifications, 0);
   });
 });

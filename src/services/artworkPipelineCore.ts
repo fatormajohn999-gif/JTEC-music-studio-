@@ -1,14 +1,70 @@
 // ==============================================================================
-// JTEC MUSIC — AUTOMATIC AI ARTWORK STYLE, QUOTA & VALIDATION CORE
+// JTEC MUSIC — AUTOMATIC AI ARTWORK STYLE, GALLERY, STATS & QUOTA CORE
 // ==============================================================================
 // Pure deterministic helpers shared by frontend tests/UI and mirrored into the
-// `music-admin` Edge Function so prompt building, rate-limit header parsing,
+// `music-admin` Edge Function so Naruto Shippuden-inspired prompt building,
+// gallery metadata encoding, accurate daily stats, rate-limit header parsing,
 // real-cover detection, and generated-image byte validation are unit-tested.
 
 export const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 export const ALLOWED_AUTO_ARTWORK_CATALOGS = ['love_chill', 'afrobeat', 'nasheed', 'jtec_main'] as const;
 export type ArtworkCatalogTarget = (typeof ALLOWED_AUTO_ARTWORK_CATALOGS)[number];
+
+export type ArtworkReviewStatus = 'pending_review' | 'approved' | 'rejected' | 'applied';
+
+export type ArtworkNotificationType =
+  | 'generated'
+  | 'saved'
+  | 'applied'
+  | 'approved'
+  | 'rejected'
+  | 'failed'
+  | 'quota_paused';
+
+export interface ArtworkJobMeta {
+  v: 2;
+  summary: string;
+  character: string;
+  style: string;
+  expression: string;
+  pose: string;
+  scene: string;
+  prompt: string;
+  reviewStatus: ArtworkReviewStatus;
+  applied: boolean;
+  appliedAt: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+  previousCoverUrl: string | null;
+  autoApplied: boolean;
+}
+
+export interface ArtworkNotification {
+  id: string;
+  type: ArtworkNotificationType;
+  title: string;
+  message: string;
+  jobId: string | null;
+  songId: string | null;
+  songTitle: string | null;
+  targetProject: ArtworkCatalogTarget | null;
+  coverUrl: string | null;
+  createdAt: string;
+  read: boolean;
+}
+
+export interface ArtworkDailyStats {
+  generatedToday: number;
+  pendingReview: number;
+  applied: number;
+  failed: number;
+  totalGenerated: number;
+  rejected: number;
+  pending: number;
+  processing: number;
+  retryWait: number;
+}
 
 /**
  * Checks whether a stored `cover_url` / `artwork_url` represents genuine raster artwork.
@@ -42,6 +98,8 @@ export interface TrackIdentityInput {
   geminiGenre?: string;
   geminiMood?: string;
   geminiTheme?: string;
+  characterHint?: string;
+  excludeCharacters?: string[];
 }
 
 export interface ResolvedTrackIdentity {
@@ -51,10 +109,155 @@ export interface ResolvedTrackIdentity {
   mood: string;
   atmosphere: string;
   palette: string;
-  archetype: string;
+  character: string;
+  characterVisual: string;
+  expression: string;
   pose: string;
   setting: string;
+  styleLabel: string;
 }
+
+export interface NarutoCharacterProfile {
+  name: string;
+  visual: string;
+  moodTags: Array<'peaceful' | 'love' | 'energetic' | 'melancholy'>;
+  expressions: string[];
+  poses: string[];
+  scenes: string[];
+}
+
+export const NARUTO_CHARACTER_PROFILES: readonly NarutoCharacterProfile[] = [
+  {
+    name: 'Naruto Uzumaki',
+    visual: 'spiky golden-blond spiky-haired shinobi youth in black and orange high-collar ninja jacket with blue headband and glowing warm amber aura',
+    moodTags: ['energetic', 'peaceful'],
+    expressions: ['determined fiery grin', 'warm hopeful smile looking toward the sunrise', 'focused resolute eyes glowing with resolve'],
+    poses: ['dynamic mid-air lunge trailing golden wind swirls', 'confident standing portrait atop ancient cliff monument', 'relaxed back-turned glance over shoulder as wind lifts cloak'],
+    scenes: ['sun-drenched hidden leaf village rooftops at golden hour', 'misty mountain ridge overlooking glowing sea of clouds', 'shimmering waterfall valley lit by warm dusk rays'],
+  },
+  {
+    name: 'Sasuke Uchiha',
+    visual: 'dark-haired lone shinobi swordsman in crisp indigo-and-white open collar cloak with purple rope belt and sleek katana hilt',
+    moodTags: ['melancholy', 'energetic'],
+    expressions: ['stoic intense side-glance', 'brooding reflective gaze through falling rain', 'sharp fearless focus framed by crackling blue sparks'],
+    poses: ['calm crouch on rain-slicked torii beam gripping katana', 'three-quarter silhouette walking through misty corridor', 'dramatic close portrait lit by electric cobalt rim light'],
+    scenes: ['stormy midnight stone bridge crackling with distant lightning', 'ancient moonlit shrine courtyard drifting with ash and embers', 'dark rain-soaked bamboo avenue reflecting blue moonlight'],
+  },
+  {
+    name: 'Itachi Uchiha',
+    visual: 'serene raven-haired shinobi wanderer in flowing obsidian cloak lined with faint crimson cloud motifs, calm piercing gaze and low tied ponytail',
+    moodTags: ['melancholy', 'love', 'peaceful'],
+    expressions: ['bittersweet tranquil gaze', 'quiet contemplative half-profile', 'solemn compassionate eyes shadowed by moonlight'],
+    poses: ['still silhouette perched atop wooden power pole beneath full moon', 'gentle side-profile standing calmly as black feathers swirl around cloak', 'atmospheric medium portrait turning slightly into drifting mist'],
+    scenes: ['giant luminous crimson-tinted full moon over quiet tile rooftops', 'twilight cedar forest filled with drifting obsidian crows and embers', 'rain-softened lantern pathway leading into indigo fog'],
+  },
+  {
+    name: 'Kakashi Hatake',
+    visual: 'silver-haired laid-back shinobi mentor wearing dark green tactical vest, tilted metal headband, and fabric lower-face mask',
+    moodTags: ['love', 'peaceful', 'melancholy'],
+    expressions: ['relaxed crinkled-eye smile', 'quiet thoughtful glance at the horizon', 'sharp vigilant gaze through swirling mist'],
+    poses: ['casual lean against weathered stone rail holding a small pocketbook', 'balanced standing stance on mossy cedar branch', 'intimate portrait framed by warm twilight lantern bokeh'],
+    scenes: ['quiet cherry-blossom cliff overlooking misty pine valley', 'foggy stone memorial clearing under soft dawn rays', 'dusk rooftop balcony illuminated by warm paper lanterns'],
+  },
+  {
+    name: 'Minato Namikaze',
+    visual: 'bright-haired swift shinobi hero in billowing white flame-hemmed haori cloak over blue tactical gear, carrying a gleaming three-pronged kunai',
+    moodTags: ['peaceful', 'love', 'energetic'],
+    expressions: ['gentle confident smile', 'calm protective gaze in warm breeze', 'fierce lightning-fast focus'],
+    poses: ['heroic mid-stride stance with flowing white cloak billowing wide', 'graceful rooftop landing trailing golden spark ribbons', 'warm side-profile gazing across sunset valley'],
+    scenes: ['amber sunset canyon streaked with golden wind flashes', 'high cliff overlooking glowing village lanterns at twilight', 'bright storm-breaking sky filled with radiant gold rays'],
+  },
+  {
+    name: 'Hinata Hyuga',
+    visual: 'graceful indigo-haired kunoichi with gentle pale lavender eyes, wearing a lavender-and-cream hooded ninja jacket and flowing dark hair',
+    moodTags: ['love', 'peaceful'],
+    expressions: ['tender shy smile beneath drifting blossoms', 'serene hopeful gaze illuminated by moonlight', 'quiet determined resolve with soft aura'],
+    poses: ['delicate portrait catching glowing cherry blossom petals in open hands', 'graceful martial stance surrounded by soft pale-blue wind rings', 'peaceful side-profile sitting beside reflective mirror lake'],
+    scenes: ['moonlit sakura garden shimmering with floating lanterns', 'tranquil wooden veranda beside still indigo water at dusk', 'dreamy twilight meadow glowing with gentle fireflies'],
+  },
+  {
+    name: 'Gaara',
+    visual: 'auburn-haired desert shinobi guardian in deep crimson cloak carrying a carved sandstone gourd across his back, intense sea-green eyes',
+    moodTags: ['melancholy', 'peaceful', 'energetic'],
+    expressions: ['quiet solitary calm', 'fierce unwavering determination', 'soft reflective look toward open night sky'],
+    poses: ['regal silhouette standing atop swirling golden sand dunes', 'medium portrait framed by drifting desert dust catching sunset light', 'calm crossed-arm stance watching crescent moon rise'],
+    scenes: ['vast wind-sculpted desert canyon under violet starry sky', 'amber sandstorm citadel bathed in warm sunset glow', 'high sandstone parapet overlooking illuminated oasis town'],
+  },
+  {
+    name: 'Jiraiya',
+    visual: 'boisterous wild white-haired sage shinobi with twin crimson cheek markings, red sleeveless haori coat, and large rolled parchment scroll on his back',
+    moodTags: ['peaceful', 'energetic', 'love'],
+    expressions: ['hearty charismatic grin', 'wise nostalgic gaze toward sunset', 'spirited playful confidence'],
+    poses: ['relaxed seat on lantern-lit wooden ledge writing in a scroll', 'dynamic sage stance framed by billowing white hair and mist', 'heroic back silhouette gazing over misty mountain peaks'],
+    scenes: ['steaming bamboo hot-spring village glowing with amber dusk', 'ancient mossy mountain temple shrouded in golden clouds', 'sunset highway bridge bordered by fluttering crimson banners'],
+  },
+  {
+    name: 'Pain (Nagato)',
+    visual: 'copper-haired austere shinobi leader with subtle metallic studs, dark high-collared obsidian cloak drifting in relentless silver rain, glowing ringed eyes',
+    moodTags: ['melancholy', 'energetic'],
+    expressions: ['stoic solemn stillness', 'piercing dramatic intensity', 'distant sorrowful calm'],
+    poses: ['levitating silhouette silhouetted against stormy towering skyline', 'three-quarter rain-soaked portrait looking downward from high ledge', 'dramatic wide shot overlooking industrial mist towers'],
+    scenes: ['rain-drenched steel-and-stone futurist pagoda skyline at midnight', 'towering storm clouds pierced by cold slate lightning rays', 'elevated gargoyle ledge reflecting neon twilight mist'],
+  },
+  {
+    name: 'Shikamaru Nara',
+    visual: 'laid-back pineapple-ponytail shinobi strategist in dark olive tactical vest, resting quietly with sharp intelligent eyes',
+    moodTags: ['peaceful', 'love'],
+    expressions: ['calm half-smiling smirk', 'thoughtful relaxed gaze at drifting clouds', 'composed tactical concentration'],
+    poses: ['leaning comfortably on grassy hillside watching twilight sky', 'seated cross-legged beside glowing lanterns and wooden board game', 'quiet rooftop silhouette bathed in afternoon breeze'],
+    scenes: ['sweeping green hilltop overlooking sunset clouds and village lights', 'cozy twilight courtyard framed by hanging warm lanterns', 'autumn forest clearing carpeted in crimson maple leaves'],
+  },
+  {
+    name: 'Tsunade',
+    visual: 'commanding blonde kunoichi leader in sage-green haori jacket over crisp cream wrap, warm amber eyes and small violet diamond forehead mark',
+    moodTags: ['love', 'peaceful', 'energetic'],
+    expressions: ['warm fearless smile', 'composed regal determination', 'reflective evening calm'],
+    poses: ['confident balcony portrait overlooking glowing village at dusk', 'graceful standing stance with silk haori catching evening breeze', 'dynamic sunlit close-up with radiant gold highlights'],
+    scenes: ['high wooden terrace overlooking warm lantern-lit skyline', 'golden hour blossom courtyard with drifting petals', 'majestic mountain pagoda balcony under starry dusk sky'],
+  },
+  {
+    name: 'Sakura Haruno',
+    visual: 'rose-pink-haired kunoichi warrior in crimson sleeveless tunic and white gloves, bright emerald eyes glowing with vitality and warmth',
+    moodTags: ['love', 'energetic', 'peaceful'],
+    expressions: ['radiant confident smile', 'gentle emotional twilight glance', 'determined fierce focus'],
+    poses: ['expressive portrait framed by swirling pink cherry blossoms', 'kinetic balanced landing trailing glowing jade light', 'quiet side-profile holding warm glowing lantern at dusk'],
+    scenes: ['blooming spring avenue bathed in rose-gold sunset light', 'misty stone garden reflecting sakura canopies in water', 'vibrant evening festival bridge glowing with soft coral lanterns'],
+  },
+  {
+    name: 'Killer Bee',
+    visual: 'energetic braided-hair shinobi rapper wearing tinted round shades, crisp white scarf, dark sunglasses, and shoulder blades slung across his back',
+    moodTags: ['energetic'],
+    expressions: ['joyful hyped grin', 'bold rhythmic swagger', 'cool relaxed vibe nodding to the beat'],
+    poses: ['dynamic rhythmic stance with flowing scarf and ink-wave trails', 'bold low-angle portrait framed by neon sound-wave brushstrokes', 'vibrant mid-stride pose clutching scrolled lyric notebook'],
+    scenes: ['electrifying cloud-peak canyon glowing with tangerine sunset and cyan lightning', 'vibrant rain-slicked pagoda street bursting with warm festival neon', 'dramatic misty mountain amphitheater swept by golden sound ripples'],
+  },
+  {
+    name: 'Rock Lee',
+    visual: 'earnest bowl-cut martial artist shinobi in emerald training jumpsuit, crisp white ankle wraps, bushy brows, and fiery orange scarf',
+    moodTags: ['energetic', 'peaceful'],
+    expressions: ['passionate unstoppable grin', 'focused intense martial determination', 'warm earnest smile under bright sky'],
+    poses: ['explosive high-kick silhouette bursting with wind pressure rings', 'disciplined warm-up stance atop dawn training ground', 'dynamic forward sprint kicking up glowing leaf swirls'],
+    scenes: ['radiant sunrise clearing ringed by towering ancient cedars', 'dusty golden-hour mountain path drifting with autumn leaves', 'misty waterfall training basin sparkling with morning spray'],
+  },
+  {
+    name: 'Obito Uchiha',
+    visual: 'masked enigmatic shinobi wanderer holding cracked ceramic half-mask beside dark spiky hair and billowing navy cloak',
+    moodTags: ['melancholy', 'love'],
+    expressions: ['haunted bittersweet gaze', 'quiet reflective solitude', 'intense brooding resolve'],
+    poses: ['dramatic twilight silhouette standing in swirling dark petals', 'three-quarter profile glancing back toward distant sunset horizon', 'contemplative portrait amid drifting embers and blue rain'],
+    scenes: ['shattered dusk cliff overlooking glowing crimson twilight clouds', 'quiet rain-swept stone path fading into deep violet mist', 'dramatic canyon bathed in split sunset gold and midnight blue'],
+  },
+  {
+    name: 'Madara Uchiha',
+    visual: 'imposing long-haired legendary shinobi in layered crimson lacquered armor plates and billowing indigo scarf, fierce commanding presence',
+    moodTags: ['energetic', 'melancholy'],
+    expressions: ['imperious calm confidence', 'dramatic blazing intensity', 'cool aloof stare over battlefield mist'],
+    poses: ['epic wide portrait standing atop jagged cliff overlooking storm horizon', 'dynamic flowing hair framed by swirling crimson embers', 'majestic side-profile lit by burning orange moonlight'],
+    scenes: ['colossal volcanic ridge lit by giant twilight moon and embers', 'ancient fog-choked valley framed by twin colossal stone statues', 'storm-torn crimson dusk sky reflecting off dark obsidian rock'],
+  },
+];
+
+export const NARUTO_CHARACTER_NAMES: readonly string[] = NARUTO_CHARACTER_PROFILES.map((c) => c.name);
 
 function cleanFileNoise(raw: string): string {
   return String(raw || '')
@@ -76,60 +279,40 @@ function stableHashInt(text: string): number {
   return h >>> 0;
 }
 
-const ARCHETYPE_POOL = [
-  'a nimble hooded shadow-shinobi runner with flowing silk scarf and luminous headband',
-  'a serene moonlit kunoichi warrior with twin katana scabbards and wind-tousled hair',
-  'a young mystic shinobi musician carrying a lacquered flute and etched scroll',
-  'an agile rooftop phantom ninja in sleek indigo cloak with glowing chakram runes',
-  'a lone wandering desert-wind shinobi with draped cloak and woven mask at half-draw',
-  'a spirited street-style cyber-ninja youth wearing modern acoustic headphones over ninja wraps',
-  'a disciplined temple-guard shinobi meditating with floating origami paper talismans',
-  'a swift forest-canopy scout ninja crouched on ancient cedar limbs with mist-wreathed blade',
-];
-
-const POSE_POOL = [
-  'medium three-quarter portrait pausing mid-stride across wind-swept tiles, calm determined gaze',
-  'dynamic angled silhouette leaping cleanly across glowing silhouettes against sky light',
-  'relaxed meditative side-profile sitting gracefully on a lantern-lit ledge',
-  'expressive emotional close-to-mid shot turning slightly over shoulder as petals drift past',
-  'kinetic balanced stance holding a resonant instrument beside sheathed steel',
-  'warm intimate gaze looking up toward floating paper lanterns under soft rim lighting',
-];
-
 const LIGHTING_AND_MOODS: Array<{
+  tag: 'peaceful' | 'love' | 'energetic' | 'melancholy';
   match: RegExp;
   mood: string;
   atmosphere: string;
   palette: string;
-  setting: string;
 }> = [
   {
-    match: /(nasheed|spiritual|prayer|quran|devotion|peace|dua|dhikr|sabr|hymn|acoustic|faith|ramadan)/i,
+    tag: 'peaceful',
+    match: /(nasheed|spiritual|prayer|quran|devotion|peace|dua|dhikr|sabr|hymn|acoustic|faith|ramadan|calm|dawn|serenity)/i,
     mood: 'Peaceful Devotion',
     atmosphere: 'serene moonlit contemplation, quiet spiritual warmth, drifting golden dust motes',
     palette: 'deep midnight indigo, soft crescent silver, antique warm gold, ivory highlights',
-    setting: 'high cliffside stone sanctuary overlooking silver clouds and calm reflective water',
   },
   {
-    match: /(love|romance|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|rain)/i,
+    tag: 'love',
+    match: /(love|romance|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|soft|sweet|baby|miss|kiss)/i,
     mood: 'Warm Velvet Midnight',
-    atmosphere: 'intimate lo-fi twilight romance, gentle lantern bokeh, drifting cherry blossoms in soft breeze',
+    atmosphere: 'intimate twilight romance, gentle lantern bokeh, drifting cherry blossoms in soft breeze',
     palette: 'velvet plum, dusky rose-coral, twilight teal, warm amber lantern glow',
-    setting: 'quiet lantern-lit wooden veranda beside misty mirror-lake under violet dusk sky',
   },
   {
-    match: /(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|vibe|bass|trap|hip\s*hop|drum|festival)/i,
+    tag: 'energetic',
+    match: /(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|vibe|bass|trap|hip\s*hop|drum|festival|fire|fast|run|beat)/i,
     mood: 'Electric Kinetic Groove',
-    atmosphere: 'vibrant rhythmic kinetic energy, glowing ink-brush motion trails and dynamic beat waves',
+    atmosphere: 'vibrant rhythmic kinetic energy, glowing ink-brush motion trails and dynamic wind shockwaves',
     palette: 'electric cyan, sunset tangerine, royal violet, deep obsidian shadows',
-    setting: 'neon-lit rain-slicked pagoda skyline blending ancestral eaves with futuristic horizon light',
   },
   {
-    match: /(sad|pain|tears|lonely|broken|alone|memory|ghost|shadow|dark|drill|storm|thunder)/i,
+    tag: 'melancholy',
+    match: /(sad|pain|tears|lonely|broken|alone|memory|ghost|shadow|dark|drill|storm|thunder|rain|sorry|goodbye|cry|hurt)/i,
     mood: 'Stormy Melancholy',
-    atmosphere: 'cinematic rainfall reflections, lone wind-blown cloak, brooding dramatic rim light',
+    atmosphere: 'cinematic rainfall reflections, wind-blown cloak, brooding dramatic rim light',
     palette: 'stormy slate blue, cold silver rain, subtle crimson ember accent, charcoal contrast',
-    setting: 'rain-drenched bamboo grove and mist-shrouded stone bridge at blue hour',
   },
 ];
 
@@ -189,6 +372,28 @@ export function inferTrackIdentity(input: TrackIdentityInput): ResolvedTrackIden
   const mood = String(input.geminiMood || input.mood || '').trim() || moodProfile.mood;
   const seed = stableHashInt(`${input.catalog}:${cleanTitle}:${cleanArtist}:${genre}:${mood}`);
 
+  // Select diverse Naruto Shippuden-inspired character matching song mood and avoiding repeats
+  let chosenProfile: NarutoCharacterProfile | undefined;
+  const hintClean = String(input.characterHint || '').trim().toLowerCase();
+  if (hintClean && hintClean !== 'auto') {
+    chosenProfile = NARUTO_CHARACTER_PROFILES.find(
+      (p) => p.name.toLowerCase() === hintClean || p.name.toLowerCase().includes(hintClean)
+    );
+  }
+
+  if (!chosenProfile) {
+    const moodMatches = NARUTO_CHARACTER_PROFILES.filter((p) => p.moodTags.includes(moodProfile.tag));
+    const pool = moodMatches.length > 0 ? moodMatches : [...NARUTO_CHARACTER_PROFILES];
+    const excluded = new Set((input.excludeCharacters || []).map((c) => c.trim().toLowerCase()));
+    const freshPool = pool.filter((p) => !excluded.has(p.name.toLowerCase()));
+    const activePool = freshPool.length > 0 ? freshPool : pool;
+    chosenProfile = activePool[seed % activePool.length];
+  }
+
+  const expression = chosenProfile.expressions[(seed >>> 4) % chosenProfile.expressions.length];
+  const pose = chosenProfile.poses[(seed >>> 7) % chosenProfile.poses.length];
+  const setting = chosenProfile.scenes[(seed >>> 10) % chosenProfile.scenes.length];
+
   return {
     cleanTitle,
     cleanArtist,
@@ -196,37 +401,237 @@ export function inferTrackIdentity(input: TrackIdentityInput): ResolvedTrackIden
     mood,
     atmosphere: input.geminiTheme ? `${moodProfile.atmosphere}, ${input.geminiTheme}` : moodProfile.atmosphere,
     palette: moodProfile.palette,
-    archetype: ARCHETYPE_POOL[seed % ARCHETYPE_POOL.length],
-    pose: POSE_POOL[(seed >>> 3) % POSE_POOL.length],
-    setting: moodProfile.setting,
+    character: chosenProfile.name,
+    characterVisual: chosenProfile.visual,
+    expression,
+    pose,
+    setting,
+    styleLabel: 'Naruto Shippuden-inspired anime',
   };
 }
 
 /**
- * Generates an original ninja-themed anime square cover prompt tuned to song genre & mood.
- * Enforces strict originality (never uses copyrighted Naruto characters or movie stills)
- * and zero embedded typography/text so covers remain crisp in small mobile thumbnails.
+ * Generates a distinct Naruto Shippuden-inspired anime 1:1 square cover prompt tailored
+ * to the song's title, artist, genre, mood, and chosen character.
+ * Avoids copyrighted logos, existing album covers, movie screenshots, text, and watermarks.
  */
 export function buildNinjaAnimeCoverPrompt(
   identity: ResolvedTrackIdentity,
   variationSeed?: string | number
 ): { prompt: string; negativeGuard: string; numericSeed: number } {
-  const seedMaterial = `${identity.cleanTitle}|${identity.cleanArtist}|${identity.genre}|${identity.mood}|${variationSeed ?? 1}`;
+  const seedMaterial = `${identity.character}|${identity.cleanTitle}|${identity.cleanArtist}|${identity.genre}|${identity.mood}|${variationSeed ?? 1}`;
   const numericSeed = (stableHashInt(seedMaterial) % 2147483000) + 1;
 
   const negativeGuard =
-    'completely original character design, not Naruto Uzumaki, not Sasuke, not Kakashi, not any existing copyrighted anime franchise character, no movie screenshots, no official anime promo posters, no text, no letters, no watermark, no signature, no typography';
+    'no copyrighted logos, no franchise title logos, no existing album covers, no copied movie screenshots, no official anime promo posters, no text, no letters, no watermark, no signature, no typography';
 
   const prompt = [
-    `High-craft original modern 2D anime album cover illustration in 1:1 square format inspired by ${identity.genre} song moods (${identity.mood}).`,
-    `Subject: ${identity.archetype}, ${identity.pose}.`,
-    `Environment & Composition: ${identity.setting}, clean focal silhouette designed for crystal-clear mobile thumbnail legibility, expressive shading and painted anime sky.`,
-    `Lighting & Palette: ${identity.atmosphere}; color harmony of ${identity.palette}.`,
-    `Visual Craft: rich cel-shaded linework paired with painterly atmospheric depth, dramatic rim lighting, completely original ninja-themed anime aesthetics.`,
+    `Original Naruto Shippuden-inspired 2D anime album cover illustration in 1:1 square format crafted uniquely for the ${identity.genre} track vibe (${identity.mood}).`,
+    `Character & Direction: ${identity.character} — ${identity.characterVisual}. Expression & emotion: ${identity.expression}.`,
+    `Pose & Composition: ${identity.pose}, distinctive framing and unique facial angle tailored for mobile thumbnail legibility (do not repeat generic front-facing portraits).`,
+    `Scene & Environment: ${identity.setting}, expressive cel-shading and richly painted anime sky.`,
+    `Lighting & Color Harmony: ${identity.atmosphere}; palette of ${identity.palette}.`,
+    `Art Quality: crisp hand-drawn Shippuden-era linework blended with atmospheric painterly depth, dramatic rim lighting, dynamic wind/particle storytelling.`,
     `Strict Constraints: ${negativeGuard}.`,
   ].join(' ');
 
   return { prompt, negativeGuard, numericSeed };
+}
+
+/**
+ * Encodes rich gallery & review metadata inside the existing `ai_artwork_jobs.prompt_summary`
+ * text column so NO new Supabase SQL migration is needed.
+ */
+export function encodeArtworkJobMeta(meta: ArtworkJobMeta): string {
+  return JSON.stringify({
+    v: 2,
+    summary: String(meta.summary || '').slice(0, 180),
+    character: String(meta.character || '').slice(0, 80),
+    style: String(meta.style || 'Naruto Shippuden-inspired anime').slice(0, 80),
+    expression: String(meta.expression || '').slice(0, 140),
+    pose: String(meta.pose || '').slice(0, 180),
+    scene: String(meta.scene || '').slice(0, 180),
+    prompt: String(meta.prompt || '').slice(0, 1400),
+    reviewStatus: meta.reviewStatus,
+    applied: Boolean(meta.applied),
+    appliedAt: meta.appliedAt || null,
+    reviewedAt: meta.reviewedAt || null,
+    reviewNote: meta.reviewNote ? String(meta.reviewNote).slice(0, 240) : null,
+    previousCoverUrl: meta.previousCoverUrl || null,
+    autoApplied: Boolean(meta.autoApplied),
+  });
+}
+
+/**
+ * Safely parses `prompt_summary` whether it holds the v2 JSON metadata envelope
+ * or a legacy plain-text summary (e.g. "Afrobeat · Electric Kinetic Groove").
+ */
+export function parseArtworkJobMeta(
+  rawPromptSummary: string | null | undefined,
+  jobStatus: string,
+  hasGeneratedCover: boolean,
+  fallbackGenre?: string | null,
+  fallbackMood?: string | null
+): ArtworkJobMeta {
+  const raw = String(rawPromptSummary || '').trim();
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.v === 2) {
+        const rs: ArtworkReviewStatus =
+          parsed.reviewStatus === 'pending_review' ||
+          parsed.reviewStatus === 'approved' ||
+          parsed.reviewStatus === 'rejected' ||
+          parsed.reviewStatus === 'applied'
+            ? parsed.reviewStatus
+            : hasGeneratedCover && jobStatus === 'completed'
+            ? 'applied'
+            : 'pending_review';
+        return {
+          v: 2,
+          summary: String(parsed.summary || '').trim(),
+          character: String(parsed.character || '').trim(),
+          style: String(parsed.style || 'Naruto Shippuden-inspired anime').trim(),
+          expression: String(parsed.expression || '').trim(),
+          pose: String(parsed.pose || '').trim(),
+          scene: String(parsed.scene || '').trim(),
+          prompt: String(parsed.prompt || '').trim(),
+          reviewStatus: rs,
+          applied: Boolean(parsed.applied),
+          appliedAt: typeof parsed.appliedAt === 'string' ? parsed.appliedAt : null,
+          reviewedAt: typeof parsed.reviewedAt === 'string' ? parsed.reviewedAt : null,
+          reviewNote: typeof parsed.reviewNote === 'string' ? parsed.reviewNote : null,
+          previousCoverUrl: typeof parsed.previousCoverUrl === 'string' ? parsed.previousCoverUrl : null,
+          autoApplied: Boolean(parsed.autoApplied),
+        };
+      }
+    } catch {
+      // Fall through to legacy summary interpretation
+    }
+  }
+
+  const fallbackSummary =
+    raw || [fallbackGenre, fallbackMood].filter(Boolean).join(' · ') || 'Anime Cover';
+  const legacyApplied = jobStatus === 'completed' && hasGeneratedCover;
+  return {
+    v: 2,
+    summary: fallbackSummary,
+    character: '',
+    style: 'Anime cover',
+    expression: '',
+    pose: '',
+    scene: '',
+    prompt: '',
+    reviewStatus: legacyApplied ? 'applied' : 'pending_review',
+    applied: legacyApplied,
+    appliedAt: null,
+    reviewedAt: null,
+    reviewNote: null,
+    previousCoverUrl: null,
+    autoApplied: legacyApplied,
+  };
+}
+
+/**
+ * Computes accurate daily and lifetime artwork statistics from job rows.
+ * Never counts failed jobs or skipped duplicate jobs as successful generations.
+ */
+export function computeArtworkDailyStats(
+  jobs: ReadonlyArray<{
+    status: string;
+    target_project: string;
+    song_id: string;
+    generated_cover_path?: string | null;
+    generated_cover_url?: string | null;
+    prompt_summary?: string | null;
+    analyzed_genre?: string | null;
+    analyzed_mood?: string | null;
+    completed_at?: string | null;
+  }>,
+  nowMs = Date.now()
+): ArtworkDailyStats {
+  const now = new Date(nowMs);
+  const utcDayPrefix = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    now.getUTCDate()
+  ).padStart(2, '0')}`;
+
+  const seenGeneratedTotal = new Set<string>();
+  const seenGeneratedToday = new Set<string>();
+  let pendingReview = 0;
+  let applied = 0;
+  let failed = 0;
+  let rejected = 0;
+  let pending = 0;
+  let processing = 0;
+  let retryWait = 0;
+
+  for (const job of jobs) {
+    const status = String(job.status || '');
+    if (status === 'pending') {
+      pending += 1;
+      continue;
+    }
+    if (status === 'analyzing' || status === 'generating' || status === 'saving') {
+      processing += 1;
+      continue;
+    }
+    if (status === 'retry_wait') {
+      retryWait += 1;
+      continue;
+    }
+    if (status === 'failed') {
+      failed += 1;
+      continue;
+    }
+    if (status !== 'completed') {
+      continue;
+    }
+
+    const coverUrl = String(job.generated_cover_url || '').trim();
+    const coverPath = String(job.generated_cover_path || '').trim();
+    // Skip no-op completion rows where no new cover was actually generated
+    if (!coverPath || !hasValidRealCoverUrl(coverUrl)) {
+      continue;
+    }
+
+    const dedupeKey = `${job.target_project}:${job.song_id}:${coverPath}`;
+    if (seenGeneratedTotal.has(dedupeKey)) {
+      continue;
+    }
+    seenGeneratedTotal.add(dedupeKey);
+
+    if (job.completed_at && String(job.completed_at).startsWith(utcDayPrefix)) {
+      seenGeneratedToday.add(dedupeKey);
+    }
+
+    const meta = parseArtworkJobMeta(
+      job.prompt_summary,
+      status,
+      true,
+      job.analyzed_genre,
+      job.analyzed_mood
+    );
+
+    if (meta.reviewStatus === 'rejected') {
+      rejected += 1;
+    } else if (meta.applied || meta.reviewStatus === 'applied' || meta.reviewStatus === 'approved') {
+      applied += 1;
+    } else {
+      pendingReview += 1;
+    }
+  }
+
+  return {
+    generatedToday: seenGeneratedToday.size,
+    pendingReview,
+    applied,
+    failed,
+    totalGenerated: seenGeneratedTotal.size,
+    rejected,
+    pending,
+    processing,
+    retryWait,
+  };
 }
 
 export interface CloudflareRateLimitInfo {
@@ -351,7 +756,7 @@ export type ValidImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
 
 /**
  * Validates raw binary image bytes via magic header inspection (PNG, JPEG, or WebP)
- * and safe size boundaries (1 KB .. 6 MB) before writing to Supabase Storage.
+ * and safe size boundaries (512 bytes .. 6 MB) before writing to Supabase Storage.
  */
 export function validateGeneratedImageBytes(bytes: Uint8Array): {
   ok: true;

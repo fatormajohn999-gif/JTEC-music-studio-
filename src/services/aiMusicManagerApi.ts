@@ -11,6 +11,21 @@ import { CloudCategoryKey } from './supabase';
 import { invokeMusicAdminEdge, MusicAdminApiOptions, MusicAdminError } from './musicAdminApi';
 import { MusicBrainzCandidate } from './musicBrainz';
 import { isManagedCatalogProject, ManagedCatalogTarget } from './musicAdminCore';
+import type {
+  ArtworkDailyStats,
+  ArtworkJobMeta,
+  ArtworkNotification,
+  ArtworkNotificationType,
+  ArtworkReviewStatus,
+} from './artworkPipelineCore';
+
+export type {
+  ArtworkDailyStats,
+  ArtworkJobMeta,
+  ArtworkNotification,
+  ArtworkNotificationType,
+  ArtworkReviewStatus,
+};
 
 export interface GeminiKeyStatus {
   configured: boolean;
@@ -95,6 +110,7 @@ export interface AiArtworkJob {
   started_at: string | null;
   updated_at: string;
   completed_at: string | null;
+  meta?: ArtworkJobMeta;
 }
 
 export interface ArtworkQueueStatusResponse {
@@ -118,6 +134,28 @@ export interface ArtworkQueueStatusResponse {
   };
   jobs: AiArtworkJob[];
   totalJobs: number;
+  dailyStats?: ArtworkDailyStats;
+  unreadNotifications?: number;
+  notifications?: ArtworkNotification[];
+}
+
+export interface ArtworkGalleryResponse {
+  ok: true;
+  items: AiArtworkJob[];
+  totalItems: number;
+  dailyStats: ArtworkDailyStats;
+  unreadNotifications: number;
+  notifications: ArtworkNotification[];
+}
+
+export interface ArtworkReviewResponse {
+  ok: true;
+  job: AiArtworkJob;
+  decision: 'approve' | 'reject';
+  applied: boolean;
+  dailyStats?: ArtworkDailyStats;
+  unreadNotifications?: number;
+  notifications?: ArtworkNotification[];
 }
 
 export interface ScanMissingCoversResponse {
@@ -144,6 +182,7 @@ export interface ProcessArtworkQueueResponse {
   failed: number;
   throttled: boolean;
   blockedUntil: string | null;
+  busy?: boolean;
   reason?: string;
 }
 
@@ -392,7 +431,12 @@ export async function retryFailedArtworkJobs(
 
 export async function enqueueSongArtworkJob(
   adminClient: SupabaseClient | null,
-  params: { targetProject: ManagedCatalogTarget; songId: string; forceRegenerate?: boolean },
+  params: {
+    targetProject: ManagedCatalogTarget;
+    songId: string;
+    forceRegenerate?: boolean;
+    characterHint?: string;
+  },
   options: MusicAdminApiOptions = {}
 ): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: AiArtworkJob | null }> {
   if (!isManagedCatalogProject(params.targetProject)) {
@@ -401,6 +445,9 @@ export async function enqueueSongArtworkJob(
       `Invalid target catalog "${String(params.targetProject)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
     );
   }
+  const cleanHint = params.characterHint && params.characterHint !== 'auto'
+    ? String(params.characterHint).trim()
+    : undefined;
   return invokeMusicAdminEdge(
     adminClient,
     {
@@ -408,6 +455,92 @@ export async function enqueueSongArtworkJob(
       targetProject: params.targetProject,
       songId: params.songId,
       forceRegenerate: Boolean(params.forceRegenerate),
+      ...(cleanHint ? { characterHint: cleanHint } : {}),
+    },
+    options
+  );
+}
+
+export async function getArtworkGallery(
+  adminClient: SupabaseClient | null,
+  params: {
+    limit?: number;
+    offset?: number;
+    reviewFilter?: ArtworkReviewStatus | 'all';
+    catalogFilter?: ManagedCatalogTarget | 'all';
+  } = {},
+  options: MusicAdminApiOptions = {}
+): Promise<ArtworkGalleryResponse> {
+  let verifiedCatalog: ManagedCatalogTarget | undefined;
+  if (params.catalogFilter && params.catalogFilter !== 'all') {
+    if (!isManagedCatalogProject(params.catalogFilter)) {
+      throw new MusicAdminError(
+        'invalid_project',
+        `Invalid catalog filter "${String(params.catalogFilter)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
+      );
+    }
+    verifiedCatalog = params.catalogFilter;
+  }
+
+  return invokeMusicAdminEdge<ArtworkGalleryResponse>(
+    adminClient,
+    {
+      action: 'artwork-gallery',
+      limit: params.limit ?? 30,
+      offset: params.offset ?? 0,
+      reviewFilter: params.reviewFilter && params.reviewFilter !== 'all' ? params.reviewFilter : undefined,
+      catalogFilter: verifiedCatalog,
+    },
+    options
+  );
+}
+
+export async function reviewArtworkJob(
+  adminClient: SupabaseClient | null,
+  params: {
+    jobId: string;
+    decision: 'approve' | 'reject';
+    note?: string;
+  },
+  options: MusicAdminApiOptions = {}
+): Promise<ArtworkReviewResponse> {
+  const cleanJobId = String(params.jobId || '').trim();
+  if (!cleanJobId) {
+    throw new MusicAdminError('request_failed', 'Missing artwork job ID for review.');
+  }
+  const res = await invokeMusicAdminEdge<any>(
+    adminClient,
+    {
+      action: 'artwork-review',
+      jobId: cleanJobId,
+      decision: params.decision,
+      note: params.note ? String(params.note).trim().slice(0, 240) : undefined,
+    },
+    options
+  );
+  const job: AiArtworkJob = res.job || res.item;
+  return {
+    ok: true,
+    job,
+    decision: params.decision,
+    applied: Boolean(job?.meta?.applied ?? (params.decision === 'approve')),
+    dailyStats: res.dailyStats,
+    unreadNotifications: res.unreadNotifications,
+    notifications: res.notifications,
+  };
+}
+
+export async function markArtworkNotificationsRead(
+  adminClient: SupabaseClient | null,
+  params: { notificationId?: string; markAll?: boolean } = {},
+  options: MusicAdminApiOptions = {}
+): Promise<{ ok: true; unreadNotifications: number; notifications: ArtworkNotification[] }> {
+  return invokeMusicAdminEdge(
+    adminClient,
+    {
+      action: 'artwork-notifications-mark-read',
+      notificationId: params.notificationId || undefined,
+      markAll: Boolean(params.markAll),
     },
     options
   );
