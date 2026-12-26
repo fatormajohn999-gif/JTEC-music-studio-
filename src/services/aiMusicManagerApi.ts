@@ -19,6 +19,11 @@ import type {
   ArtworkNotification,
   ArtworkNotificationType,
   ArtworkReviewStatus,
+  ArtworkScenarioType,
+  CharacterResearchRecord,
+  CharacterResearchSource,
+  CharacterResearchStatus,
+  CharacterResearchTrustTier,
 } from './artworkPipelineCore';
 
 export type {
@@ -29,6 +34,11 @@ export type {
   ArtworkNotification,
   ArtworkNotificationType,
   ArtworkReviewStatus,
+  ArtworkScenarioType,
+  CharacterResearchRecord,
+  CharacterResearchSource,
+  CharacterResearchStatus,
+  CharacterResearchTrustTier,
 };
 
 export interface GeminiKeyStatus {
@@ -189,6 +199,8 @@ export interface ProcessArtworkQueueJobSummary {
   review_status: ArtworkReviewStatus | null;
   applied: boolean;
   staged_for_review: boolean;
+  research_status?: CharacterResearchStatus | null;
+  character?: string | null;
 }
 
 export interface ProcessArtworkQueueResponse {
@@ -203,6 +215,9 @@ export interface ProcessArtworkQueueResponse {
   reason?: string;
   lastError?: string | null;
   lastJob?: ProcessArtworkQueueJobSummary | null;
+  remainingPending?: number;
+  remainingDueRetryWait?: number;
+  hasMoreWork?: boolean;
 }
 
 export interface AiMetadataSuggestion {
@@ -651,6 +666,46 @@ export async function reviewArtworkJob(
   };
 }
 
+export async function reuseExistingArtworkForSong(
+  adminClient: SupabaseClient | null,
+  params: {
+    sourceJobId: string;
+    targetProject: ManagedCatalogTarget;
+    songId: string;
+    note?: string;
+  },
+  options: MusicAdminApiOptions = {}
+): Promise<{
+  ok: true;
+  coverUrl: string;
+  item: AiArtworkJob | null;
+  unreadNotifications?: number;
+  notifications?: ArtworkNotification[];
+}> {
+  if (!isManagedCatalogProject(params.targetProject)) {
+    throw new MusicAdminError(
+      'invalid_project',
+      `Invalid target catalog "${String(params.targetProject)}".`
+    );
+  }
+  const sourceJobId = String(params.sourceJobId || '').trim();
+  const songId = String(params.songId || '').trim();
+  if (!sourceJobId || !songId) {
+    throw new MusicAdminError('request_failed', 'Source artwork job ID and target song ID are required.');
+  }
+  return invokeMusicAdminEdge(
+    adminClient,
+    {
+      action: 'artwork-reuse-existing',
+      sourceJobId,
+      targetProject: params.targetProject,
+      songId,
+      note: params.note ? String(params.note).trim().slice(0, 240) : undefined,
+    },
+    options
+  );
+}
+
 export async function markArtworkNotificationsRead(
   adminClient: SupabaseClient | null,
   params: { notificationId?: string; markAll?: boolean } = {},
@@ -809,4 +864,38 @@ export async function suggestSongMetadataWithAi(
   );
 
   return { model: res.model, suggestion: res.suggestion };
+}
+
+export async function researchArtworkCharacter(
+  adminClient: SupabaseClient | null,
+  params: { character: string; forceRefresh?: boolean },
+  options: MusicAdminApiOptions = {}
+): Promise<{
+  ok: true;
+  research: CharacterResearchRecord;
+  visualDescription: string;
+}> {
+  return invokeMusicAdminEdge(
+    adminClient,
+    {
+      action: 'research-artwork-character',
+      character: params.character,
+      forceRefresh: Boolean(params.forceRefresh),
+    },
+    options
+  );
+}
+
+export async function getArtworkResearchCache(
+  adminClient: SupabaseClient | null,
+  options: MusicAdminApiOptions = {}
+): Promise<{
+  ok: true;
+  entries: CharacterResearchRecord[];
+}> {
+  return invokeMusicAdminEdge(
+    adminClient,
+    { action: 'artwork-research-cache' },
+    options
+  );
 }

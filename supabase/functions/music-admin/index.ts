@@ -1154,6 +1154,49 @@ type ArtworkMoodTag =
 
 type ArtworkAnalysisSource = 'metadata' | 'metadata_plus_audio_sample';
 
+type CharacterResearchStatus =
+  | 'idle'
+  | 'RESEARCHING'
+  | 'CHARACTER_VERIFIED'
+  | 'GENERATING'
+  | 'UPLOADING'
+  | 'COMPLETED'
+  | 'RESEARCH_FAILED'
+  | 'GENERATION_FAILED'
+  | 'UPLOAD_FAILED';
+
+type CharacterResearchTrustTier = 'official' | 'database' | 'encyclopedia';
+
+interface CharacterResearchSource {
+  title: string;
+  url: string;
+  domain: string;
+  trustTier: CharacterResearchTrustTier;
+}
+
+interface CharacterResearchRecord {
+  character: string;
+  verified: boolean;
+  faceStructure: string;
+  hairstyleAndColor: string;
+  eyes: string;
+  clothingAndAccessories: string;
+  distinctiveMarkings: string;
+  specificDetails: string;
+  visualSummary: string;
+  sources: CharacterResearchSource[];
+  researchMethod: 'gemini_google_search' | 'reference_web_lookup';
+  researchedAt: string;
+  cached?: boolean;
+}
+
+type ArtworkScenarioType =
+  | 'action'
+  | 'emotional'
+  | 'peaceful'
+  | 'dramatic'
+  | 'interaction';
+
 interface ArtworkJobMeta {
   v: 2;
   summary: string;
@@ -1172,6 +1215,23 @@ interface ArtworkJobMeta {
   autoApplied: boolean;
   analysisSource?: ArtworkAnalysisSource;
   analysisSummary?: string | null;
+  researchStatus?: CharacterResearchStatus;
+  researchVerified?: boolean;
+  researchSummary?: string | null;
+  researchSources?: CharacterResearchSource[];
+  researchMethod?: 'gemini_google_search' | 'reference_web_lookup' | null;
+  researchCached?: boolean;
+  researchedAt?: string | null;
+  researchError?: string | null;
+  scenarioType?: ArtworkScenarioType;
+  lighting?: string;
+  composition?: string;
+  cameraAngle?: string;
+  generationSeed?: number;
+  promptSignature?: string;
+  imageHash?: string;
+  bodySignature?: string;
+  reusedFromJobId?: string | null;
 }
 
 interface ArtworkNotificationItem {
@@ -1191,142 +1251,841 @@ interface ArtworkNotificationItem {
 interface NarutoCharacterProfile {
   name: string;
   visual: string;
+  signatureProps: string;
   moodTags: ArtworkMoodTag[];
   expressions: string[];
   poses: string[];
   scenes: string[];
+  cameraAngles: string[];
 }
 
 const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Naruto Uzumaki',
-    visual: 'spiky golden-blond shinobi youth in black and orange high-collar ninja jacket with blue headband and glowing warm amber aura',
+    visual: 'Naruto Uzumaki (teenage Shippuden shinobi, age 16–17), bright golden-yellow spiky hair jutting in sharp tufts, vivid cerulean-blue eyes, three distinct black whisker marks across each tanned cheek, navy-blue metal Konoha leaf forehead protector headband tied around his forehead with trailing cloth ribbons, orange-and-black high-collar Shippuden tracksuit jacket with black shoulders and red Uzumaki spiral emblem on the back, matching orange shinobi pants, white calf bandages, dark blue open-toe shinobi sandals',
+    signatureProps: 'swirling bright sky-blue Rasengan chakra sphere in his palm or fluttering wind currents',
     moodTags: ['energetic', 'inspirational', 'peaceful'],
-    expressions: ['determined fiery grin', 'warm hopeful smile looking toward the sunrise', 'focused resolute eyes glowing with resolve'],
-    poses: ['dynamic mid-air lunge trailing golden wind swirls', 'confident standing portrait atop ancient cliff monument', 'relaxed back-turned glance over shoulder as wind lifts cloak'],
-    scenes: ['sun-drenched hidden leaf village rooftops at golden hour', 'misty mountain ridge overlooking glowing sea of clouds', 'shimmering waterfall valley lit by warm dusk rays'],
+    expressions: [
+      'determined fierce grin filled with unwavering willpower',
+      'warm hopeful smile looking out toward the golden horizon',
+      'focused resolute eyes shining with fierce inner strength',
+      'quiet bittersweet reflection softened by evening rain on his cheek',
+      'playful celebratory laugh beside glowing festival warmth',
+      'serene calm gaze resting silently beneath drifting clouds',
+    ],
+    poses: [
+      'standing heroically at the cliff edge with jacket fluttering in the wind and arms relaxed at his sides',
+      'leaping forward dynamically through sunlit sky with one palm cradling a swirling blue chakra sphere',
+      'glancing back over his shoulder in three-quarter view as breeze lifts his golden hair and headband tails',
+      'seated thoughtfully on a weathered wooden swing beside a glowing twilight tree',
+      'walking through warm bustling lantern light holding a steaming ramen bowl with relaxed stride',
+      'kneeling briefly atop a mist-wrapped stone monument with one hand resting on his knee and eyes scanning the horizon',
+    ],
+    scenes: [
+      'high rocky mountain ridge overlooking the sprawling Hidden Leaf Village rooftops, wooden watchtowers, and Hokage stone faces at golden sunrise',
+      'sweeping Konoha canyon path beside towering ancient cedar trees and drifting morning clouds',
+      'dramatic Valley of the End waterfall gorge drenched in warm sunset rays and rising mist',
+      'quiet rain-speckled wooden village bridge glowing softly with amber lantern reflections across dark ripples',
+      'warm evening Hidden Leaf Ichiraku street corner lined with drifting paper lanterns and friendly background silhouettes',
+      'sunlit mossy forest clearing dappled with floating golden pollen beside a mirror-still alpine lake',
+    ],
+    cameraAngles: [
+      'wide cinematic low-angle establishing shot with expansive sky',
+      'dynamic three-quarter action framing with motion wind streaks',
+      'heroic medium-wide film shot with layered foreground leaves and distant village depth',
+      'intimate over-the-shoulder sunset medium shot with soft lantern foreground bokeh',
+      'reflective symmetrical lakeside wide composition capturing crystal water reflections',
+      'dramatic high-angle crane shot sweeping down over storm-lit canyon cliffs',
+    ],
   },
   {
     name: 'Sasuke Uchiha',
-    visual: 'dark-haired lone shinobi swordsman in crisp indigo-and-white open collar cloak with purple rope belt and sleek katana hilt',
+    visual: 'Sasuke Uchiha (teenage Shippuden shinobi, age 16–17), jet-black raven spiky hair flaring backward in sharp duck-tail points with long straight bangs framing his pale sharp face, intense dark onyx or glowing crimson three-tomoe Sharingan eyes, crisp white short-sleeve kimono-style open-chest shirt exposing collarbone, dark navy hakama sash cloth over black trousers, thick braided purple rope belt tied around his waist, dark blue wrist forearm guards, black sandals',
+    signatureProps: 'straight-bladed black-hilted Kusanagi katana and crackling blue-white lightning arcs (Chidori)',
     moodTags: ['dark', 'sad', 'energetic'],
-    expressions: ['stoic intense side-glance', 'brooding reflective gaze through falling rain', 'sharp fearless focus framed by crackling blue sparks'],
-    poses: ['calm crouch on rain-slicked torii beam gripping katana', 'three-quarter silhouette walking through misty corridor', 'dramatic close portrait lit by electric cobalt rim light'],
-    scenes: ['stormy midnight stone bridge crackling with distant lightning', 'ancient moonlit shrine courtyard drifting with ash and embers', 'dark rain-soaked bamboo avenue reflecting blue moonlight'],
-  },
-  {
-    name: 'Itachi Uchiha',
-    visual: 'serene raven-haired shinobi wanderer in flowing obsidian cloak lined with faint crimson cloud motifs, calm piercing gaze and low tied ponytail',
-    moodTags: ['sad', 'dark', 'peaceful'],
-    expressions: ['bittersweet tranquil gaze', 'quiet contemplative half-profile', 'solemn compassionate eyes shadowed by moonlight'],
-    poses: ['still silhouette perched atop wooden power pole beneath full moon', 'gentle side-profile standing calmly as black feathers swirl around cloak', 'atmospheric medium portrait turning slightly into drifting mist'],
-    scenes: ['giant luminous crimson-tinted full moon over quiet tile rooftops', 'twilight cedar forest filled with drifting obsidian crows and embers', 'rain-softened lantern pathway leading into indigo fog'],
-  },
-  {
-    name: 'Kakashi Hatake',
-    visual: 'silver-haired laid-back shinobi mentor wearing dark green tactical vest, tilted metal headband, and fabric lower-face mask',
-    moodTags: ['romantic', 'peaceful', 'sad'],
-    expressions: ['relaxed crinkled-eye smile', 'quiet thoughtful glance at the horizon', 'sharp vigilant gaze through swirling mist'],
-    poses: ['casual lean against weathered stone rail holding a small pocketbook', 'balanced standing stance on mossy cedar branch', 'intimate portrait framed by warm twilight lantern bokeh'],
-    scenes: ['quiet cherry-blossom cliff overlooking misty pine valley', 'foggy stone memorial clearing under soft dawn rays', 'dusk rooftop balcony illuminated by warm paper lanterns'],
-  },
-  {
-    name: 'Minato Namikaze',
-    visual: 'bright-haired swift shinobi hero in billowing white flame-hemmed haori cloak over blue tactical gear, carrying a gleaming three-pronged kunai',
-    moodTags: ['inspirational', 'romantic', 'energetic'],
-    expressions: ['gentle confident smile', 'calm protective gaze in warm breeze', 'fierce lightning-fast focus'],
-    poses: ['heroic mid-stride stance with flowing white cloak billowing wide', 'graceful rooftop landing trailing golden spark ribbons', 'warm side-profile gazing across sunset valley'],
-    scenes: ['amber sunset canyon streaked with golden wind flashes', 'high cliff overlooking glowing village lanterns at twilight', 'bright storm-breaking sky filled with radiant gold rays'],
-  },
-  {
-    name: 'Hinata Hyuga',
-    visual: 'graceful indigo-haired kunoichi with gentle pale lavender eyes, wearing a lavender-and-cream hooded ninja jacket and flowing dark hair',
-    moodTags: ['romantic', 'peaceful', 'inspirational'],
-    expressions: ['tender shy smile beneath drifting blossoms', 'serene hopeful gaze illuminated by moonlight', 'quiet determined resolve with soft aura'],
-    poses: ['delicate portrait catching glowing cherry blossom petals in open hands', 'graceful martial stance surrounded by soft pale-blue wind rings', 'peaceful side-profile sitting beside reflective mirror lake'],
-    scenes: ['moonlit sakura garden shimmering with floating lanterns', 'tranquil wooden veranda beside still indigo water at dusk', 'dreamy twilight meadow glowing with gentle fireflies'],
-  },
-  {
-    name: 'Gaara',
-    visual: 'auburn-haired desert shinobi guardian in deep crimson cloak carrying a carved sandstone gourd across his back, intense sea-green eyes',
-    moodTags: ['sad', 'peaceful', 'dark'],
-    expressions: ['quiet solitary calm', 'fierce unwavering determination', 'soft reflective look toward open night sky'],
-    poses: ['regal silhouette standing atop swirling golden sand dunes', 'medium portrait framed by drifting desert dust catching sunset light', 'calm crossed-arm stance watching crescent moon rise'],
-    scenes: ['vast wind-sculpted desert canyon under violet starry sky', 'amber sandstorm citadel bathed in warm sunset glow', 'high sandstone parapet overlooking illuminated oasis town'],
-  },
-  {
-    name: 'Jiraiya',
-    visual: 'boisterous wild white-haired sage shinobi with twin crimson cheek markings, red sleeveless haori coat, and large rolled parchment scroll on his back',
-    moodTags: ['inspirational', 'peaceful', 'romantic'],
-    expressions: ['hearty charismatic grin', 'wise nostalgic gaze toward sunset', 'spirited playful confidence'],
-    poses: ['relaxed seat on lantern-lit wooden ledge writing in a scroll', 'dynamic sage stance framed by billowing white hair and mist', 'heroic back silhouette gazing over misty mountain peaks'],
-    scenes: ['steaming bamboo hot-spring village glowing with amber dusk', 'ancient mossy mountain temple shrouded in golden clouds', 'sunset highway bridge bordered by fluttering crimson banners'],
-  },
-  {
-    name: 'Pain (Nagato)',
-    visual: 'copper-haired austere shinobi leader with subtle metallic studs, dark high-collared obsidian cloak drifting in relentless silver rain, glowing ringed eyes',
-    moodTags: ['dark', 'sad'],
-    expressions: ['stoic solemn stillness', 'piercing dramatic intensity', 'distant sorrowful calm'],
-    poses: ['levitating silhouette against stormy towering skyline', 'three-quarter rain-soaked portrait looking downward from high ledge', 'dramatic wide shot overlooking industrial mist towers'],
-    scenes: ['rain-drenched steel-and-stone futurist pagoda skyline at midnight', 'towering storm clouds pierced by cold slate lightning rays', 'elevated gargoyle ledge reflecting neon twilight mist'],
-  },
-  {
-    name: 'Shikamaru Nara',
-    visual: 'laid-back pineapple-ponytail shinobi strategist in dark olive tactical vest, resting quietly with sharp intelligent eyes',
-    moodTags: ['peaceful', 'romantic'],
-    expressions: ['calm half-smiling smirk', 'thoughtful relaxed gaze at drifting clouds', 'composed tactical concentration'],
-    poses: ['leaning comfortably on grassy hillside watching twilight sky', 'seated cross-legged beside glowing lanterns and wooden board game', 'quiet rooftop silhouette bathed in afternoon breeze'],
-    scenes: ['sweeping green hilltop overlooking sunset clouds and village lights', 'cozy twilight courtyard framed by hanging warm lanterns', 'autumn forest clearing carpeted in crimson maple leaves'],
-  },
-  {
-    name: 'Tsunade',
-    visual: 'commanding blonde kunoichi leader in sage-green haori jacket over crisp cream wrap, warm amber eyes and small violet diamond forehead mark',
-    moodTags: ['romantic', 'inspirational', 'energetic'],
-    expressions: ['warm fearless smile', 'composed regal determination', 'reflective evening calm'],
-    poses: ['confident balcony portrait overlooking glowing village at dusk', 'graceful standing stance with silk haori catching evening breeze', 'dynamic sunlit close-up with radiant gold highlights'],
-    scenes: ['high wooden terrace overlooking warm lantern-lit skyline', 'golden hour blossom courtyard with drifting petals', 'majestic mountain pagoda balcony under starry dusk sky'],
+    expressions: [
+      'stoic cold side-glance filled with quiet intensity',
+      'brooding emotional gaze softened by falling rain on his pale cheeks',
+      'sharp fearless battle focus lit by crackling electric blue sparks',
+    ],
+    poses: [
+      'poised crouch atop a wet wooden shrine torii beam gripping his straight katana hilt',
+      'solitary three-quarter stance walking slowly through drifting rain and mist with cloak fluttering',
+      'dramatic battle-ready lunge trailing crisp electric lightning bolts across his forearm',
+    ],
+    scenes: [
+      'storm-swept midnight stone bridge over dark roaring water illuminated by distant cobalt lightning',
+      'abandoned moonlit Uchiha stone shrine courtyard drifting with faint embers and silver fog',
+      'rain-soaked ancient bamboo forest path glowing with cold sapphire moonlight reflections',
+    ],
+    cameraAngles: [
+      'cinematic Dutch-angle medium-wide shot with dramatic rim lighting',
+      'moody wide establishing frame emphasizing solitude and towering dark architecture',
+      'intense over-the-shoulder profile with foreground rain streaks and shallow depth of field',
+    ],
   },
   {
     name: 'Sakura Haruno',
-    visual: 'rose-pink-haired kunoichi warrior in crimson sleeveless tunic and white gloves, bright emerald eyes glowing with vitality and warmth',
+    visual: 'Sakura Haruno (teenage Shippuden kunoichi, age 16–17), distinctive pastel bubblegum-pink chin-length bob hair with parted bangs curving softly around her face, vivid emerald-green eyes, slim athletic build, red cloth headband resting cleanly across her hair crown with metal Konoha leaf plate in front, crimson sleeveless qipao-inspired fitted tunic with white circular crest on the back over dark charcoal compression shorts, black elbow protectors, short black fingerless combat gloves, dark blue shinobi boots',
+    signatureProps: 'delicate glowing emerald-green medical chakra mist around her palms or swirling pink sakura petals',
     moodTags: ['romantic', 'inspirational', 'energetic'],
-    expressions: ['radiant confident smile', 'gentle emotional twilight glance', 'determined fierce focus'],
-    poses: ['expressive portrait framed by swirling pink cherry blossoms', 'kinetic balanced landing trailing glowing jade light', 'quiet side-profile holding warm glowing lantern at dusk'],
-    scenes: ['blooming spring avenue bathed in rose-gold sunset light', 'misty stone garden reflecting sakura canopies in water', 'vibrant evening festival bridge glowing with soft coral lanterns'],
+    expressions: [
+      'radiant confident smile warmed by afternoon sunlight',
+      'tender emotional twilight glance catching drifting pink petals',
+      'fierce unwavering battle resolve with glowing green eyes',
+    ],
+    poses: [
+      'graceful three-quarter standing frame beneath falling cherry blossom petals with one hand gently raised',
+      'powerful dynamic mid-air descent gathering crisp green chakra glow around her gloved fist',
+      'serene side-profile resting by a wooden bridge railing gazing at sunset reflections',
+    ],
+    scenes: [
+      'blooming Hidden Leaf spring avenue framed by traditional timber houses and sweeping sakura canopies at rose-gold sunset',
+      'tranquil mossy stone temple garden reflecting swirling pink blossoms across clear pond water',
+      'warm twilight festival bridge lined with glowing coral paper lanterns above a calm river',
+    ],
+    cameraAngles: [
+      'soft cinematic medium-wide film shot with foreground bokeh cherry blossom petals',
+      'dynamic low-angle action shot capturing wind-swept hair and tunic movement',
+      'poetic side-angle widescreen-style square composition with golden backlighting',
+    ],
   },
   {
-    name: 'Killer Bee',
-    visual: 'energetic braided-hair shinobi rapper wearing tinted round shades, crisp white scarf, and shoulder blades slung across his back',
-    moodTags: ['energetic', 'inspirational'],
-    expressions: ['joyful hyped grin', 'bold rhythmic swagger', 'cool relaxed vibe nodding to the beat'],
-    poses: ['dynamic rhythmic stance with flowing scarf and ink-wave trails', 'bold low-angle portrait framed by neon sound-wave brushstrokes', 'vibrant mid-stride pose clutching scrolled lyric notebook'],
-    scenes: ['electrifying cloud-peak canyon glowing with tangerine sunset and cyan lightning', 'vibrant rain-slicked pagoda street bursting with warm festival neon', 'dramatic misty mountain amphitheater swept by golden sound ripples'],
+    name: 'Kakashi Hatake',
+    visual: 'Kakashi Hatake (adult Shippuden elite jonin, age 29–30), gravity-defying spiky silver-white hair swept sharply upward and sideways, dark blue fabric face mask covering his entire lower face from nose bridge to chin, dark blue metal Konoha leaf headband worn tilted down over his left eye, calm sharp dark right eye, thin vertical scar across left brow when visible, dark green padded Konoha flak vest with chest scrolls over navy long-sleeve shinobi bodysuit, fingerless metal-plated gloves, leg weapon pouch',
+    signatureProps: 'small worn orange pocket novel tucked in one hand or subtle pale silver-blue lightning sparks',
+    moodTags: ['romantic', 'peaceful', 'sad'],
+    expressions: [
+      'relaxed warm crinkled-eye smile behind his dark face mask',
+      'quiet contemplative gaze watching drifting leaves fall',
+      'calm vigilant jonin focus peering through swirling mist',
+    ],
+    poses: [
+      'standing casually with one hand in pocket beside a weathered wooden railing beneath falling autumn leaves',
+      'leaning relaxed against a mossy stone pillar reading a small orange pocketbook while breeze ruffles his hair',
+      'composed three-quarter stance poised on a thick tree branch overlooking misty forest rooftops',
+    ],
+    scenes: [
+      'golden-amber autumn Konoha forest pathway carpeted with swirling crimson and orange maple leaves',
+      'quiet misty stone memorial clearing beneath towering cedar trees under soft silver dawn rays',
+      'warm dusk wooden rooftop balcony overlooking glowing paper lanterns across the Hidden Leaf Village',
+    ],
+    cameraAngles: [
+      'cinematic eye-level medium-wide shot with foreground falling maple leaves',
+      'atmospheric wide establishing frame framed by leaning tree trunks and warm shafts of sunlight',
+      'intimate film-still side profile with soft warm lantern bokeh',
+    ],
   },
   {
-    name: 'Rock Lee',
-    visual: 'earnest bowl-cut martial artist shinobi in emerald training jumpsuit, crisp white ankle wraps, bushy brows, and fiery orange scarf',
-    moodTags: ['inspirational', 'energetic'],
-    expressions: ['passionate unstoppable grin', 'focused intense martial determination', 'warm earnest smile under bright sky'],
-    poses: ['explosive high-kick silhouette bursting with wind pressure rings', 'disciplined warm-up stance atop dawn training ground', 'dynamic forward sprint kicking up glowing leaf swirls'],
-    scenes: ['radiant sunrise clearing ringed by towering ancient cedars', 'dusty golden-hour mountain path drifting with autumn leaves', 'misty waterfall training basin sparkling with morning spray'],
+    name: 'Itachi Uchiha',
+    visual: 'Itachi Uchiha (adult Shippuden rogue shinobi, age 21), long sleek jet-black hair tied back in a low loose ponytail with two distinctive center-parted strands framing his pale face and jawline, unmistakably deep diagonal tear-trough stress lines running downward from the inner corners under both eyes, piercing crimson-red three-tomoe Sharingan eyes, black high-collar Akatsuki cloak lined inside with deep scarlet fabric and bold flat red cloud patterns edged in white, Konoha metal headband with a deep horizontal scratch slashed across the leaf emblem, dark slate shinobi sandals',
+    signatureProps: 'swirling obsidian black crows scattering feathers into the stormy air',
+    moodTags: ['sad', 'dark', 'peaceful'],
+    expressions: [
+      'quiet sorrowful compassionate gaze softened beneath falling rain',
+      'calm unreadable half-profile shadowed by cool moonlight',
+      'solemn intense crimson-eyed focus peering straight through silver raindrops',
+    ],
+    poses: [
+      'standing motionless beneath heavy pouring rain with high-collared cloak gently billowing and crows lifting from behind him',
+      'still perched silhouette atop a wet wooden utility pole against a luminous giant full moon',
+      'three-quarter side turn walking slowly down a misty lantern lane as black feathers drift across the frame',
+    ],
+    scenes: [
+      'rain-drenched traditional Japanese tile rooftops under heavy slate storm clouds with glistening puddles and silver rain streaks',
+      'ancient twilight cedar forest filled with drifting obsidian crows beneath an enormous pale crimson-tinted full moon',
+      'quiet misty village lane at midnight reflecting faint warm lantern glows across dark wet flagstones',
+    ],
+    cameraAngles: [
+      'dramatic cinematic medium-close film shot emphasizing his tear-trough facial lines and glowing crimson Sharingan in rain',
+      'breathtaking wide moonlit silhouette framing against massive luminous moon',
+      'atmospheric low-angle shot with drifting crow feathers sweeping past the foreground',
+    ],
   },
   {
-    name: 'Obito Uchiha',
-    visual: 'masked enigmatic shinobi wanderer holding cracked ceramic half-mask beside dark spiky hair and billowing navy cloak',
-    moodTags: ['sad', 'dark', 'romantic'],
-    expressions: ['haunted bittersweet gaze', 'quiet reflective solitude', 'intense brooding resolve'],
-    poses: ['dramatic twilight silhouette standing in swirling dark petals', 'three-quarter profile glancing back toward distant sunset horizon', 'contemplative portrait amid drifting embers and blue rain'],
-    scenes: ['shattered dusk cliff overlooking glowing crimson twilight clouds', 'quiet rain-swept stone path fading into deep violet mist', 'dramatic canyon bathed in split sunset gold and midnight blue'],
+    name: 'Minato Namikaze',
+    visual: 'Minato Namikaze (adult Fourth Hokage, age 24), bright golden-yellow spiky hair with two long straight cheek-length side bangs framing his youthful sharp jawline, clear piercing cerulean-blue eyes, calm heroic build, iconic billowing long white Fourth Hokage haori cloak featuring bold jagged crimson flame tips sweeping along the hem and vertical black calligraphy accents down the back, worn over standard dark green Konoha flak vest and crisp navy shinobi long-sleeve uniform, navy metal leaf forehead protector',
+    signatureProps: 'gleaming custom three-pronged Flying Raijin steel kunai gripped in one hand and golden lightning flash streaks',
+    moodTags: ['inspirational', 'romantic', 'energetic'],
+    expressions: [
+      'fierce focused determination mid-battle with sharp blue eyes',
+      'warm gentle reassuring smile under golden sunset breeze',
+      'calm heroic readiness scanning the sweeping battlefield',
+    ],
+    poses: [
+      'dynamic heroic battlefield entrance gripping his three-pronged kunai as his long white flame-hemmed haori billows dramatically behind him',
+      'swift mid-air flash-step landing across jagged battlefield rock trailing crisp golden lightning arcs',
+      'composed noble three-quarter stance standing on a high rocky bluff overlooking distant glowing Konoha lanterns',
+    ],
+    scenes: [
+      'dramatic rocky shinobi battlefield ridge swept with rising dust, drifting smoke plumes, glowing amber embers, and golden lightning flashes breaking through storm clouds',
+      'high timber-and-stone cliff overlooking the illuminated Hidden Leaf Village valley under deep indigo-and-gold twilight',
+      'sun-blasted mountain pass lined with fluttering wind-swept cloth banners and soaring cloud formations',
+    ],
+    cameraAngles: [
+      'epic theatrical low-angle wide action shot with billowing white cloak filling the frame',
+      'cinematic dynamic diagonal framing capturing swift golden teleportation trails',
+      'warm golden-hour medium-wide portrait overlooking a vast village panorama',
+    ],
+  },
+  {
+    name: 'Hinata Hyuga',
+    visual: 'Hinata Hyuga (teenage Shippuden kunoichi, age 16), long straight waist-length dark midnight-indigo hair with crisp flat blunt bangs and soft face-framing sidelocks, unmistakable pure pale pearlescent lavender-white Byakugan eyes with no dark pupils, gentle delicate face, wearing her signature loose cream-and-lavender zip-up hooded Shippuden jacket over dark navy shinobi pants, blue Konoha metal forehead protector worn around her neck',
+    signatureProps: 'soft translucent pale-blue twin lion chakra glow or drifting moonlit cherry blossoms',
+    moodTags: ['romantic', 'peaceful', 'inspirational'],
+    expressions: [
+      'tender serene smile illuminated by soft silver moonlight',
+      'shy affectionate gaze catching drifting white sakura petals',
+      'quiet brave determination glowing gently with soft blue chakra light',
+    ],
+    poses: [
+      'graceful standing three-quarter view along a moonlit balcony holding one hand softly toward floating petals',
+      'peaceful side-profile sitting by a still reflective village pond beneath a glowing moon',
+      'poised Gentle Fist martial stance framed by delicate pale-blue wind rings and flowing long hair',
+    ],
+    scenes: [
+      'peaceful moonlit Hidden Leaf Village traditional courtyard with curved tiled eaves, glowing paper lanterns, drifting sakura petals, and shimmering full moon',
+      'tranquil wooden temple veranda overlooking a dark mirror-calm lotus pond and soft mist',
+      'gentle twilight hillside meadow above warm glowing village windows and rising fireflies',
+    ],
+    cameraAngles: [
+      'poetic cinematic medium-wide shot with soft silver rim lighting and drifting blossoms',
+      'serene wide environmental frame highlighting moonlit architecture and reflections',
+      'tender close-medium film frame with warm lantern bokeh behind her dark hair',
+    ],
+  },
+  {
+    name: 'Jiraiya',
+    visual: 'Jiraiya (adult legendary Toad Sage, age 54), towering muscular weathered shinobi with wild thick waist-length spiky pure-white hair fanning outward like a lion mane, two bold thick vertical crimson-red tear markings running straight down both cheeks from under his eyes, oil-style metal forehead protector bearing distinct sage horn shape, sleeveless deep crimson-red kimono haori coat over tan mesh shirt and green padded jacket, tall wooden geta sandals, massive rolled cream-and-red parchment summoning scroll strapped diagonally across his back',
+    signatureProps: 'massive rolled summoning scroll on his back and drifting mountaintop steam',
+    moodTags: ['inspirational', 'peaceful', 'romantic'],
+    expressions: [
+      'boisterous warm charismatic grin showing fearless joy',
+      'wise nostalgic reflective gaze overlooking misty golden peaks',
+      'commanding heroic sage determination amid swirling mist',
+    ],
+    poses: [
+      'seated casually on a steaming timber ledge writing thoughtfully on a parchment scroll at sunset',
+      'standing tall on a mossy cliff peak with massive scroll strapped behind him and wild white hair blowing in mountain wind',
+      'dynamic heroic back-turned glance over his shoulder surrounded by warm lantern haze',
+    ],
+    scenes: [
+      'ancient mossy Mount Myoboku mountain ridge surrounded by towering stone waterfalls, giant curling fern leaves, and warm golden cloud sea',
+      'steaming traditional wooden hot-spring village street glowing softly with amber dusk lanterns',
+      'high wooden temple overlook lined with crimson banners drifting over sunset valleys',
+    ],
+    cameraAngles: [
+      'sweeping grand cinematic establishing shot capturing massive mountain scale',
+      'warm eye-level film shot bathed in golden steam and sunset light',
+      'heroic low-angle silhouette framing against luminous twilight clouds',
+    ],
+  },
+  {
+    name: 'Shikamaru Nara',
+    visual: 'Shikamaru Nara (teenage Shippuden strategist, age 16–17), jet-black hair pulled tightly upward into a sharp high spiky pineapple-shaped ponytail, calm half-lidded sharp dark brown eyes, small circular silver stud earrings, wearing dark olive-green Konoha flak vest over fitted black long-sleeve shinobi shirt, green wrist guard bands, Konoha metal leaf headband strapped around his left upper arm',
+    signatureProps: 'traditional wooden shogi board or long dramatic drifting evening shadows',
+    moodTags: ['peaceful', 'romantic'],
+    expressions: [
+      'composed knowing half-smirk of relaxed brilliance',
+      'quiet peaceful gaze staring up at slow-drifting clouds',
+      'sharp calm strategic focus in late afternoon shadow',
+    ],
+    poses: [
+      'lying back relaxed with hands behind his head on a breezy grassy hilltop watching twilight clouds drift past',
+      'seated calmly beside a warm lantern-lit wooden veranda studying a wooden shogi board',
+      'standing casually on a shadowed Konoha roof ridge with long golden sunset shadow stretching behind him',
+    ],
+    scenes: [
+      'broad rolling grassy hillside above the warm sunset-lit Hidden Leaf Village with sweeping layered cumulus clouds',
+      'cozy traditional Nara estate wooden engawa porch overlooking a peaceful glowing maple garden at dusk',
+      'quiet misty autumn clearing blanketed with deep crimson and gold leaves under slanting light',
+    ],
+    cameraAngles: [
+      'relaxed cinematic wide film composition emphasizing vast drifting skies',
+      'warm medium-wide side shot framed by sliding shoji doors and soft dusk glow',
+      'atmospheric high-angle sunset composition with stretched geometric shadows',
+    ],
   },
   {
     name: 'Madara Uchiha',
-    visual: 'imposing long-haired legendary shinobi in layered crimson lacquered armor plates and billowing indigo scarf, fierce commanding presence',
+    visual: 'Madara Uchiha (adult legendary Uchiha clan founder), pale austere chiseled face, wild voluminous jet-black waist-length spiky hair sweeping past his shoulders and back, blazing crimson-red ringed Rinnegan or Sharingan eyes, imposing tall warrior silhouette dressed in layered dark crimson lacquered samurai armor chestplate and overlapping shoulder guards over a high-collar dark indigo bodysuit, long flowing black waist sashes, gauntlets',
+    signatureProps: 'massive curved dark wooden Uchiha gunbai war fan strapped or held beside him and swirling crimson embers',
     moodTags: ['dark', 'energetic'],
-    expressions: ['imperious calm confidence', 'dramatic blazing intensity', 'cool aloof stare over battlefield mist'],
-    poses: ['epic wide portrait standing atop jagged cliff overlooking storm horizon', 'dynamic flowing hair framed by swirling crimson embers', 'majestic side-profile lit by burning orange moonlight'],
-    scenes: ['colossal volcanic ridge lit by giant twilight moon and embers', 'ancient fog-choked valley framed by twin colossal stone statues', 'storm-torn crimson dusk sky reflecting off dark obsidian rock'],
+    expressions: [
+      'imperious calm aloof stare looking down over a vast battlefield',
+      'fierce blazing battle confidence amid roaring firelight',
+      'cold ancient majesty framed by storm clouds',
+    ],
+    poses: [
+      'standing towering with arms crossed atop a jagged rocky pinnacle as massive hair and armor sashes whip in stormy wind',
+      'dramatic sweeping stance gripping his giant wooden war fan beside glowing embers and drifting smoke',
+      'ominous three-quarter silhouette gazing down into a colossal mist-filled valley',
+    ],
+    scenes: [
+      'colossal jagged volcanic canyon ridge illuminated by a gigantic pale blood-tinted twilight moon and rising glowing ash',
+      'mist-choked Valley of the End flanked by towering ancient weathered stone shinobi monuments and roaring waterfalls',
+      'storm-torn obsidian cliffs under blazing crimson sunset lightning clouds',
+    ],
+    cameraAngles: [
+      'epic theatrical ultra-wide low-angle shot conveying overwhelming legendary scale',
+      'dramatic chiaroscuro medium-wide film shot lit from below by ember glow',
+      'sweeping backlit silhouette composition framed against giant moon and storm mist',
+    ],
+  },
+  {
+    name: 'Obito Uchiha',
+    visual: 'Obito Uchiha (adult Shippuden shinobi, age 30–31), short spiky jet-black hair, distinct deep scarred creases across the right side of his pale face, single visible intense crimson Sharingan eye (or holding his iconic fractured white swirling-pattern ceramic war mask in hand), tall high-collar slate-navy armored war robe with bold purple sash waist cloth, black gloves, dark tactical trousers',
+    signatureProps: 'cracked white ceramic mask dangling from one gloved hand and swirling twilight smoke/ash',
+    moodTags: ['sad', 'dark', 'romantic'],
+    expressions: [
+      'haunted bittersweet sorrowful gaze looking toward distant fading sunlight',
+      'quiet reflective solitude shrouded in cool twilight rain',
+      'heavy somber determination beneath storm clouds',
+    ],
+    poses: [
+      'standing alone atop a shattered stone cliff lowering his cracked white mask in one hand as dusk wind whips his robe',
+      'poignant side-profile glancing back toward a faint golden horizon fading into dark violet storm',
+      'still dramatic frame walking through swirling silver rain and drifting ash petals',
+    ],
+    scenes: [
+      'shattered high mountain precipice split between dying golden-crimson sunset clouds and encroaching midnight storm',
+      'rain-swept desolate rocky ravine lined with drifting purple mist and reflective dark puddles',
+      'ancient mossy stone bridge fading silently into cold indigo fog at twilight',
+    ],
+    cameraAngles: [
+      'emotional cinematic medium-wide shot focusing on his scarred profile and cracked mask',
+      'sweeping dramatic widescreen-feel square shot emphasizing vast emptiness and sky',
+      'poignant backlit film frame with drifting silver raindrops and glowing ember specks',
+    ],
+  },
+  {
+    name: 'Pain (Nagato)',
+    visual: 'Pain (Deva Path / Nagato, adult Shippuden leader), lean austere pale face with intense expressionless composure, short spiky bright burnt-orange-copper hair with damp rain-slicked bangs, unmistakable concentric pale-purple rippled Rinnegan eyes, neat dark metallic bar chakra receiver studs piercing his nose bridge, ears, and lower lip, iconic tall high-collar black Akatsuki cloak patterned with crisp crimson-red clouds outlined in white',
+    signatureProps: 'relentless pouring rain sheets, towering gothic steel rain-village towers, and subtle rippling shockwave haze',
+    moodTags: ['dark', 'sad'],
+    expressions: [
+      'cold transcendent solemn stillness looking down calmly through rain',
+      'piercing intense otherworldly gaze glowing with concentric purple eyes',
+      'distant tragic sorrow softened by wet hair and storm shadow',
+    ],
+    poses: [
+      'floating serenely high in the stormy air above wet steel towers with drenched cloak drifting dramatically downward',
+      'standing motionless atop a gargoyle-like steel spire peering down over a sprawling rain-soaked metropolis',
+      'dramatic close-medium low-angle rain portrait framed by swirling storm clouds behind his shoulders',
+    ],
+    scenes: [
+      'relentlessly rain-drenched Amegakure futuristic pagoda skyscrapers of weathered iron pipes, glowing cold blue window slits, and towering thunderclouds',
+      'massive cold slate-blue thunderstorm sky fractured by distant white lightning over steel catwalks',
+      'flooded high steel balcony reflecting misty twilight city lights beneath heavy sheets of silver rain',
+    ],
+    cameraAngles: [
+      'awe-inspiring vertical low-angle film frame making him tower solemnly over the stormy skyline',
+      'dramatic high-angle plunge view descending over endless rain-slicked towers',
+      'striking cinematic close-medium shot highlighting concentric purple eyes, facial piercings, and glistening raindrops',
+    ],
+  },
+  {
+    name: 'Gaara',
+    visual: 'Gaara (teenage Fifth Kazekage, age 16–17), short spiky deep crimson-auburn red hair, striking pale jade sea-green eyes ringed with heavy dark sleepless eye-liner shadow and NO eyebrows, small crisp dark crimson scar-like forehead mark above left brow, tall slender regal build wearing deep maroon-crimson Kazekage sleeveless coat and high-collar dark armored vest with pale gray-white cloth shoulder sash crisscrossing his chest',
+    signatureProps: 'huge textured beige-sandstone curved sand gourd strapped diagonally across his back and swirling golden sand streams',
+    moodTags: ['sad', 'peaceful', 'dark'],
+    expressions: [
+      'quiet calm regal solitude looking out into desert twilight',
+      'unwavering stern resolve glowing with quiet protective strength',
+      'soft subtle warmth gazing up at the desert night sky',
+    ],
+    poses: [
+      'standing still with arms calmly folded atop a golden sand dune as sculpted ribbons of desert sand curl gently around him',
+      'poised back-turned silhouette displaying his massive curved sand gourd while desert winds sweep his red coat',
+      'dignified medium-wide portrait overlooking a glowing sandstone oasis town at dusk',
+    ],
+    scenes: [
+      'vast wind-sculpted Hidden Sand desert canyons and monumental sandstone walls under deep violet-and-gold sunset sky',
+      'towering curved Sunagakure stone parapet overlooking illuminated warm amber village lanterns and sweeping dunes',
+      'peaceful star-drenched desert night sky shimmering silver over quiet windswept sand ridges',
+    ],
+    cameraAngles: [
+      'grand cinematic wide establishing shot emphasizing vast glowing desert dunes',
+      'sculptural medium-wide side shot catching golden rim light across swirling sand',
+      'atmospheric low-angle film portrait against towering dusk clouds and warm glowing rock',
+    ],
+  },
+  {
+    name: 'Tsunade',
+    visual: 'Tsunade (adult Fifth Hokage, age 50s appearing youthful), bright pale honey-blonde hair gathered low into two loose twin ponytails cascading down her back with long cheek-length side bangs framing her face, sharp warm golden-hazel eyes, unmistakable small violet-purple diamond Strength of a Hundred seal mark centered cleanly between her brows, fair regal build wearing sage-green floor-length Hokage haori coat over a crisp pale slate-gray crossover kimono top fastened with a dark wide obi belt, subtle silver-blue crystal pendant necklace',
+    signatureProps: 'fluttering pale green haori cloak and soft golden sunset lantern glow over Konoha',
+    moodTags: ['romantic', 'inspirational', 'energetic'],
+    expressions: [
+      'warm fearless regal smile overflowing with quiet confidence',
+      'commanding resolute Hokage determination gazing over her village',
+      'reflective serene evening calm softened by twilight breeze',
+    ],
+    poses: [
+      'standing poised beside a carved wooden Hokage balcony railing overlooking glowing evening lanterns across the village',
+      'dynamic sunlit three-quarter stride with flowing green haori billowing cleanly behind her',
+      'graceful close-medium film frame bathed in warm cherry-blossom sunset rays',
+    ],
+    scenes: [
+      'grand high wooden Hokage mansion terrace overlooking thousands of glowing amber village windows at twilight',
+      'sun-drenched golden-hour courtyard filled with drifting blossoms and ornate wooden eaves',
+      'lofty mountain temple veranda beneath deep sapphire-and-gold dusk clouds',
+    ],
+    cameraAngles: [
+      'majestic cinematic medium-wide shot with expansive village skyline depth',
+      'warm sunlit three-quarter film composition with floating petal foreground',
+      'heroic slightly low-angle portrait radiating poised leadership',
+    ],
+  },
+  {
+    name: 'Orochimaru',
+    visual: 'Orochimaru (adult legendary Sannin), tall lean eerie silhouette, stark alabaster-pale skin, straight waist-length glossy jet-black hair swept partially behind shoulders with loose sharp dark strands framing his angular narrow face, piercing golden-yellow slitted serpentine eyes outlined with bold sweeping violet-purple eye markings extending toward his temples, thin dark crimson mouth, wearing pale slate-cream loose shinobi robe tied at the waist with a massive thick twisted purple shimenawa rope belt and dark teal curved comma-bead earrings',
+    signatureProps: 'coiling pale mist, ancient shadowed shrine pillars, and faint glowing emerald-violet chakra wisps',
+    moodTags: ['dark', 'sad'],
+    expressions: [
+      'unsettling subtle enigmatic smirk glowing softly in dim shadow',
+      'cold calculating serpentine stare reflecting cool candlelight',
+      'calm sinister poise emerging slowly through curling fog',
+    ],
+    poses: [
+      'standing tall in dramatic three-quarter stillness beneath towering stone lanterns as purple rope sash trails in damp wind',
+      'mysterious emerging side-profile half-lit by pale moonlight inside a cavernous hidden corridor',
+      'composed wide stance on a rain-slicked ancient shrine step surrounded by swirling pale mist',
+    ],
+    scenes: [
+      'eerie mist-drenched ancient stone forest shrine illuminated by dim violet-tinted torchlight and tangled cedar roots',
+      'subterranean vaulted stone sanctuary lit by eerie glowing jade-and-amber candles reflecting off dark wet stone',
+      'moonlit bamboo cliffside shrouded in heavy silver fog beneath dark stormy clouds',
+    ],
+    cameraAngles: [
+      'dramatic chiaroscuro cinematic medium shot emphasizing his pale features and purple eye markings',
+      'haunting low-angle wide frame amid towering dark shrine pillars',
+      'moody off-center film composition with creeping foreground fog and sharp rim light',
+    ],
+  },
+  {
+    name: 'Killer Bee',
+    visual: 'Killer Bee (adult Hidden Cloud jinchuriki), strong muscular dark-skinned shinobi, short sharp platinum-blond cornrow braids styled cleanly back with matching neat small blond goatee beard, oval tinted dark-blue wrap sunglasses hiding his eyes, bold white-and-navy padded Hidden Cloud shinobi flak vest over crisp long trailing white woven scarf fluttering around his neck, white Cloud forehead protector headband, athletic arm straps, seven compact dark sword hilts strapped creatively across his back',
+    signatureProps: 'seven strapped blade hilts, billowing white scarf, and stylized swirling sumi-ink wave accents',
+    moodTags: ['energetic', 'inspirational'],
+    expressions: [
+      'joyful hyped wide grin radiating fearless musical swagger',
+      'cool confident nod vibing smoothly with rhythmic energy',
+      'fierce dynamic shout mid-motion framed by ink swirls',
+    ],
+    poses: [
+      'bold dynamic low-angle groove pose throwing one fist forward while white scarf and braids whip through canyon wind',
+      'energetic mid-air twist carrying crossed blades framed by dramatic warm sunset lightning',
+      'relaxed cool leaning stance holding a small leather-bound lyric notebook beneath glowing cloud skies',
+    ],
+    scenes: [
+      'electrifying soaring Hidden Cloud mountain canyon streaked with blazing tangerine sunset clouds and pale cyan lightning',
+      'sweeping mist-ringed granite mountain amphitheater glowing with golden storm rays and dramatic clouds',
+      'rain-slicked cliffside mountain walkway bursting with warm amber evening lanterns and wind-swept banners',
+    ],
+    cameraAngles: [
+      'bold kinetic low-angle theatrical shot radiating massive groove energy',
+      'sweeping wide mountain-peak composition highlighting towering clouds and lightning',
+      'crisp dynamic diagonal film frame capturing flowing white scarf motion',
+    ],
+  },
+  {
+    name: 'Neji Hyuga',
+    visual: 'Neji Hyuga (teenage Shippuden prodigy jonin, age 17–18), sleek waist-length straight dark chestnut-brown hair swept cleanly back from his pale composed face with two straight sidelocks framing his jawline, unmistakable pure pearlescent lavender-white pupil-less Byakugan eyes, dignified tall slender build wearing crisp pale cream-white loose traditional Hyuga kimono-jacket over dark navy shinobi trousers, hanging navy apron wrap across his waist, black open-toe shinobi sandals',
+    signatureProps: 'delicate swirling pale-cyan wind-chakra palm rings and drifting sunlit courtyard leaves',
+    moodTags: ['peaceful', 'sad', 'inspirational'],
+    expressions: [
+      'serene dignified calm eyes reflecting quiet noble resolve',
+      'poised focused martial stillness amidst swirling breeze',
+      'gentle reflective glance upward toward open sunlit sky',
+    ],
+    poses: [
+      'standing tall in graceful open-palm Gentle Fist martial stance surrounded by swirling pale-blue wind rings',
+      'quiet reflective three-quarter pose resting beside a traditional wooden courtyard pillar beneath drifting white feathers',
+      'composed back-turned silhouette gazing up toward soaring birds and clear azure sky',
+    ],
+    scenes: [
+      'refined traditional wooden Hyuga clan courtyard framed by raked pale gravel, sweeping maple trees, and soft dawn sunlight',
+      'quiet sunlit hilltop bamboo grove echoing with drifting white dandelion seeds and clear sky',
+      'misty dawn stone training bridge arching across a shimmering reflective river',
+    ],
+    cameraAngles: [
+      'elegant balanced cinematic medium-wide shot with crisp soft natural backlighting',
+      'poetic symmetrical wide architectural frame highlighting tranquil clan grounds',
+      'graceful dynamic low-angle martial shot capturing flowing long hair and sleeves',
+    ],
+  },
+  {
+    name: 'Rock Lee',
+    visual: 'Rock Lee (teenage Shippuden taijutsu specialist, age 17), lean muscular youthful build, glossy jet-black shiny neat rounded bowl-cut hair with sharp geometric highlights, famously huge thick bold rectangular black eyebrows, big earnest wide round shiny dark eyes, wearing full-body vivid emerald-green sleeveless training jumpsuit with crisp white leg-warmer shin bandages wrapped neatly down to dark blue sandals, bright orange wrist-taped forearms, red sash belt',
+    signatureProps: 'explosive crisp white wind shockwave rings and flying golden autumn leaves',
+    moodTags: ['inspirational', 'energetic'],
+    expressions: [
+      'passionate shining wide grin bursting with unstoppable determination',
+      'intense fierce martial concentration with blazing eyes',
+      'warm humble earnest smile gleaming under morning sunrise',
+    ],
+    poses: [
+      'explosive dynamic mid-air spinning high kick bursting crisp white shockwave rings and swirling leaves',
+      'disciplined forward martial lunge atop a sunlit training ground kicking up dust arcs',
+      'heroic thumbs-up silhouette framed brightly against dramatic sunrise clouds',
+    ],
+    scenes: [
+      'radiant sunrise Konoha forest training clearing lined by monumental cedar trunks and glowing morning mist',
+      'winding mountain stone training staircase carpeted with swirling crimson and gold autumn leaves',
+      'dramatic sparkling mountain waterfall basin bathed in bright warm spray and sunbeams',
+    ],
+    cameraAngles: [
+      'high-impact kinetic low-angle film action shot capturing explosive leg arc',
+      'bright sweeping golden-hour wide shot highlighting energetic trail of leaves',
+      'crisp determined medium-wide portrait framed by glowing sunrise rim light',
+    ],
+  },
+  {
+    name: 'Might Guy',
+    visual: 'Might Guy (adult Shippuden taijutsu master, age 30–31), tall powerfully muscular broad-shouldered shinobi with confident chin, glossy jet-black neatly trimmed shining bowl-cut hair, unmistakable extra-thick bold angular black eyebrows, piercing spirited dark eyes, bright confident smile, wearing vivid emerald-green full-body training jumpsuit beneath his open dark green padded Konoha jonin flak vest, bright orange ribbed leg warmers, crisp white hand wraps, red metal leaf headband belt tied around waist',
+    signatureProps: 'radiant crimson-and-gold blazing morning taijutsu aura mist and swirling wind pressure streaks',
+    moodTags: ['inspirational', 'energetic'],
+    expressions: [
+      'sparkling legendary charismatic grin overflowing with blazing youth',
+      'fierce roaring heroic battle intensity framed by golden-red wind aura',
+      'proud warm encouraging mentor smile glowing at sunrise',
+    ],
+    poses: [
+      'heroic wide stance standing triumphantly against a blazing dawn horizon with wind lifting his green vest',
+      'explosive forward martial dash trailing radiant crimson-orange vapor streaks and bursting shockwaves',
+      'dynamic confident side-profile overlooking a sweeping golden valley beside rocky cliffside',
+    ],
+    scenes: [
+      'epic sweeping sunrise mountain plateau overlooking endless clouds and golden dawn light beams',
+      'dramatic dusty shinobi battlefield canyon swirling with warm embers and fierce gale winds',
+      'ancient mossy waterfall training cliff shining with radiant morning rainbows and mist',
+    ],
+    cameraAngles: [
+      'legendary theatrical ultra-low-angle hero shot celebrating towering strength',
+      'explosive dynamic action framing streaked with crimson-gold wind blur',
+      'warm triumphant wide sunrise shot with layered dramatic clouds',
+    ],
+  },
+  {
+    name: 'Kurama',
+    visual: 'Kurama (the colossal mythical Nine-Tailed Fox spirit), monumental towering majestic fox beast larger than mountains, rich vivid burnt-orange-to-amber fur with crisp black fur tips around long pointed ears, piercing intense crimson-red slitted beast eyes glowing fiercely, sharp dark snout with fierce noble silhouette, massive black-rimmed claws, and nine enormous sweeping flowing blazing orange tails fanning dramatically outward behind its muscular back',
+    signatureProps: 'nine giant flowing tails swirling with warm golden-amber translucent chakra flames',
+    moodTags: ['dark', 'energetic', 'inspirational'],
+    expressions: [
+      'fierce noble primal gaze radiating ancient unstoppable power',
+      'calm majestic watchful eyes gleaming silently beneath giant moonlight',
+      'intense roaring battle fury lit by glowing ember flames',
+    ],
+    poses: [
+      'monumental seated-and-poised silhouette atop a jagged ridge with nine gigantic flowing tails sweeping upward across a vast glowing moonlit sky',
+      'dramatic lunging side profile cutting through storm clouds and golden flame ribbons',
+      'majestic looming front-three-quarter head-and-shoulders framing peering intensely through drifting crimson mist',
+    ],
+    scenes: [
+      'colossal stormy midnight mountain range bathed in giant luminous orange-crimson full moon and rising golden embers',
+      'ancient flooded shrine gorge illuminated by intense amber chakra reflections rippling across dark water',
+      'sweeping dusk cliff silhouette overlooking distant tiny village lanterns beneath towering volcanic clouds',
+    ],
+    cameraAngles: [
+      'breathtaking monumental ultra-wide low-angle theatrical film frame emphasizing colossal beast scale',
+      'intense dramatic chiaroscuro close-wide portrait focusing on blazing crimson eyes and sweeping fur',
+      'grand backlit silhouette shot showing all nine sweeping tails fanned cleanly across the sky',
+    ],
   },
 ];
+
+const CINEMATIC_SCENARIO_CONCEPTS: Array<{
+  scenarioType: ArtworkScenarioType;
+  moodTags: ArtworkMoodTag[];
+  concept: string;
+  environment: string;
+  pose: string;
+  expression: string;
+}> = [
+  {
+    scenarioType: 'action',
+    moodTags: ['energetic', 'inspirational', 'dark'],
+    concept: 'high-velocity aerial clash trailing wind shockwaves across canyon spires',
+    environment: 'shattered sandstone pillars above rushing valley rapids framed by streaking storm clouds',
+    pose: 'mid-air diagonal dash with wind whipping garments and chakra energy arcing backward',
+    expression: 'intense focused battle grit lit by swirling energy sparks',
+  },
+  {
+    scenarioType: 'action',
+    moodTags: ['energetic', 'dark'],
+    concept: 'kinetic rooftop sprint bursting past tiled eaves under storm lightning',
+    environment: 'sweeping Hidden Village slate rooftops gleaming after a squall beneath cobalt thunderheads',
+    pose: 'low agile forward sprint pushing off damp roof tiles with cape or jacket snapping in gale winds',
+    expression: 'razor-sharp determined glare slicing forward through wind',
+  },
+  {
+    scenarioType: 'action',
+    moodTags: ['inspirational', 'energetic'],
+    concept: 'explosive shockwave landing in a sunlit mountain training crater',
+    environment: 'ringed granite training plateau kicking up spiraled autumn leaves and morning dust halos',
+    pose: 'anchored landing stance with knee bent, trailing cloak ripples and radiant ground dust rings',
+    expression: 'fearless resolute smile gleaming against bright sunrise glow',
+  },
+  {
+    scenarioType: 'emotional',
+    moodTags: ['sad', 'romantic'],
+    concept: 'quiet rainy solitude beside a lantern-lit memorial wooden bridge',
+    environment: 'rain-drenched stone bridge arching over dark mirror river reflecting distant coral paper lanterns',
+    pose: 'unhurried solitary pause gripping the wet cedar railing while rain streaks past',
+    expression: 'tender nostalgic sorrow softened by cool falling raindrops',
+  },
+  {
+    scenarioType: 'emotional',
+    moodTags: ['sad', 'peaceful'],
+    concept: 'bittersweet twilight vigil on an empty academy wooden swing',
+    environment: 'quiet Konoha courtyard bathed in violet-rose dusk shadows beneath a massive ancient oak',
+    pose: 'still seated side-angle leaning slightly forward as twilight breeze stirs falling leaves',
+    expression: 'reflective longing gaze watching fading sunlight vanish over rooftops',
+  },
+  {
+    scenarioType: 'emotional',
+    moodTags: ['sad', 'dark'],
+    concept: 'mist-shrouded walk down a deserted midnight bamboo shrine trail',
+    environment: 'tall silver-lit bamboo stalks and moss-covered stone lanterns draped in drifting fog',
+    pose: 'slow measured three-quarter stride half-turning back toward cold mist',
+    expression: 'calm solemn ache shadowed beneath soft silver moonlight',
+  },
+  {
+    scenarioType: 'peaceful',
+    moodTags: ['peaceful', 'romantic'],
+    concept: 'serene golden-hour lakeside meditation beside drifting lotus petals',
+    environment: 'glass-calm alpine village pond bordered by weeping willows, stone torii, and distant misty peaks',
+    pose: 'calm seated silhouette resting effortlessly atop a smooth lakeside boulder',
+    expression: 'serene peaceful calm breathing in crisp mountain air',
+  },
+  {
+    scenarioType: 'peaceful',
+    moodTags: ['peaceful', 'inspirational'],
+    concept: 'tranquil morning walk along an open sakura blossom promenade',
+    environment: 'sunlit stone village path dusted in drifting pale pink petals and warm timber eaves',
+    pose: 'unhurried relaxed stroll with one hand raised gently toward floating cherry blossoms',
+    expression: 'gentle contented warmth brightened by soft morning sunlight',
+  },
+  {
+    scenarioType: 'peaceful',
+    moodTags: ['peaceful', 'sad'],
+    concept: 'quiet stargazing atop a breezy grassy hill above sleeping village lights',
+    environment: 'high emerald hillside under a sprawling silver Milky Way and tiny warm valley window glows',
+    pose: 'reclined relaxed posture resting elbows in soft grass facing open night horizon',
+    expression: 'calm wonder-filled gaze admiring endless drifting stars',
+  },
+  {
+    scenarioType: 'dramatic',
+    moodTags: ['dark', 'inspirational'],
+    concept: 'monumental cliffside confrontation silhouetted before an enormous rising moon',
+    environment: 'jagged black basalt precipice overlooking mist-filled canyon depths under a colossal pale harvest moon',
+    pose: 'commanding motionless stance atop the pinnacle with fabric billowing in upward gale',
+    expression: 'awe-inspiring stoic resolve etched in sharp moonlit shadows',
+  },
+  {
+    scenarioType: 'dramatic',
+    moodTags: ['dark', 'sad'],
+    concept: 'thunderstorm vigil above roaring valley waterfalls at twilight',
+    environment: 'colossal weathered stone statues flanking thundering whitewater cascades under indigo lightning sky',
+    pose: 'poised elevated stance looking down into mist-churning waterfall gorge',
+    expression: 'grave intense focus illuminated by jagged distant storm flash',
+  },
+  {
+    scenarioType: 'dramatic',
+    moodTags: ['inspirational', 'energetic'],
+    concept: 'breakthrough dawn summit standing above a boundless golden sea of clouds',
+    environment: 'high volcanic temple overlook piercing above billowing amber-lit clouds and radiant sun rays',
+    pose: 'heroic elevated stance framed boldly against piercing shafts of golden dawn light',
+    expression: 'unshakable triumph burning brightly across calm eyes',
+  },
+  {
+    scenarioType: 'interaction',
+    moodTags: ['romantic', 'peaceful', 'inspirational'],
+    concept: 'warm evening village lantern festival surrounded by distant celebrating silhouettes',
+    environment: 'glowing traditional timber market avenue hung with crimson and amber paper lanterns and distant villager silhouettes',
+    pose: 'relaxed forward turn pausing amidst drifting lantern glow with gentle welcoming posture',
+    expression: 'warm joyful affection sharing the celebratory evening glow',
+  },
+  {
+    scenarioType: 'interaction',
+    moodTags: ['inspirational', 'energetic'],
+    concept: 'camaraderie sunset patrol with blurred teammate silhouettes trailing along canyon ridge',
+    environment: 'sweeping golden canyon trail where distant shadowed squad silhouettes move along the far ridge',
+    pose: 'confident three-quarter glance back signaling forward with raised hand',
+    expression: 'bright trusting camaraderie smile fueled by shared purpose',
+  },
+  {
+    scenarioType: 'interaction',
+    moodTags: ['peaceful', 'dark'],
+    concept: 'quiet mentor-shrine dusk exchange beside a loyal summoned spirit silhouette in mist',
+    environment: 'mossy hillside Shinto torii gate glowing with warm dusk incense haze and distant misty guardian silhouette',
+    pose: 'respectful poised stance resting near carved wooden shrine gate pillars',
+    expression: 'humble attentive warmth filled with quiet gratitude',
+  },
+];
+
+const CINEMATIC_LIGHTING_PROFILES: Array<{
+  name: string;
+  scenarios: ArtworkScenarioType[];
+  descriptor: string;
+}> = [
+  {
+    name: 'Golden-Hour Rim & Volumetric Sunbeams',
+    scenarios: ['peaceful', 'dramatic', 'interaction'],
+    descriptor: 'warm golden-hour rim lighting slicing diagonally across dust motes and hair edges',
+  },
+  {
+    name: 'Storm Lightning Chiaroscuro',
+    scenarios: ['action', 'dramatic'],
+    descriptor: 'high-contrast cobalt storm lightning flash carving sharp silver highlights against deep slate shadows',
+  },
+  {
+    name: 'Luminous Full-Moon Silver Backlight',
+    scenarios: ['dramatic', 'emotional', 'peaceful'],
+    descriptor: 'cool silver-blue celestial moonlight haloing silhouette shoulders and mist curtains',
+  },
+  {
+    name: 'Amber Lantern & Twilight Bokeh Glow',
+    scenarios: ['emotional', 'interaction', 'peaceful'],
+    descriptor: 'rich amber paper-lantern warmth contrasting softly against deep indigo-plum twilight shadows',
+  },
+  {
+    name: 'Fiery Ember & Crimson Sunset Underglow',
+    scenarios: ['action', 'dramatic'],
+    descriptor: 'radiant tangerine-crimson sunset underglow illuminated by drifting glowing embers',
+  },
+  {
+    name: 'Rain-Slicked Overcast Specular Reflections',
+    scenarios: ['emotional', 'dramatic'],
+    descriptor: 'cool silver overcast diffused light glistening across wet stone, raindrops, and fabric folds',
+  },
+  {
+    name: 'Dappled Jade Forest Sun-Shafts',
+    scenarios: ['peaceful', 'interaction'],
+    descriptor: 'soft emerald-gold canopy sunbeams filtering gently through tall cedar leaves',
+  },
+  {
+    name: 'Rose-Gold Sakura Twilight Gradient',
+    scenarios: ['peaceful', 'emotional', 'interaction'],
+    descriptor: 'dreamy rose-coral and lavender dusk gradient glowing softly around falling petals',
+  },
+  {
+    name: 'Electric Cyan Chakra Flash Contrast',
+    scenarios: ['action', 'dramatic'],
+    descriptor: 'crisp cyan-white energy glow casting vibrant cool highlights onto surrounding cliffs',
+  },
+  {
+    name: 'High-Altitude Dawn Break Halo',
+    scenarios: ['action', 'dramatic', 'peaceful'],
+    descriptor: 'piercing ivory-gold sunrise horizon flare sweeping softly over billowing valley clouds',
+  },
+];
+
+const CINEMATIC_COMPOSITIONS: Array<{
+  name: string;
+  scenarios: ArtworkScenarioType[];
+  descriptor: string;
+}> = [
+  {
+    name: 'Rule-of-Thirds Cliffside Horizon Vista',
+    scenarios: ['dramatic', 'peaceful'],
+    descriptor: 'asymmetrical rule-of-thirds placement balancing the character on the right third against vast misty horizon depth',
+  },
+  {
+    name: 'Dynamic Diagonal Action Slash',
+    scenarios: ['action'],
+    descriptor: 'sweeping 30-degree diagonal kinetic composition cutting sharply across foreground motion trails',
+  },
+  {
+    name: 'Mirror-Pond Symmetrical Reflection',
+    scenarios: ['peaceful', 'emotional'],
+    descriptor: 'still foreground water mirror framing subtle vertical reflections beneath drifting leaves',
+  },
+  {
+    name: 'Deep Foreground-to-Background Layering',
+    scenarios: ['interaction', 'peaceful', 'emotional'],
+    descriptor: 'multi-plane film depth with blurred foreground cherry branches or lantern corners leading cleanly to the subject',
+  },
+  {
+    name: 'Monumental Vertical Architecture Sweep',
+    scenarios: ['dramatic', 'action'],
+    descriptor: 'towering vertical architectural framing emphasizing immense spires, shrines, or cliff monuments',
+  },
+  {
+    name: 'Over-the-Shoulder Expansive Panorama',
+    scenarios: ['emotional', 'peaceful', 'dramatic'],
+    descriptor: 'cinematic three-quarter back-and-profile perspective opening toward sweeping sky or village lanterns',
+  },
+  {
+    name: 'Tight Negative-Space Silhouette Frame',
+    scenarios: ['dramatic', 'emotional'],
+    descriptor: 'bold sculptural silhouette framed cleanly inside luminous celestial moonlight negative space',
+  },
+  {
+    name: 'Spiraling Wind & Petal Vortex Focus',
+    scenarios: ['action', 'interaction'],
+    descriptor: 'centripetal foreground swirl of wind-tossed leaves, sparks, or petals guiding focus straight to the character',
+  },
+  {
+    name: 'Centered Heroic Crest Framing',
+    scenarios: ['dramatic', 'action', 'interaction'],
+    descriptor: 'balanced theatrical hero center framing flanked by natural rock arches or wooden temple eaves',
+  },
+  {
+    name: 'Intimate Shallow-DOF Film Frame',
+    scenarios: ['emotional', 'interaction'],
+    descriptor: 'cinematic shallow depth-of-field isolating expressive eyes against creamy twilight bokeh',
+  },
+];
+
+const CINEMATIC_CAMERA_ANGLES_EXTRA: Array<{
+  angle: string;
+  scenarios: ArtworkScenarioType[];
+}> = [
+  { angle: 'sweeping ultra-wide theatrical crane shot descending over dramatic cliffs', scenarios: ['dramatic', 'action'] },
+  { angle: 'kinetic low-angle Dutch-tilt action frame bursting with wind speed lines', scenarios: ['action', 'dramatic'] },
+  { angle: 'eye-level intimate 50mm anime film still with soft twilight bokeh', scenarios: ['emotional', 'interaction'] },
+  { angle: 'high-angle contemplative bird’s-eye slant framing rainy cobblestones below', scenarios: ['emotional', 'dramatic'] },
+  { angle: 'poetic wide-lens waterfront reflection shot from low surface height', scenarios: ['peaceful', 'emotional'] },
+  { angle: 'medium close-up cinematic three-quarter profile bathed in rim light', scenarios: ['emotional', 'interaction', 'peaceful'] },
+  { angle: 'dynamic tracking side-angle moving smoothly alongside flowing hair and clothes', scenarios: ['action', 'interaction'] },
+  { angle: 'heroic deep-focus architectural shot framed beneath towering torii gate beams', scenarios: ['dramatic', 'peaceful', 'interaction'] },
+];
+
+function computeSceneCompositionSignatureServer(parts: {
+  character?: string;
+  scenarioType?: string;
+  scene?: string;
+  pose?: string;
+  expression?: string;
+  cameraAngle?: string;
+  lighting?: string;
+  composition?: string;
+}): string {
+  const norm = (v?: string) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return [
+    norm(parts.character),
+    norm(parts.scenarioType),
+    norm(parts.scene),
+    norm(parts.pose),
+    norm(parts.expression),
+    norm(parts.cameraAngle),
+    norm(parts.lighting),
+    norm(parts.composition),
+  ].join('|');
+}
+
+function pickFreshCandidateServer<T>(
+  pool: readonly T[],
+  getKey: (item: T) => string,
+  avoidSet: Set<string>,
+  seed: number,
+  offset = 0
+): T {
+  const fresh = pool.filter((item) => !avoidSet.has(getKey(item).trim().toLowerCase()));
+  const activePool = fresh.length > 0 ? fresh : pool;
+  return activePool[(Math.abs(seed) + offset) % activePool.length];
+}
 
 const MOOD_PROFILES: Array<{
   tag: ArtworkMoodTag;
@@ -1334,6 +2093,7 @@ const MOOD_PROFILES: Array<{
   mood: string;
   atmosphere: string;
   palette: string;
+  preferredScenarios: ArtworkScenarioType[];
 }> = [
   {
     tag: 'inspirational',
@@ -1341,27 +2101,31 @@ const MOOD_PROFILES: Array<{
     mood: 'Sunrise Determination',
     atmosphere: 'uplifting golden sunrise breaking through storm clouds, hopeful wind currents and radiant horizon light',
     palette: 'radiant sunrise gold, warm amber, sky cerulean, crisp ivory highlights',
+    preferredScenarios: ['dramatic', 'action', 'interaction', 'peaceful'],
   },
   {
     tag: 'sad',
-    match: /\b(sad|heartbreak|broken\s*heart|tears|lonely|loneliness|broken|alone|memory|sorry|goodbye|cry|hurt|missing\s*you|miss\s*you|pain|regret|rain)\b/i,
+    match: /\b(sad|heartbreak|broken\s*heart|tears|lonely|loneliness|broken|alone|memory|sorry|goodbye|crying|cried|hurt|missing\s*you|miss\s*you|pain|regret|rain|sorrow|melancholy)\b|(?<!battle\s)(?<!war\s)\bcry\b/i,
     mood: 'Rainy Heartbreak',
     atmosphere: 'emotional rainfall reflections, quiet solitude, windswept cloak and glistening silver droplets',
     palette: 'stormy slate blue, cold silver rain, muted indigo, subtle pale ember accent',
+    preferredScenarios: ['emotional', 'dramatic', 'peaceful'],
   },
   {
     tag: 'dark',
-    match: /\b(dark|shadow|ghost|drill|revenge|demon|curse|midnight\s*storm|thunder|villain|abyss|mysterious|danger|blood|ash|eclipse|void)\b/i,
+    match: /\b(dark|shadow|ghost|drill|revenge|demon|curse|midnight\s*storm|thunder|villain|abyss|mysterious|danger|blood|ash|eclipse|void|rage|angry|sinister|menace)\b/i,
     mood: 'Shadowed Intensity',
     atmosphere: 'mysterious dramatic chiaroscuro rim lighting, swirling embers, heavy mist and towering silhouettes',
     palette: 'obsidian black, crimson ember glow, deep violet mist, steel silver highlights',
+    preferredScenarios: ['dramatic', 'action', 'emotional'],
   },
   {
     tag: 'peaceful',
-    match: /\b(nasheed|spiritual|prayer|quran|devotion|peace|peaceful|dua|dhikr|sabr|hymn|acoustic|faith|ramadan|calm|serenity|meditat\w*|gentle|nature)\b/i,
+    match: /\b(nasheed|spiritual|prayer|quran|devotion|peace|peaceful|dua|dhikr|sabr|hymn|acoustic|faith|ramadan|calm|serenity|meditat\w*|gentle|nature|sunset|relax\w*|tranquil|breeze)\b/i,
     mood: 'Peaceful Serenity',
-    atmosphere: 'calm nature stillness, gentle moonlight or morning rays, drifting golden dust motes and soft breeze',
+    atmosphere: 'calm nature stillness, gentle moonlight or warm sunset rays, drifting golden dust motes and soft breeze',
     palette: 'deep midnight indigo, soft crescent silver, antique warm gold, serene sage green',
+    preferredScenarios: ['peaceful', 'interaction', 'emotional'],
   },
   {
     tag: 'romantic',
@@ -1369,17 +2133,120 @@ const MOOD_PROFILES: Array<{
     mood: 'Romantic Twilight',
     atmosphere: 'warm affectionate twilight scenery, glowing lantern bokeh, drifting cherry blossoms in soft breeze',
     palette: 'velvet plum, dusky rose-coral, twilight teal, warm amber lantern glow',
+    preferredScenarios: ['interaction', 'emotional', 'peaceful'],
   },
   {
     tag: 'energetic',
-    match: /\b(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|energetic|power|powerful|vibe|bass|trap|hip\s*hop|drum|festival|fire|fast|run|beat|action)\b/i,
+    match: /\b(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|energetic|power|powerful|vibe|bass|trap|hip\s*hop|drum|festival|fire|fast|run|beat|action|aggressive|battle|fight|war|fury|furious)\b/i,
     mood: 'Electric Action Energy',
-    atmosphere: 'powerful dynamic kinetic energy, glowing ink-brush motion trails and explosive wind shockwaves',
+    atmosphere: 'powerful dynamic kinetic energy, dramatic action lighting, glowing ink-brush motion trails and explosive wind shockwaves',
     palette: 'electric cyan, sunset tangerine, royal violet, deep obsidian shadows',
+    preferredScenarios: ['action', 'interaction', 'dramatic'],
   },
 ];
 
+const VALID_RESEARCH_STATUSES: CharacterResearchStatus[] = [
+  'idle',
+  'RESEARCHING',
+  'CHARACTER_VERIFIED',
+  'GENERATING',
+  'UPLOADING',
+  'COMPLETED',
+  'RESEARCH_FAILED',
+  'GENERATION_FAILED',
+  'UPLOAD_FAILED',
+];
+
+function inferCharacterSourceTrustTierServer(rawUrl: string): {
+  domain: string;
+  trustTier: CharacterResearchTrustTier;
+} {
+  try {
+    const parsed = new URL(rawUrl);
+    const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      domain.includes('naruto-official.com') ||
+      domain.includes('viz.com') ||
+      domain.includes('shonenjump.com') ||
+      domain.includes('tv-tokyo.co.jp') ||
+      domain.includes('pierrot.jp')
+    ) {
+      return { domain, trustTier: 'official' };
+    }
+    if (
+      domain.includes('naruto.fandom.com') ||
+      domain.includes('myanimelist.net') ||
+      domain.includes('anilist.co') ||
+      domain.includes('anime-planet.com') ||
+      domain.includes('behindthevoiceactors.com')
+    ) {
+      return { domain, trustTier: 'database' };
+    }
+    return { domain, trustTier: 'encyclopedia' };
+  } catch {
+    return { domain: '', trustTier: 'encyclopedia' };
+  }
+}
+
+function buildVisualCharacterDescriptionFromResearchServer(
+  record: Pick<
+    CharacterResearchRecord,
+    | 'character'
+    | 'faceStructure'
+    | 'hairstyleAndColor'
+    | 'eyes'
+    | 'clothingAndAccessories'
+    | 'distinctiveMarkings'
+    | 'specificDetails'
+    | 'visualSummary'
+  >
+): string {
+  const parts: string[] = [];
+  if (record.faceStructure) parts.push(`face: ${record.faceStructure}`);
+  if (record.hairstyleAndColor) parts.push(`hair: ${record.hairstyleAndColor}`);
+  if (record.eyes) parts.push(`eyes: ${record.eyes}`);
+  if (record.distinctiveMarkings) parts.push(`markings: ${record.distinctiveMarkings}`);
+  if (record.clothingAndAccessories) parts.push(`outfit: ${record.clothingAndAccessories}`);
+  if (record.specificDetails) parts.push(`details: ${record.specificDetails}`);
+  if (parts.length > 0) {
+    return `${record.character} (${parts.join('; ')})`;
+  }
+  return record.visualSummary ? `${record.character} (${record.visualSummary})` : record.character;
+}
+
+function normalizeResearchSourcesServer(rawSources: unknown): CharacterResearchSource[] {
+  if (!Array.isArray(rawSources)) return [];
+  const seen = new Set<string>();
+  const out: CharacterResearchSource[] = [];
+  for (const item of rawSources) {
+    const url = String((item as any)?.url || '').trim();
+    if (!url || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const inferred = inferCharacterSourceTrustTierServer(url);
+    const trustTier: CharacterResearchTrustTier =
+      (item as any)?.trustTier === 'official' ||
+      (item as any)?.trustTier === 'database' ||
+      (item as any)?.trustTier === 'encyclopedia'
+        ? (item as any).trustTier
+        : inferred.trustTier;
+    out.push({
+      title: String((item as any)?.title || inferred.domain || 'Reference Source').trim().slice(0, 120),
+      url: url.slice(0, 320),
+      domain: String((item as any)?.domain || inferred.domain || '').trim().slice(0, 100),
+      trustTier,
+    });
+    if (out.length >= 6) break;
+  }
+  const rank: Record<CharacterResearchTrustTier, number> = {
+    official: 0,
+    database: 1,
+    encyclopedia: 2,
+  };
+  return out.sort((a, b) => rank[a.trustTier] - rank[b.trustTier]);
+}
+
 function encodeArtworkJobMetaServer(meta: ArtworkJobMeta): string {
+  const cleanSources = normalizeResearchSourcesServer(meta.researchSources);
   return JSON.stringify({
     v: 2,
     summary: String(meta.summary || '').slice(0, 180),
@@ -1388,7 +2255,7 @@ function encodeArtworkJobMetaServer(meta: ArtworkJobMeta): string {
     expression: String(meta.expression || '').slice(0, 140),
     pose: String(meta.pose || '').slice(0, 180),
     scene: String(meta.scene || '').slice(0, 180),
-    prompt: String(meta.prompt || '').slice(0, 1400),
+    prompt: String(meta.prompt || '').slice(0, 1800),
     reviewStatus: meta.reviewStatus,
     applied: Boolean(meta.applied),
     appliedAt: meta.appliedAt || null,
@@ -1398,6 +2265,25 @@ function encodeArtworkJobMetaServer(meta: ArtworkJobMeta): string {
     autoApplied: Boolean(meta.autoApplied),
     ...(meta.analysisSource ? { analysisSource: meta.analysisSource } : {}),
     ...(meta.analysisSummary ? { analysisSummary: String(meta.analysisSummary).slice(0, 220) } : {}),
+    ...(meta.researchStatus ? { researchStatus: meta.researchStatus } : {}),
+    ...(typeof meta.researchVerified === 'boolean' ? { researchVerified: meta.researchVerified } : {}),
+    ...(meta.researchSummary ? { researchSummary: String(meta.researchSummary).slice(0, 1000) } : {}),
+    ...(cleanSources.length > 0 ? { researchSources: cleanSources } : {}),
+    ...(meta.researchMethod ? { researchMethod: meta.researchMethod } : {}),
+    ...(typeof meta.researchCached === 'boolean' ? { researchCached: meta.researchCached } : {}),
+    ...(meta.researchedAt ? { researchedAt: String(meta.researchedAt).slice(0, 64) } : {}),
+    ...(meta.researchError ? { researchError: String(meta.researchError).slice(0, 400) } : {}),
+    ...(meta.scenarioType ? { scenarioType: meta.scenarioType } : {}),
+    ...(meta.lighting ? { lighting: String(meta.lighting).slice(0, 200) } : {}),
+    ...(meta.composition ? { composition: String(meta.composition).slice(0, 200) } : {}),
+    ...(meta.cameraAngle ? { cameraAngle: String(meta.cameraAngle).slice(0, 180) } : {}),
+    ...(typeof meta.generationSeed === 'number' && Number.isFinite(meta.generationSeed)
+      ? { generationSeed: meta.generationSeed }
+      : {}),
+    ...(meta.promptSignature ? { promptSignature: String(meta.promptSignature).slice(0, 600) } : {}),
+    ...(meta.imageHash ? { imageHash: String(meta.imageHash).slice(0, 80) } : {}),
+    ...(meta.bodySignature ? { bodySignature: String(meta.bodySignature).slice(0, 120) } : {}),
+    ...(meta.reusedFromJobId ? { reusedFromJobId: String(meta.reusedFromJobId).slice(0, 80) } : {}),
   });
 }
 
@@ -1426,6 +2312,20 @@ function parseArtworkJobMetaServer(
           parsed.analysisSource === 'metadata_plus_audio_sample' || parsed.analysisSource === 'metadata'
             ? parsed.analysisSource
             : undefined;
+        const researchStatus: CharacterResearchStatus | undefined = VALID_RESEARCH_STATUSES.includes(
+          parsed.researchStatus
+        )
+          ? parsed.researchStatus
+          : undefined;
+        const researchMethod: 'gemini_google_search' | 'reference_web_lookup' | null =
+          parsed.researchMethod === 'gemini_google_search' || parsed.researchMethod === 'reference_web_lookup'
+            ? parsed.researchMethod
+            : null;
+        const validScenarios = new Set<ArtworkScenarioType>(['action', 'emotional', 'peaceful', 'dramatic', 'interaction']);
+        const scenarioType: ArtworkScenarioType | undefined =
+          typeof parsed.scenarioType === 'string' && validScenarios.has(parsed.scenarioType as ArtworkScenarioType)
+            ? (parsed.scenarioType as ArtworkScenarioType)
+            : undefined;
         return {
           v: 2,
           summary: String(parsed.summary || '').trim(),
@@ -1444,6 +2344,23 @@ function parseArtworkJobMetaServer(
           autoApplied: Boolean(parsed.autoApplied),
           analysisSource,
           analysisSummary: typeof parsed.analysisSummary === 'string' ? parsed.analysisSummary : null,
+          researchStatus,
+          researchVerified: typeof parsed.researchVerified === 'boolean' ? parsed.researchVerified : undefined,
+          researchSummary: typeof parsed.researchSummary === 'string' ? parsed.researchSummary : null,
+          researchSources: normalizeResearchSourcesServer(parsed.researchSources),
+          researchMethod,
+          researchCached: typeof parsed.researchCached === 'boolean' ? parsed.researchCached : undefined,
+          researchedAt: typeof parsed.researchedAt === 'string' ? parsed.researchedAt : null,
+          researchError: typeof parsed.researchError === 'string' ? parsed.researchError : null,
+          scenarioType,
+          lighting: typeof parsed.lighting === 'string' ? parsed.lighting : undefined,
+          composition: typeof parsed.composition === 'string' ? parsed.composition : undefined,
+          cameraAngle: typeof parsed.cameraAngle === 'string' ? parsed.cameraAngle : undefined,
+          generationSeed: typeof parsed.generationSeed === 'number' ? parsed.generationSeed : undefined,
+          promptSignature: typeof parsed.promptSignature === 'string' ? parsed.promptSignature : undefined,
+          imageHash: typeof parsed.imageHash === 'string' ? parsed.imageHash : undefined,
+          bodySignature: typeof parsed.bodySignature === 'string' ? parsed.bodySignature : undefined,
+          reusedFromJobId: typeof parsed.reusedFromJobId === 'string' ? parsed.reusedFromJobId : null,
         };
       }
     } catch {
@@ -1620,63 +2537,460 @@ function enrichJobRow(row: Record<string, any>): Record<string, any> {
   };
 }
 
-function buildOriginalNinjaPromptFromMetadata(input: {
+const CHARACTER_RESEARCH_CACHE_ID = 'character_research_cache';
+const CHARACTER_RESEARCH_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+function findExactNarutoCharacterProfile(nameOrHint: string): NarutoCharacterProfile | undefined {
+  const clean = String(nameOrHint || '').trim().toLowerCase();
+  if (!clean) return undefined;
+  return (
+    NARUTO_CHARACTER_PROFILES.find((p) => p.name.toLowerCase() === clean) ||
+    NARUTO_CHARACTER_PROFILES.find((p) => p.name.toLowerCase().includes(clean))
+  );
+}
+
+function getCharacterWikiTitle(profileName: string): string {
+  if (profileName === 'Pain (Nagato)') return 'Nagato';
+  if (profileName === 'Killer Bee') return 'Killer B';
+  return profileName;
+}
+
+function extractAppearanceSectionText(fullText: string): string {
+  const normalized = String(fullText || '').replace(/\r/g, '');
+  if (!normalized.trim()) return '';
+  const headingMatch = normalized.match(/==+\s*Appearance\s*==+\s*([\s\S]*?)(?:\n==+|$)/i);
+  if (headingMatch?.[1]) {
+    return headingMatch[1].replace(/\s+/g, ' ').trim();
+  }
+  const altMatch = normalized.match(/==+\s*(?:Design|Physical appearance|Character design)\s*==+\s*([\s\S]*?)(?:\n==+|$)/i);
+  if (altMatch?.[1]) {
+    return altMatch[1].replace(/\s+/g, ' ').trim();
+  }
+  return normalized.replace(/\s+/g, ' ').trim();
+}
+
+function splitSentencesClean(text: string): string[] {
+  return String(text || '')
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length >= 18);
+}
+
+function pickFactSentences(text: string, pattern: RegExp, maxLen = 220): string {
+  const hits = splitSentencesClean(text).filter((s) => pattern.test(s));
+  if (hits.length === 0) return '';
+  return hits.slice(0, 2).join(' ').slice(0, maxLen).trim();
+}
+
+function isAuthenticNarutoCharacterText(characterName: string, text: string): boolean {
+  const lower = String(text || '').toLowerCase();
+  if (lower.length < 40) return false;
+  const wikiTitle = getCharacterWikiTitle(characterName);
+  const nameTokens = Array.from(
+    new Set(
+      `${characterName} ${wikiTitle}`
+        .toLowerCase()
+        .split(/[\s()]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 3)
+    )
+  );
+  const hasName = nameTokens.some((tok) => lower.includes(tok));
+  const hasUniverseMarker =
+    /\b(naruto|shippuden|shinobi|kunoichi|ninja|konoha|konohagakure|hidden leaf|uchiha|hyuga|hyūga|uzumaki|akatsuki|hokage|kazekage|sannin|jinchūriki|jinchuriki|chakra|sharingan|byakugan|rinnegan|rasengan|tailed beast|sunagakure|kumogakure)\b/i.test(
+      lower
+    );
+  return hasName && hasUniverseMarker;
+}
+
+function parseJsonObjectFromOutputText(rawText: string): Record<string, any> | null {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const candidates = [stripped];
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(stripped.slice(firstBrace, lastBrace + 1));
+  }
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+function extractCitationSourcesFromInteraction(interaction: any): CharacterResearchSource[] {
+  const collected: CharacterResearchSource[] = [];
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (const step of steps) {
+    if (step?.type !== 'model_output' || !Array.isArray(step.content)) continue;
+    for (const part of step.content) {
+      if (part?.type !== 'text' || !Array.isArray(part.annotations)) continue;
+      for (const ann of part.annotations) {
+        if (ann?.type === 'url_citation' && ann?.url) {
+          const url = String(ann.url).trim();
+          const inferred = inferCharacterSourceTrustTierServer(url);
+          collected.push({
+            title: String(ann.title || inferred.domain || 'Web Source').trim(),
+            url,
+            domain: inferred.domain,
+            trustTier: inferred.trustTier,
+          });
+        }
+      }
+    }
+  }
+  return normalizeResearchSourcesServer(collected);
+}
+
+async function readCharacterResearchCache(
+  mainAdminClient: SupabaseClient
+): Promise<Record<string, CharacterResearchRecord>> {
+  try {
+    const { data, error } = await mainAdminClient
+      .from('ai_artwork_settings')
+      .select('cloudflare_last_error')
+      .eq('id', CHARACTER_RESEARCH_CACHE_ID)
+      .maybeSingle();
+    if (error || !data?.cloudflare_last_error) return {};
+    const parsed = JSON.parse(String(data.cloudflare_last_error));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeCharacterResearchCache(
+  mainAdminClient: SupabaseClient,
+  cacheMap: Record<string, CharacterResearchRecord>
+): Promise<void> {
+  try {
+    // Keep cache bounded to the 20+ known profiles
+    const entries = Object.entries(cacheMap)
+      .sort((a, b) => String(b[1]?.researchedAt || '').localeCompare(String(a[1]?.researchedAt || '')))
+      .slice(0, 40);
+    const bounded = Object.fromEntries(entries);
+    await mainAdminClient
+      .from('ai_artwork_settings')
+      .upsert(
+        {
+          id: CHARACTER_RESEARCH_CACHE_ID,
+          auto_enabled: true,
+          cloudflare_last_error: JSON.stringify(bounded),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+  } catch {
+    // Cache persistence failure should not mask a valid verified research result
+  }
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 6500): Promise<any | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'JTECMusicArtworkResearch/1.0 (https://naruto-official.com)',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function lookupCharacterViaPublicDatabases(
+  profile: NarutoCharacterProfile
+): Promise<{
+  ok: true;
+  record: CharacterResearchRecord;
+} | {
+  ok: false;
+  error: string;
+}> {
+  const wikiTitle = getCharacterWikiTitle(profile.name);
+  const encodedTitle = encodeURIComponent(wikiTitle);
+  const encodedWikiUnderscore = encodeURIComponent(wikiTitle.replace(/\s+/g, '_'));
+  const sources: CharacterResearchSource[] = [];
+  const extractedTexts: string[] = [];
+
+  // 1. Narutopedia MediaWiki API (reputable Naruto character database)
+  const narutopediaApiUrl = `https://naruto.fandom.com/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles=${encodedTitle}`;
+  const fandomJson = await fetchJsonWithTimeout(narutopediaApiUrl);
+  const pages = fandomJson?.query?.pages;
+  if (pages && typeof pages === 'object') {
+    const firstPage = Object.values(pages)[0] as any;
+    const extract = String(firstPage?.extract || '').trim();
+    const resolvedTitle = String(firstPage?.title || wikiTitle).trim();
+    if (!firstPage?.missing && extract && isAuthenticNarutoCharacterText(profile.name, extract)) {
+      const appearance = extractAppearanceSectionText(extract);
+      if (appearance.length >= 30) {
+        extractedTexts.push(appearance);
+        const pageUrl = `https://naruto.fandom.com/wiki/${encodeURIComponent(resolvedTitle.replace(/\s+/g, '_'))}`;
+        sources.push({
+          title: `${resolvedTitle} — Narutopedia`,
+          url: pageUrl,
+          domain: 'naruto.fandom.com',
+          trustTier: 'database',
+        });
+      }
+    }
+  }
+
+  // 2. English Wikipedia REST summary (encyclopedic cross-reference)
+  const wikiRestUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodedWikiUnderscore}`;
+  const wikiSummary = await fetchJsonWithTimeout(wikiRestUrl);
+  const wikiExtract = String(wikiSummary?.extract || '').trim();
+  if (wikiExtract && isAuthenticNarutoCharacterText(profile.name, wikiExtract)) {
+    extractedTexts.push(wikiExtract);
+    const canonicalUrl =
+      String(wikiSummary?.content_urls?.desktop?.page || '').trim() ||
+      `https://en.wikipedia.org/wiki/${encodedWikiUnderscore}`;
+    sources.push({
+      title: `${String(wikiSummary?.title || profile.name).trim()} — Wikipedia`,
+      url: canonicalUrl,
+      domain: 'en.wikipedia.org',
+      trustTier: 'encyclopedia',
+    });
+  }
+
+  const normalizedSources = normalizeResearchSourcesServer(sources);
+  if (normalizedSources.length === 0 || extractedTexts.length === 0) {
+    return {
+      ok: false,
+      error: `No verified reference data returned for "${profile.name}" from Narutopedia or Wikipedia.`,
+    };
+  }
+
+  const combined = extractedTexts.join(' ');
+  const faceStructure = pickFactSentences(
+    combined,
+    /\b(face|facial|skin|complexion|build|tall|slender|muscular|youthful|teenage|age|chin|jaw|expression|features)\b/i
+  );
+  const hairstyleAndColor = pickFactSentences(
+    combined,
+    /\b(hair|spiky|ponytail|braid|bangs|blonde|blond|black|pink|white|silver|red|orange|brown|blue|grey|gray|purple|locked|locks)\b/i
+  );
+  const eyes = pickFactSentences(
+    combined,
+    /\b(eye|eyes|iris|pupils|sharingan|mangeky|byakugan|rinnegan|sage|crimson|red|blue|green|purple|pearl|black|lavender|teal)\b/i
+  );
+  const clothingAndAccessories = pickFactSentences(
+    combined,
+    /\b(wears|wore|wearing|outfit|jacket|cloak|coat|vest|pants|shirt|robe|kimono|headband|forehead protector|sandal|gloves|wrap|bandages|armor|flak|tracksuit|jumpsuit|scarf|belt|pouch)\b/i
+  );
+  const distinctiveMarkings = pickFactSentences(
+    combined,
+    /\b(whisker|mark|marking|markings|scar|scars|tattoo|seal|diamond|kanji|lines|creases|tear-trough|wrinkles|piercing|piercings|rod|rods|horn|horns|fang|fangs|pupil|eyebrow|eyebrows|eyelid|eyelids)\b/i
+  );
+  const specificDetails = pickFactSentences(
+    combined,
+    /\b(emblem|symbol|crest|spiral|fan|sword|kunai|scroll|gourd|chakra|bijū|kurama|fox|nine-tails|cloak|tails|aura|lightning|mask|goggles|beads|collar|zipper)\b/i
+  );
+
+  const primaryVisualSnippet = splitSentencesClean(combined).slice(0, 3).join(' ').slice(0, 420);
+  const visualSummary =
+    [faceStructure, hairstyleAndColor, eyes, clothingAndAccessories, distinctiveMarkings]
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 480) || primaryVisualSnippet;
+
+  if (!visualSummary || visualSummary.length < 24) {
+    return {
+      ok: false,
+      error: `Reference pages for "${profile.name}" did not contain usable visual appearance details.`,
+    };
+  }
+
+  return {
+    ok: true,
+    record: {
+      character: profile.name,
+      verified: true,
+      faceStructure: faceStructure || '',
+      hairstyleAndColor: hairstyleAndColor || '',
+      eyes: eyes || '',
+      clothingAndAccessories: clothingAndAccessories || '',
+      distinctiveMarkings: distinctiveMarkings || '',
+      specificDetails: specificDetails || '',
+      visualSummary,
+      sources: normalizedSources,
+      researchMethod: 'reference_web_lookup',
+      researchedAt: new Date().toISOString(),
+      cached: false,
+    },
+  };
+}
+
+async function researchNarutoCharacter(
+  characterName: string,
+  mainAdminClient: SupabaseClient,
+  options: { forceRefresh?: boolean } = {}
+): Promise<
+  | { ok: true; record: CharacterResearchRecord; visualDescription: string }
+  | { ok: false; error: string }
+> {
+  const profile = findExactNarutoCharacterProfile(characterName);
+  if (!profile) {
+    return {
+      ok: false,
+      error: `Unknown Naruto character "${characterName}". Refusing to invent visual details or substitute another character.`,
+    };
+  }
+
+  const cacheKey = profile.name.toLowerCase();
+  const cacheMap = await readCharacterResearchCache(mainAdminClient);
+
+  if (!options.forceRefresh) {
+    const cached = cacheMap[cacheKey];
+    const ageMs = cached?.researchedAt ? Date.now() - Date.parse(String(cached.researchedAt)) : Infinity;
+    const hasSources = Array.isArray(cached?.sources) && cached.sources.length > 0;
+    if (
+      cached &&
+      cached.verified === true &&
+      cached.character === profile.name &&
+      hasSources &&
+      Number.isFinite(ageMs) &&
+      ageMs >= 0 &&
+      ageMs < CHARACTER_RESEARCH_CACHE_TTL_MS
+    ) {
+      const hydrated: CharacterResearchRecord = {
+        ...cached,
+        sources: normalizeResearchSourcesServer(cached.sources),
+        cached: true,
+      };
+      return {
+        ok: true,
+        record: hydrated,
+        visualDescription: buildVisualCharacterDescriptionFromResearchServer(hydrated),
+      };
+    }
+  }
+
+  // Primary: Gemini with Google Search grounding when configured
+  let geminiError = '';
+  try {
+    const gemini = await resolveServerGeminiKey(mainAdminClient);
+    if (gemini.apiKey) {
+      const ai = createServerGeminiClient(gemini.apiKey);
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction:
+            'You are a strict Naruto character visual reference researcher. Search official Naruto sources (naruto-official.com, viz.com, shonenjump.com, tv-tokyo.co.jp) first, then reputable character databases (naruto.fandom.com, myanimelist.net, anilist.co, en.wikipedia.org). Report ONLY factual visual identity details for the exact requested character in Shippuden era. Never invent details, never mix traits from another character, and return strict JSON only with keys: faceStructure, hairstyleAndColor, eyes, clothingAndAccessories, distinctiveMarkings, specificDetails, visualSummary.',
+          input: `Research the official visual appearance of "${profile.name}" from Naruto Shippuden. Return a single JSON object covering faceStructure, hairstyleAndColor, eyes, clothingAndAccessories, distinctiveMarkings, specificDetails, and visualSummary. Omit or leave empty any detail you cannot verify from search results.`,
+          tools: [{ type: 'google_search' }],
+          store: false,
+        }),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Gemini search timeout')), 12000)),
+      ]);
+
+      const rawOutput = String((interaction as any)?.output_text || '').trim();
+      const parsed = parseJsonObjectFromOutputText(rawOutput);
+      const citedSources = extractCitationSourcesFromInteraction(interaction);
+
+      if (parsed && citedSources.length > 0) {
+        const record: CharacterResearchRecord = {
+          character: profile.name,
+          verified: true,
+          faceStructure: String(parsed.faceStructure || '').trim().slice(0, 220),
+          hairstyleAndColor: String(parsed.hairstyleAndColor || '').trim().slice(0, 220),
+          eyes: String(parsed.eyes || '').trim().slice(0, 220),
+          clothingAndAccessories: String(parsed.clothingAndAccessories || '').trim().slice(0, 280),
+          distinctiveMarkings: String(parsed.distinctiveMarkings || '').trim().slice(0, 220),
+          specificDetails: String(parsed.specificDetails || '').trim().slice(0, 220),
+          visualSummary: String(parsed.visualSummary || '').trim().slice(0, 480),
+          sources: citedSources,
+          researchMethod: 'gemini_google_search',
+          researchedAt: new Date().toISOString(),
+          cached: false,
+        };
+        const visualDescription = buildVisualCharacterDescriptionFromResearchServer(record);
+        if (
+          record.faceStructure ||
+          record.hairstyleAndColor ||
+          record.eyes ||
+          record.clothingAndAccessories ||
+          record.visualSummary
+        ) {
+          if (!record.visualSummary) {
+            record.visualSummary = visualDescription.slice(0, 480);
+          }
+          cacheMap[cacheKey] = record;
+          await writeCharacterResearchCache(mainAdminClient, cacheMap);
+          return { ok: true, record, visualDescription };
+        }
+        geminiError = `Search returned insufficient visual traits for "${profile.name}".`;
+      } else if (!parsed) {
+        geminiError = `Search response for "${profile.name}" was not structured JSON.`;
+      } else {
+        geminiError = `Search returned no verifiable source URLs for "${profile.name}".`;
+      }
+    }
+  } catch (err: any) {
+    geminiError = err?.message || 'Gemini Google Search failed.';
+  }
+
+  // Secondary: Direct reputable public Naruto database lookup (Narutopedia + Wikipedia)
+  const dbLookup = await lookupCharacterViaPublicDatabases(profile);
+  if (dbLookup.ok) {
+    cacheMap[cacheKey] = dbLookup.record;
+    await writeCharacterResearchCache(mainAdminClient, cacheMap);
+    return {
+      ok: true,
+      record: dbLookup.record,
+      visualDescription: buildVisualCharacterDescriptionFromResearchServer(dbLookup.record),
+    };
+  }
+
+  const combinedReason = [geminiError, dbLookup.error].filter(Boolean).join(' | ');
+  return {
+    ok: false,
+    error: combinedReason || `Unable to verify visual references for "${profile.name}".`,
+  };
+}
+
+function selectNarutoCharacterProfileForSong(input: {
   catalog: string;
-  title?: string;
-  artist?: string;
+  cleanTitle: string;
+  cleanArtist: string;
   album?: string;
-  genre?: string;
+  genre: string;
   mood?: string;
-  fileName?: string;
+  lyrics?: string;
   geminiTheme?: string;
-  characterHint?: string;
-  excludeCharacters?: string[];
-  variationSeed?: string | number;
-  analysisSource?: ArtworkAnalysisSource;
   audioSummary?: string;
   audioEnergy?: 'low' | 'medium' | 'high';
   audioBrightness?: 'dark' | 'balanced' | 'bright';
+  characterHint?: string;
+  excludeCharacters?: string[];
+  characterCounts?: Record<string, number>;
+  variationSeed?: string | number;
 }): {
-  cleanTitle: string;
-  cleanArtist: string;
-  genre: string;
+  profile: (typeof MOOD_PROFILES)[number];
   mood: string;
-  moodTag: ArtworkMoodTag;
-  character: string;
-  expression: string;
-  pose: string;
-  scene: string;
-  style: string;
-  prompt: string;
-  promptSummary: string;
-  analysisSource: ArtworkAnalysisSource;
-  analysisSummary: string;
+  hash: number;
+  chosenProfile: NarutoCharacterProfile;
 } {
-  const fileClean = cleanTrackNoise(input.fileName || '');
-  const titleClean = cleanTrackNoise(input.title || '');
-  const cleanTitle =
-    titleClean && !/^(untitled|track|audio|song|unknown)$/i.test(titleClean)
-      ? titleClean
-      : fileClean || 'Untitled Track';
-
-  const rawArtist = String(input.artist || '').trim();
-  const cleanArtist =
-    rawArtist && !/^(unknown|unknown artist)$/i.test(rawArtist) ? rawArtist : 'Independent Artist';
-
-  const defaultGenre =
-    input.catalog === 'nasheed'
-      ? 'Nasheed'
-      : input.catalog === 'afrobeat'
-      ? 'Afrobeat'
-      : input.catalog === 'love_chill'
-      ? 'Love & Chill'
-      : 'Music';
-
-  const rawGenre = String(input.genre || '').trim();
-  const genre =
-    rawGenre && !/^(music|unknown|other|general)$/i.test(rawGenre) ? rawGenre : defaultGenre;
-
-  const combined = `${cleanTitle} ${cleanArtist} ${input.album || ''} ${genre} ${input.mood || ''} ${input.geminiTheme || ''} ${input.audioSummary || ''} ${input.catalog}`;
+  const combined = `${input.cleanTitle} ${input.cleanArtist} ${input.album || ''} ${input.genre} ${input.mood || ''} ${input.geminiTheme || ''} ${input.lyrics || ''} ${input.audioSummary || ''} ${input.catalog}`;
   let profile = MOOD_PROFILES.find((m) => m.tag === 'peaceful')!;
   let matched = false;
   for (const candidate of MOOD_PROFILES) {
@@ -1703,54 +3017,309 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   }
 
   const mood = String(input.mood || '').trim() || profile.mood;
-  const seedKey = `${input.catalog}:${cleanTitle}:${cleanArtist}:${genre}:${mood}:${input.variationSeed ?? 1}`;
+  const seedKey = `${input.catalog}:${input.cleanTitle}:${input.cleanArtist}:${input.genre}:${mood}:${input.variationSeed ?? 1}`;
   const hash = stableHashInt(seedKey);
 
   let chosenProfile: NarutoCharacterProfile | undefined;
   const hintClean = String(input.characterHint || '').trim().toLowerCase();
   if (hintClean && hintClean !== 'auto') {
-    chosenProfile = NARUTO_CHARACTER_PROFILES.find(
-      (p) => p.name.toLowerCase() === hintClean || p.name.toLowerCase().includes(hintClean)
-    );
+    chosenProfile = findExactNarutoCharacterProfile(hintClean);
   }
   if (!chosenProfile) {
     const moodMatches = NARUTO_CHARACTER_PROFILES.filter((p) => p.moodTags.includes(profile.tag));
-    const pool = moodMatches.length > 0 ? moodMatches : NARUTO_CHARACTER_PROFILES;
+    const basePool = moodMatches.length > 0 ? moodMatches : NARUTO_CHARACTER_PROFILES;
     const excluded = new Set((input.excludeCharacters || []).map((c) => c.trim().toLowerCase()));
-    const freshPool = pool.filter((p) => !excluded.has(p.name.toLowerCase()));
-    const activePool = freshPool.length > 0 ? freshPool : pool;
-    chosenProfile = activePool[hash % activePool.length];
+    const counts = input.characterCounts || {};
+    const getCount = (name: string) => Number(counts[name] ?? counts[name.toLowerCase()] ?? 0);
+
+    const freshMoodPool = basePool.filter((p) => !excluded.has(p.name.toLowerCase()));
+    const freshAllPool = NARUTO_CHARACTER_PROFILES.filter((p) => !excluded.has(p.name.toLowerCase()));
+    const candidatePool =
+      freshMoodPool.length > 0
+        ? freshMoodPool
+        : freshAllPool.length > 0
+        ? freshAllPool
+        : basePool;
+
+    let minCount = Infinity;
+    for (const p of candidatePool) {
+      const c = getCount(p.name);
+      if (c < minCount) minCount = c;
+    }
+    const balancedPool = candidatePool.filter((p) => getCount(p.name) === minCount);
+    chosenProfile = balancedPool[hash % balancedPool.length];
   }
 
-  const expression = chosenProfile.expressions[(hash >>> 4) % chosenProfile.expressions.length];
-  const pose = chosenProfile.poses[(hash >>> 7) % chosenProfile.poses.length];
-  const scene = chosenProfile.scenes[(hash >>> 10) % chosenProfile.scenes.length];
+  return { profile, mood, hash, chosenProfile };
+}
+
+function buildOriginalNinjaPromptFromMetadata(input: {
+  catalog: string;
+  songId?: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  genre?: string;
+  mood?: string;
+  lyrics?: string;
+  fileName?: string;
+  geminiTheme?: string;
+  characterHint?: string;
+  selectedCharacter?: string;
+  researchedCharacterDescription?: string;
+  excludeCharacters?: string[];
+  characterCounts?: Record<string, number>;
+  recentScenes?: string[];
+  avoidScenes?: string[];
+  avoidPoses?: string[];
+  avoidExpressions?: string[];
+  avoidCameraAngles?: string[];
+  avoidLightings?: string[];
+  avoidCompositions?: string[];
+  avoidScenarios?: ArtworkScenarioType[];
+  avoidPromptSignatures?: string[];
+  variationSeed?: string | number;
+  analysisSource?: ArtworkAnalysisSource;
+  audioSummary?: string;
+  audioEnergy?: 'low' | 'medium' | 'high';
+  audioBrightness?: 'dark' | 'balanced' | 'bright';
+}): {
+  cleanTitle: string;
+  cleanArtist: string;
+  genre: string;
+  mood: string;
+  moodTag: ArtworkMoodTag;
+  scenarioType: ArtworkScenarioType;
+  character: string;
+  expression: string;
+  pose: string;
+  scene: string;
+  cameraAngle: string;
+  lighting: string;
+  composition: string;
+  style: string;
+  prompt: string;
+  promptSummary: string;
+  generationSeed: number;
+  promptSignature: string;
+  analysisSource: ArtworkAnalysisSource;
+  analysisSummary: string;
+  usedLyrics: boolean;
+} {
+  const fileClean = cleanTrackNoise(input.fileName || '');
+  const titleClean = cleanTrackNoise(input.title || '');
+  const cleanTitle =
+    titleClean && !/^(untitled|track|audio|song|unknown)$/i.test(titleClean)
+      ? titleClean
+      : fileClean || 'Untitled Track';
+
+  const rawArtist = String(input.artist || '').trim();
+  const cleanArtist =
+    rawArtist && !/^(unknown|unknown artist)$/i.test(rawArtist) ? rawArtist : 'Independent Artist';
+
+  const defaultGenre =
+    input.catalog === 'nasheed'
+      ? 'Nasheed'
+      : input.catalog === 'afrobeat'
+      ? 'Afrobeat'
+      : input.catalog === 'love_chill'
+      ? 'Love & Chill'
+      : 'Music';
+
+  const rawGenre = String(input.genre || '').trim();
+  const genre =
+    rawGenre && !/^(music|unknown|other|general)$/i.test(rawGenre) ? rawGenre : defaultGenre;
+
+  const cleanLyrics = String(input.lyrics || '').trim().slice(0, 600);
+  const usedLyrics = cleanLyrics.length > 0;
+
+  const { profile, mood, hash, chosenProfile } = selectNarutoCharacterProfileForSong({
+    catalog: input.catalog,
+    cleanTitle,
+    cleanArtist,
+    album: input.album,
+    genre,
+    mood: input.mood,
+    lyrics: cleanLyrics,
+    geminiTheme: input.geminiTheme,
+    audioSummary: input.audioSummary,
+    audioEnergy: input.audioEnergy,
+    audioBrightness: input.audioBrightness,
+    characterHint: input.selectedCharacter || input.characterHint,
+    excludeCharacters: input.excludeCharacters,
+    characterCounts: input.characterCounts,
+    variationSeed: `${input.songId || ''}:${input.variationSeed ?? 1}`,
+  });
+
+  const generationSeed = (hash % 2147483000) + 1;
+
+  const avoidScenesSet = new Set(
+    [...(input.recentScenes || []), ...(input.avoidScenes || [])].map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+  const avoidPosesSet = new Set((input.avoidPoses || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const avoidExpressionsSet = new Set((input.avoidExpressions || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const avoidAnglesSet = new Set((input.avoidCameraAngles || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const avoidLightingsSet = new Set((input.avoidLightings || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const avoidCompositionsSet = new Set((input.avoidCompositions || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const avoidScenariosSet = new Set((input.avoidScenarios || []).map((s) => String(s).trim().toLowerCase()));
+  const avoidSignaturesSet = new Set((input.avoidPromptSignatures || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+
+  const allScenarios: ArtworkScenarioType[] = ['action', 'emotional', 'peaceful', 'dramatic', 'interaction'];
+  const preferredScenarios = profile.preferredScenarios.length > 0 ? profile.preferredScenarios : allScenarios;
+  const freshPreferredScenarios = preferredScenarios.filter((sc) => !avoidScenariosSet.has(sc));
+  const freshAllScenarios = allScenarios.filter((sc) => !avoidScenariosSet.has(sc));
+  const scenarioPool =
+    freshPreferredScenarios.length > 0
+      ? freshPreferredScenarios
+      : freshAllScenarios.length > 0
+      ? freshAllScenarios
+      : preferredScenarios;
+
+  let scenarioType: ArtworkScenarioType = scenarioPool[(hash >>> 2) % scenarioPool.length];
+  let expression = chosenProfile.expressions[0];
+  let pose = chosenProfile.poses[0];
+  let scene = chosenProfile.scenes[0];
+  let cameraAngle = chosenProfile.cameraAngles[0];
+  let lighting = CINEMATIC_LIGHTING_PROFILES[0].name;
+  let composition = CINEMATIC_COMPOSITIONS[0].name;
+  let promptSignature = '';
+
+  for (let attemptOffset = 0; attemptOffset < 12; attemptOffset++) {
+    scenarioType = scenarioPool[(hash + attemptOffset) % scenarioPool.length];
+    const scenarioConcepts = CINEMATIC_SCENARIO_CONCEPTS.filter((c) => c.scenarioType === scenarioType);
+    const matchingConceptPool = scenarioConcepts.length > 0 ? scenarioConcepts : CINEMATIC_SCENARIO_CONCEPTS;
+
+    const sceneCandidates = [
+      ...chosenProfile.scenes,
+      ...matchingConceptPool.map((c) => `${c.concept} in ${c.environment}`),
+      ...CINEMATIC_SCENARIO_CONCEPTS.map((c) => `${c.concept} in ${c.environment}`),
+    ];
+    scene = pickFreshCandidateServer(
+      sceneCandidates,
+      (s) => s,
+      avoidScenesSet,
+      (hash >>> 10) + attemptOffset * 3
+    );
+
+    const poseCandidates = [
+      ...chosenProfile.poses,
+      ...matchingConceptPool.map((c) => c.pose),
+      ...CINEMATIC_SCENARIO_CONCEPTS.map((c) => c.pose),
+    ];
+    pose = pickFreshCandidateServer(
+      poseCandidates,
+      (p) => p,
+      avoidPosesSet,
+      (hash >>> 7) + attemptOffset * 5
+    );
+
+    const expressionCandidates = [
+      ...chosenProfile.expressions,
+      ...matchingConceptPool.map((c) => c.expression),
+      ...CINEMATIC_SCENARIO_CONCEPTS.map((c) => c.expression),
+    ];
+    expression = pickFreshCandidateServer(
+      expressionCandidates,
+      (e) => e,
+      avoidExpressionsSet,
+      (hash >>> 4) + attemptOffset * 7
+    );
+
+    const scenarioAngles = CINEMATIC_CAMERA_ANGLES_EXTRA.filter((a) => a.scenarios.includes(scenarioType)).map(
+      (a) => a.angle
+    );
+    const angleCandidates = [
+      ...chosenProfile.cameraAngles,
+      ...scenarioAngles,
+      ...CINEMATIC_CAMERA_ANGLES_EXTRA.map((a) => a.angle),
+    ];
+    cameraAngle = pickFreshCandidateServer(
+      angleCandidates,
+      (a) => a,
+      avoidAnglesSet,
+      (hash >>> 13) + attemptOffset * 11
+    );
+
+    const scenarioLights = CINEMATIC_LIGHTING_PROFILES.filter((l) => l.scenarios.includes(scenarioType));
+    const lightCandidates = scenarioLights.length > 0
+      ? [...scenarioLights, ...CINEMATIC_LIGHTING_PROFILES]
+      : [...CINEMATIC_LIGHTING_PROFILES];
+    const pickedLight = pickFreshCandidateServer(
+      lightCandidates,
+      (l) => `${l.name}: ${l.descriptor}`,
+      avoidLightingsSet,
+      (hash >>> 16) + attemptOffset * 13
+    );
+    lighting = `${pickedLight.name}: ${pickedLight.descriptor}`;
+
+    const scenarioComps = CINEMATIC_COMPOSITIONS.filter((c) => c.scenarios.includes(scenarioType));
+    const compCandidates = scenarioComps.length > 0
+      ? [...scenarioComps, ...CINEMATIC_COMPOSITIONS]
+      : [...CINEMATIC_COMPOSITIONS];
+    const pickedComp = pickFreshCandidateServer(
+      compCandidates,
+      (c) => `${c.name}: ${c.descriptor}`,
+      avoidCompositionsSet,
+      (hash >>> 19) + attemptOffset * 17
+    );
+    composition = `${pickedComp.name}: ${pickedComp.descriptor}`;
+
+    promptSignature = computeSceneCompositionSignatureServer({
+      character: chosenProfile.name,
+      scenarioType,
+      scene,
+      pose,
+      expression,
+      cameraAngle,
+      lighting,
+      composition,
+    });
+    if (!avoidSignaturesSet.has(promptSignature)) {
+      break;
+    }
+  }
+
   const style = 'Naruto Shippuden-inspired anime';
 
-  const analysisSource: ArtworkAnalysisSource =
-    input.analysisSource === 'metadata_plus_audio_sample' || Boolean(input.audioSummary)
-      ? 'metadata_plus_audio_sample'
-      : 'metadata';
-  const analysisSummary =
-    analysisSource === 'metadata_plus_audio_sample' && input.audioSummary
-      ? `Metadata + bounded audio sample (${input.audioSummary})`
-      : 'Metadata inference only (audio waveform unavailable)';
+  const hasAudio =
+    input.analysisSource === 'metadata_plus_audio_sample' || Boolean(input.audioSummary);
+  const analysisSource: ArtworkAnalysisSource = hasAudio
+    ? 'metadata_plus_audio_sample'
+    : 'metadata';
+  const summaryParts: string[] = ['Metadata'];
+  if (usedLyrics) summaryParts.push('stored lyrics');
+  if (hasAudio && input.audioSummary) summaryParts.push(`bounded audio sample (${input.audioSummary})`);
+  const analysisSummary = hasAudio
+    ? summaryParts.join(' + ')
+    : usedLyrics
+    ? 'Metadata + stored lyrics (audio waveform unavailable)'
+    : 'Metadata inference only (no lyrics or audio waveform available)';
 
   const atmosphereParts = [profile.atmosphere];
   if (input.geminiTheme) atmosphereParts.push(input.geminiTheme);
-  if (input.audioSummary) atmosphereParts.push(`audio feel: ${input.audioSummary}`);
+  if (hasAudio && input.audioSummary) atmosphereParts.push(`audio feel: ${input.audioSummary}`);
   const atmosphere = atmosphereParts.join(', ');
   const negativeGuard =
-    'no copyrighted logos, no franchise title logos, no existing album covers, no copied movie screenshots, no official anime promo posters, no text, no letters, no watermark, no signature, no typography';
+    'no text, no letters, no watermark, no logo, no typography, no signature, no copyrighted logos, no existing album covers, no copied movie screenshots';
+
+  // Use the verified researched character visual identity verbatim when provided.
+  // Character research stays stored separately in job meta for transparency and auditability.
+  const researchedAnchor = String(input.researchedCharacterDescription || '').trim();
+  const characterVisualAnchor = researchedAnchor
+    ? `Verified character appearance: ${researchedAnchor}`
+    : chosenProfile.visual;
 
   const prompt = [
-    `Original Naruto Shippuden-inspired 2D anime album cover illustration in 1:1 square format crafted uniquely for the ${genre} track vibe (${mood}).`,
-    `Character & Direction: ${chosenProfile.name} — ${chosenProfile.visual}. Expression & emotion: ${expression}.`,
-    `Pose & Composition: ${pose}, distinctive framing and unique facial angle tailored for mobile thumbnail legibility (do not repeat generic front-facing portraits).`,
-    `Scene & Environment: ${scene}, expressive cel-shading and richly painted anime sky.`,
-    `Lighting & Color Harmony: ${atmosphere}; palette of ${profile.palette}.`,
-    `Art Quality: crisp hand-drawn Shippuden-era linework blended with atmospheric painterly depth, dramatic rim lighting, dynamic wind/particle storytelling.`,
-    `Strict Constraints: ${negativeGuard}.`,
+    `Original Naruto Shippuden-inspired theatrical anime film still, 1:1 square composition, single main character focus, distinct ${scenarioType} scene for track theme "${cleanTitle}" (${genre}).`,
+    `${characterVisualAnchor}.`,
+    `Signature detail: ${chosenProfile.signatureProps}.`,
+    `Expression: ${expression}.`,
+    `Pose & Camera: ${pose}; ${cameraAngle}.`,
+    `Environment: ${scene}, richly detailed hand-painted anime background and layered environmental storytelling.`,
+    `Lighting & Composition: ${lighting}; ${composition}.`,
+    `Mood & Palette (${mood}, ${genre} atmosphere): ${atmosphere}; cinematic color grading in ${profile.palette}, dramatic volumetric lighting and crisp shadows.`,
+    `Visual Craft: crisp hand-drawn Shippuden-era cel-shaded linework, expressive dynamic hair and cloth physics, atmospheric depth of field, movie-quality background art.`,
+    `Clean artwork constraints: ${negativeGuard}.`,
   ].join(' ');
 
   return {
@@ -1759,15 +3328,22 @@ function buildOriginalNinjaPromptFromMetadata(input: {
     genre,
     mood,
     moodTag: profile.tag,
+    scenarioType,
     character: chosenProfile.name,
     expression,
     pose,
     scene,
+    cameraAngle,
+    lighting,
+    composition,
     style,
     prompt,
     promptSummary: `${chosenProfile.name} · ${mood}`,
+    generationSeed,
+    promptSignature,
     analysisSource,
     analysisSummary,
+    usedLyrics,
   };
 }
 
@@ -1805,6 +3381,71 @@ function validateGeneratedImageBytesServer(bytes: Uint8Array): {
     return { ok: true, mimeType: 'image/webp', ext: 'webp' };
   }
   return { ok: false, error: 'Cloudflare response bytes did not match PNG, JPEG, or WebP header.' };
+}
+
+async function computeImageSignaturesServer(bytes: Uint8Array): Promise<{
+  imageHash: string;
+  bodySignature: string;
+}> {
+  let imageHash = '';
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    imageHash = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    imageHash = `fnv_${stableHashInt(Array.from(bytes.slice(0, 4096)).join(','))}`;
+  }
+
+  // 16-slice structural digest across image payload (skips container header) so distinct
+  // compressed PNG/JPEG streams never collide while identical/metadata-varied copies match.
+  const bodyStart = Math.min(32, Math.floor(bytes.byteLength * 0.1));
+  const bodyLen = Math.max(16, bytes.byteLength - bodyStart);
+  const buckets = 16;
+  const parts: string[] = [];
+  for (let b = 0; b < buckets; b++) {
+    const start = bodyStart + Math.floor((b * bodyLen) / buckets);
+    const end = bodyStart + Math.floor(((b + 1) * bodyLen) / buckets);
+    let h = 0x811c9dc5;
+    for (let i = start; i < end; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193);
+    }
+    parts.push(((h >>> 16) & 0xffff).toString(16).padStart(4, '0'));
+  }
+  return {
+    imageHash,
+    bodySignature: `${bytes.byteLength}:${parts.join('')}`,
+  };
+}
+
+function areImageSignaturesNearDuplicate(
+  hashA: string | null | undefined,
+  bodyA: string | null | undefined,
+  hashB: string | null | undefined,
+  bodyB: string | null | undefined
+): boolean {
+  const ha = String(hashA || '').trim();
+  const hb = String(hashB || '').trim();
+  if (ha && hb && ha === hb) return true;
+
+  const ba = String(bodyA || '').trim();
+  const bb = String(bodyB || '').trim();
+  if (!ba || !bb) return false;
+  if (ba === bb) return true;
+
+  const sigA = ba.split(':')[1] || '';
+  const sigB = bb.split(':')[1] || '';
+  if (sigA.length === 64 && sigB.length === 64) {
+    let matchingSlices = 0;
+    for (let i = 0; i < 64; i += 4) {
+      if (sigA.slice(i, i + 4) === sigB.slice(i, i + 4)) {
+        matchingSlices += 1;
+      }
+    }
+    if (matchingSlices >= 10) return true;
+  }
+  return false;
 }
 
 function parseCloudflareRateLimitServer(status: number, headers: Headers, errBody: any): {
@@ -1927,8 +3568,22 @@ async function analyzeSongIdentityForArtwork(
   catalog: string,
   mainAdminClient: SupabaseClient,
   options: {
+    songId?: string;
     characterHint?: string;
+    selectedCharacter?: string;
+    researchedCharacterDescription?: string;
     excludeCharacters?: string[];
+    characterCounts?: Record<string, number>;
+    recentScenes?: string[];
+    avoidScenes?: string[];
+    avoidPoses?: string[];
+    avoidExpressions?: string[];
+    avoidCameraAngles?: string[];
+    avoidLightings?: string[];
+    avoidCompositions?: string[];
+    avoidScenarios?: ArtworkScenarioType[];
+    avoidPromptSignatures?: string[];
+    variationSeed?: string | number;
     analysisSource?: ArtworkAnalysisSource;
     audioSummary?: string;
     audioEnergy?: 'low' | 'medium' | 'high';
@@ -1939,20 +3594,28 @@ async function analyzeSongIdentityForArtwork(
   genre: string;
   mood: string;
   moodTag: ArtworkMoodTag;
+  scenarioType: ArtworkScenarioType;
   character: string;
   expression: string;
   pose: string;
   scene: string;
+  cameraAngle: string;
+  lighting: string;
+  composition: string;
   style: string;
   prompt: string;
   promptSummary: string;
+  generationSeed: number;
+  promptSignature: string;
   analysisSource: ArtworkAnalysisSource;
   analysisSummary: string;
+  usedLyrics: boolean;
 }> {
   const rawTitle = String(song.title || '').trim();
   const rawArtist = String(song.artist || '').trim();
   const rawGenre = String(song.genre || '').trim();
   const rawMood = String(song.mood || '').trim();
+  const rawLyrics = String(song.lyrics || song.lyric_text || '').trim().slice(0, 600);
   const fileName = String(song.file_name || '').trim();
 
   const mbGenre = options.musicBrainzGenre?.trim() || (await fetchMusicBrainzTagHintBestEffort(rawTitle || fileName, rawArtist));
@@ -1968,8 +3631,8 @@ async function analyzeSongIdentityForArtwork(
         ai.interactions.create({
           model: 'gemini-4-hydrogen',
           system_instruction:
-            'Extract concise genre, 2-word mood, and 4-word visual atmospheric theme for Naruto Shippuden-inspired anime album cover art. Return strict JSON only.',
-          input: `Catalog: ${catalog}\nTitle: ${rawTitle}\nArtist: ${rawArtist}\nGenre: ${rawGenre}\nFile: ${fileName}\nMusicBrainz Tag: ${mbGenre || 'none'}`,
+            'Extract concise genre, 2-word mood, and 4-word visual atmospheric theme for Naruto Shippuden-inspired anime album cover art. Do not invent lyrics. Return strict JSON only.',
+          input: `Catalog: ${catalog}\nTitle: ${rawTitle}\nArtist: ${rawArtist}\nGenre: ${rawGenre}\nFile: ${fileName}\nMusicBrainz Tag: ${mbGenre || 'none'}${rawLyrics ? `\nStored Lyrics Snippet: ${rawLyrics}` : ''}`,
           store: false,
           response_format: {
             type: 'text',
@@ -2000,16 +3663,30 @@ async function analyzeSongIdentityForArtwork(
 
   return buildOriginalNinjaPromptFromMetadata({
     catalog,
+    songId: options.songId || String(song.id || ''),
     title: rawTitle,
     artist: rawArtist,
     album: String(song.album || '').trim(),
     genre: geminiGenre || mbGenre || rawGenre,
     mood: geminiMood || rawMood,
+    lyrics: rawLyrics,
     fileName,
     geminiTheme,
     characterHint: options.characterHint,
+    selectedCharacter: options.selectedCharacter,
+    researchedCharacterDescription: options.researchedCharacterDescription,
     excludeCharacters: options.excludeCharacters,
-    variationSeed: `${song.id || ''}_${Date.now()}`,
+    characterCounts: options.characterCounts,
+    recentScenes: options.recentScenes,
+    avoidScenes: options.avoidScenes,
+    avoidPoses: options.avoidPoses,
+    avoidExpressions: options.avoidExpressions,
+    avoidCameraAngles: options.avoidCameraAngles,
+    avoidLightings: options.avoidLightings,
+    avoidCompositions: options.avoidCompositions,
+    avoidScenarios: options.avoidScenarios,
+    avoidPromptSignatures: options.avoidPromptSignatures,
+    variationSeed: options.variationSeed ?? `${song.id || ''}_${Date.now()}`,
     analysisSource: options.analysisSource,
     audioSummary: options.audioSummary,
     audioEnergy: options.audioEnergy,
@@ -2292,6 +3969,9 @@ async function processArtworkQueueBatch(params: {
   blockedUntil: string | null;
   reason?: string;
   lastError?: string | null;
+  remainingPending?: number;
+  remainingDueRetryWait?: number;
+  hasMoreWork?: boolean;
   lastJob?: {
     id: string;
     song_id: string;
@@ -2303,6 +3983,8 @@ async function processArtworkQueueBatch(params: {
     review_status: 'pending_review' | 'approved' | 'applied' | 'rejected' | null;
     applied: boolean;
     staged_for_review: boolean;
+    research_status?: CharacterResearchStatus | null;
+    character?: string | null;
   } | null;
 }> {
   const { mainAdminClient, mainUserClient, targetProjectFilter, targetJobId, forceRunRetryWait } = params;
@@ -2391,24 +4073,91 @@ async function processArtworkQueueBatch(params: {
     // Proceed cleanly to atomic optimistic claim below
   }
 
-  // Read recent generated characters so consecutive songs never repeat the same character/face
+  // Read recent generated characters, per-character creative history, and image fingerprints
+  // so every character rotates evenly AND every song gets a genuinely distinct cinematic scene & image
   const recentCharacters: string[] = [];
+  const characterCounts: Record<string, number> = {};
+  const recentScenes: string[] = [];
+  interface CharAvoidBucket {
+    scenes: string[];
+    poses: string[];
+    expressions: string[];
+    cameraAngles: string[];
+    lightings: string[];
+    compositions: string[];
+    scenarios: ArtworkScenarioType[];
+    promptSignatures: string[];
+  }
+  const perCharAvoid: Record<string, CharAvoidBucket> = {};
+  const seenImages: Array<{
+    jobId: string;
+    songId: string;
+    imageHash: string;
+    bodySignature: string;
+    coverUrl: string;
+  }> = [];
+  const pushUniqueStr = (arr: string[], val: string | null | undefined, cap = 24) => {
+    const clean = String(val || '').trim();
+    if (clean && !arr.includes(clean) && arr.length < cap) arr.push(clean);
+  };
+  const ensureCharBucket = (charName: string): CharAvoidBucket => {
+    if (!perCharAvoid[charName]) {
+      perCharAvoid[charName] = {
+        scenes: [],
+        poses: [],
+        expressions: [],
+        cameraAngles: [],
+        lightings: [],
+        compositions: [],
+        scenarios: [],
+        promptSignatures: [],
+      };
+    }
+    return perCharAvoid[charName];
+  };
+  const recordMetaIntoBucket = (bucket: CharAvoidBucket, m: ArtworkJobMeta) => {
+    pushUniqueStr(bucket.scenes, m.scene, 24);
+    pushUniqueStr(bucket.poses, m.pose, 24);
+    pushUniqueStr(bucket.expressions, m.expression, 24);
+    pushUniqueStr(bucket.cameraAngles, m.cameraAngle, 24);
+    pushUniqueStr(bucket.lightings, m.lighting, 24);
+    pushUniqueStr(bucket.compositions, m.composition, 24);
+    pushUniqueStr(bucket.promptSignatures, m.promptSignature, 40);
+    if (m.scenarioType && !bucket.scenarios.includes(m.scenarioType)) {
+      bucket.scenarios.push(m.scenarioType);
+    }
+  };
   try {
     const { data: recentRows } = await mainAdminClient
       .from('ai_artwork_jobs')
-      .select('prompt_summary')
+      .select('id, song_id, generated_cover_url, prompt_summary')
       .eq('status', 'completed')
       .order('completed_at', { ascending: false })
-      .limit(10);
+      .limit(150);
     for (const r of recentRows || []) {
       const m = parseArtworkJobMetaServer(r?.prompt_summary, 'completed', true);
-      if (m.character && !recentCharacters.includes(m.character)) {
-        recentCharacters.push(m.character);
+      if (m.character) {
+        characterCounts[m.character] = (characterCounts[m.character] || 0) + 1;
+        if (recentCharacters.length < 10 && !recentCharacters.includes(m.character)) {
+          recentCharacters.push(m.character);
+        }
+        recordMetaIntoBucket(ensureCharBucket(m.character), m);
       }
-      if (recentCharacters.length >= 6) break;
+      if (m.scene && recentScenes.length < 10 && !recentScenes.includes(m.scene)) {
+        recentScenes.push(m.scene);
+      }
+      if (!m.reusedFromJobId && (m.imageHash || m.bodySignature)) {
+        seenImages.push({
+          jobId: String(r?.id || ''),
+          songId: String(r?.song_id || ''),
+          imageHash: String(m.imageHash || ''),
+          bodySignature: String(m.bodySignature || ''),
+          coverUrl: String(r?.generated_cover_url || ''),
+        });
+      }
     }
   } catch {
-    // Non-blocking character variety lookup
+    // Non-blocking character variety & duplicate check lookup
   }
 
   let queueCandidates: Array<Record<string, any>> = [];
@@ -2467,6 +4216,8 @@ async function processArtworkQueueBatch(params: {
     review_status: 'pending_review' | 'approved' | 'applied' | 'rejected' | null;
     applied: boolean;
     staged_for_review: boolean;
+    research_status?: CharacterResearchStatus | null;
+    character?: string | null;
   } | null = null;
 
   for (const cand of queueCandidates) {
@@ -2549,6 +4300,37 @@ async function processArtworkQueueBatch(params: {
     }
 
     const targetClient = makeTargetClient(cfg);
+    let targetCharacterName = '';
+    let jobStage: 'researching' | 'generating' | 'uploading' = 'researching';
+    let researchRecordRef: CharacterResearchRecord | null = null;
+    let researchVisualSummaryRef = '';
+    let buildMetaPayload = (overrides: Partial<ArtworkJobMeta>): string =>
+      encodeArtworkJobMetaServer({
+        v: 2,
+        summary: targetCharacterName ? `${targetCharacterName} · Researching` : 'Researching',
+        character: targetCharacterName,
+        style: 'Naruto Shippuden-inspired anime',
+        expression: '',
+        pose: '',
+        scene: '',
+        prompt: '',
+        reviewStatus: 'pending_review',
+        applied: false,
+        appliedAt: null,
+        reviewedAt: null,
+        reviewNote: null,
+        previousCoverUrl: null,
+        autoApplied: false,
+        researchStatus: 'RESEARCHING',
+        researchVerified: false,
+        researchSummary: null,
+        researchSources: [],
+        researchMethod: null,
+        researchCached: false,
+        researchedAt: null,
+        researchError: null,
+        ...overrides,
+      });
 
     try {
       // 1. Re-fetch song row strictly from its target catalog (never cross-catalog)
@@ -2632,10 +4414,20 @@ async function processArtworkQueueBatch(params: {
         continue;
       }
 
-      // 2. Analyze track identity & build distinct Naruto Shippuden-inspired anime prompt
+      // 2. Research the selected Naruto character BEFORE building prompt or generating image
       const priorMeta = parseArtworkJobMetaServer(claimed.prompt_summary, claimed.status, false);
       const excludeForSong = [...recentCharacters];
-      // When regenerating an existing song, also avoid characters previously used for THIS song
+      const songAvoidBucket: CharAvoidBucket = {
+        scenes: [],
+        poses: [],
+        expressions: [],
+        cameraAngles: [],
+        lightings: [],
+        compositions: [],
+        scenarios: [],
+        promptSignatures: [],
+      };
+      // When regenerating an existing song, also avoid characters & scenes previously used for THIS song
       if (claimed.force_regenerate) {
         try {
           const { data: songHistory } = await mainAdminClient
@@ -2645,12 +4437,13 @@ async function processArtworkQueueBatch(params: {
             .eq('song_id', claimed.song_id)
             .eq('status', 'completed')
             .order('completed_at', { ascending: false })
-            .limit(8);
+            .limit(12);
           for (const h of songHistory || []) {
             const hm = parseArtworkJobMetaServer(h?.prompt_summary, 'completed', true);
             if (hm.character && !excludeForSong.includes(hm.character)) {
               excludeForSong.unshift(hm.character);
             }
+            recordMetaIntoBucket(songAvoidBucket, hm);
           }
         } catch {
           // Non-blocking per-song variety check
@@ -2663,24 +4456,40 @@ async function processArtworkQueueBatch(params: {
           ? audioHintMatch[1].trim()
           : undefined;
 
-      const analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient, {
+      const hadValidExistingCover = coverCheck.hasValidCover;
+      const preCleanTitle =
+        cleanTrackNoise(String(songRow.title || '').trim()) ||
+        cleanTrackNoise(String(songRow.file_name || '').trim()) ||
+        'Untitled Track';
+      const preSelection = selectNarutoCharacterProfileForSong({
+        catalog: project,
+        cleanTitle: preCleanTitle,
+        cleanArtist: String(songRow.artist || '').trim() || 'Independent Artist',
+        album: String(songRow.album || '').trim(),
+        genre: String(songRow.genre || '').trim() || 'Music',
+        mood: String(songRow.mood || '').trim(),
+        lyrics: String(songRow.lyrics || songRow.lyric_text || '').trim().slice(0, 600),
+        audioSummary: audioSummaryFromMeta,
         characterHint: priorMeta.character || undefined,
         excludeCharacters: excludeForSong,
-        analysisSource: priorMeta.analysisSource,
-        audioSummary: audioSummaryFromMeta,
+        characterCounts,
+        variationSeed: `${songRow.id || claimed.song_id}_${Date.now()}`,
       });
+      targetCharacterName = preSelection.chosenProfile.name;
 
-      const hadValidExistingCover = coverCheck.hasValidCover;
-      const buildMetaPayload = (overrides: Partial<ArtworkJobMeta>): string =>
+      jobStage = 'researching';
+      researchRecordRef = null;
+      researchVisualSummaryRef = '';
+      buildMetaPayload = (overrides: Partial<ArtworkJobMeta>): string =>
         encodeArtworkJobMetaServer({
           v: 2,
-          summary: analysis.promptSummary,
-          character: analysis.character,
-          style: analysis.style,
-          expression: analysis.expression,
-          pose: analysis.pose,
-          scene: analysis.scene,
-          prompt: analysis.prompt,
+          summary: `${targetCharacterName} · Researching`,
+          character: targetCharacterName,
+          style: 'Naruto Shippuden-inspired anime',
+          expression: '',
+          pose: '',
+          scene: '',
+          prompt: '',
           reviewStatus: 'pending_review',
           applied: false,
           appliedAt: null,
@@ -2688,40 +4497,243 @@ async function processArtworkQueueBatch(params: {
           reviewNote: null,
           previousCoverUrl: hadValidExistingCover ? currentCover : null,
           autoApplied: false,
-          analysisSource: analysis.analysisSource,
-          analysisSummary: analysis.analysisSummary,
+          analysisSource: priorMeta.analysisSource,
+          analysisSummary: priorMeta.analysisSummary,
+          researchStatus: 'RESEARCHING',
+          researchVerified: false,
+          researchSummary: null,
+          researchSources: [],
+          researchMethod: null,
+          researchCached: false,
+          researchedAt: null,
+          researchError: null,
           ...overrides,
         });
 
+      // Lifecycle Step 1: RESEARCHING
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({
+          status: 'analyzing',
+          prompt_summary: buildMetaPayload({ researchStatus: 'RESEARCHING' }),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id);
+
+      const researchOutcome = await researchNarutoCharacter(targetCharacterName, mainAdminClient);
+      if (!researchOutcome.ok) {
+        const researchErrMsg = `Character research failed for ${targetCharacterName}: ${researchOutcome.error}`;
+        const maxAttempts = Number(claimed.max_attempts) || 5;
+        const failedMeta = buildMetaPayload({
+          summary: `${targetCharacterName} · Research Failed`,
+          researchStatus: 'RESEARCH_FAILED',
+          researchVerified: false,
+          researchError: researchOutcome.error,
+        });
+        if (nextAttempts < maxAttempts) {
+          const delaySec = Math.min(900, 15 * Math.pow(2, nextAttempts - 1));
+          await mainAdminClient
+            .from('ai_artwork_jobs')
+            .update({
+              status: 'retry_wait',
+              next_retry_at: new Date(Date.now() + delaySec * 1000).toISOString(),
+              prompt_summary: failedMeta,
+              error_message: researchErrMsg,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', claimed.id);
+          retryWait += 1;
+          lastError = researchErrMsg;
+          lastJob = {
+            id: claimed.id,
+            song_id: claimed.song_id,
+            target_project: project,
+            status: 'retry_wait',
+            error_message: researchErrMsg,
+            generated_cover_path: null,
+            generated_cover_url: null,
+            review_status: null,
+            applied: false,
+            staged_for_review: false,
+            research_status: 'RESEARCH_FAILED',
+            character: targetCharacterName,
+          };
+        } else {
+          await mainAdminClient
+            .from('ai_artwork_jobs')
+            .update({
+              status: 'failed',
+              prompt_summary: failedMeta,
+              error_message: researchErrMsg,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', claimed.id);
+          await appendArtworkNotification(
+            mainAdminClient,
+            {
+              type: 'failed',
+              title: 'Character research failed',
+              message: `${songRow.title || claimed.song_title || 'Track'}: ${researchErrMsg}`,
+              jobId: claimed.id,
+              songId: claimed.song_id,
+              songTitle: claimed.song_title || songRow.title || 'Track',
+              targetProject: project,
+              coverUrl: null,
+            },
+            [cf.apiToken, cf.accountId]
+          );
+          failed += 1;
+          lastError = researchErrMsg;
+          lastJob = {
+            id: claimed.id,
+            song_id: claimed.song_id,
+            target_project: project,
+            status: 'failed',
+            error_message: researchErrMsg,
+            generated_cover_path: null,
+            generated_cover_url: null,
+            review_status: null,
+            applied: false,
+            staged_for_review: false,
+            research_status: 'RESEARCH_FAILED',
+            character: targetCharacterName,
+          };
+        }
+        continue;
+      }
+
+      researchRecordRef = researchOutcome.record;
+      researchVisualSummaryRef = researchOutcome.visualDescription;
+
+      // Lifecycle Step 2: CHARACTER_VERIFIED (stored strictly separate from final prompt)
+      await mainAdminClient
+        .from('ai_artwork_jobs')
+        .update({
+          status: 'analyzing',
+          prompt_summary: buildMetaPayload({
+            summary: `${researchRecordRef.character} · Character Verified`,
+            character: researchRecordRef.character,
+            researchStatus: 'CHARACTER_VERIFIED',
+            researchVerified: true,
+            researchSummary: researchVisualSummaryRef,
+            researchSources: researchRecordRef.sources,
+            researchMethod: researchRecordRef.researchMethod,
+            researchCached: Boolean(researchRecordRef.cached),
+            researchedAt: researchRecordRef.researchedAt,
+            researchError: null,
+          }),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id);
+
+      const charBucket = perCharAvoid[researchRecordRef.character];
+      const combinedAvoidScenes = Array.from(new Set([...(charBucket?.scenes || []), ...songAvoidBucket.scenes, ...recentScenes]));
+      const combinedAvoidPoses = Array.from(new Set([...(charBucket?.poses || []), ...songAvoidBucket.poses]));
+      const combinedAvoidExpressions = Array.from(new Set([...(charBucket?.expressions || []), ...songAvoidBucket.expressions]));
+      const combinedAvoidCameraAngles = Array.from(new Set([...(charBucket?.cameraAngles || []), ...songAvoidBucket.cameraAngles]));
+      const combinedAvoidLightings = Array.from(new Set([...(charBucket?.lightings || []), ...songAvoidBucket.lightings]));
+      const combinedAvoidCompositions = Array.from(new Set([...(charBucket?.compositions || []), ...songAvoidBucket.compositions]));
+      const combinedAvoidScenarios = Array.from(new Set([...(charBucket?.scenarios || []), ...songAvoidBucket.scenarios])) as ArtworkScenarioType[];
+      const combinedAvoidPromptSignatures = Array.from(new Set([...(charBucket?.promptSignatures || []), ...songAvoidBucket.promptSignatures]));
+
+      let analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient, {
+        songId: String(claimed.song_id || songRow.id || ''),
+        selectedCharacter: researchRecordRef.character,
+        researchedCharacterDescription: researchVisualSummaryRef,
+        characterHint: researchRecordRef.character,
+        excludeCharacters: excludeForSong,
+        characterCounts,
+        recentScenes,
+        avoidScenes: combinedAvoidScenes,
+        avoidPoses: combinedAvoidPoses,
+        avoidExpressions: combinedAvoidExpressions,
+        avoidCameraAngles: combinedAvoidCameraAngles,
+        avoidLightings: combinedAvoidLightings,
+        avoidCompositions: combinedAvoidCompositions,
+        avoidScenarios: combinedAvoidScenarios,
+        avoidPromptSignatures: combinedAvoidPromptSignatures,
+        variationSeed: `${claimed.id}_${claimed.song_id}_${nextAttempts}_${Date.now()}`,
+        analysisSource: priorMeta.analysisSource,
+        audioSummary: audioSummaryFromMeta,
+      });
+
+      const makeMetaBuilder =
+        (curAnalysis: typeof analysis) =>
+        (overrides: Partial<ArtworkJobMeta>): string =>
+          encodeArtworkJobMetaServer({
+            v: 2,
+            summary: curAnalysis.promptSummary,
+            character: curAnalysis.character,
+            style: curAnalysis.style,
+            scenarioType: curAnalysis.scenarioType,
+            expression: curAnalysis.expression,
+            pose: curAnalysis.pose,
+            scene: curAnalysis.scene,
+            cameraAngle: curAnalysis.cameraAngle,
+            lighting: curAnalysis.lighting,
+            composition: curAnalysis.composition,
+            generationSeed: curAnalysis.generationSeed,
+            promptSignature: curAnalysis.promptSignature,
+            prompt: curAnalysis.prompt,
+            reviewStatus: 'pending_review',
+            applied: false,
+            appliedAt: null,
+            reviewedAt: null,
+            reviewNote: null,
+            previousCoverUrl: hadValidExistingCover ? currentCover : null,
+            autoApplied: false,
+            analysisSource: curAnalysis.analysisSource,
+            analysisSummary: curAnalysis.analysisSummary,
+            researchStatus: 'GENERATING',
+            researchVerified: true,
+            researchSummary: researchVisualSummaryRef,
+            researchSources: researchRecordRef?.sources || [],
+            researchMethod: researchRecordRef?.researchMethod || null,
+            researchCached: Boolean(researchRecordRef?.cached),
+            researchedAt: researchRecordRef?.researchedAt || null,
+            researchError: null,
+            imageHash: null,
+            bodySignature: null,
+            reusedFromJobId: null,
+            ...overrides,
+          });
+      buildMetaPayload = makeMetaBuilder(analysis);
+
+      // Lifecycle Step 3: GENERATING
+      jobStage = 'generating';
       await mainAdminClient
         .from('ai_artwork_jobs')
         .update({
           status: 'generating',
           analyzed_genre: analysis.genre,
           analyzed_mood: analysis.mood,
-          prompt_summary: buildMetaPayload({ reviewStatus: 'pending_review', applied: false }),
+          prompt_summary: buildMetaPayload({
+            researchStatus: 'GENERATING',
+            reviewStatus: 'pending_review',
+            applied: false,
+          }),
           updated_at: new Date().toISOString(),
         })
         .eq('id', claimed.id);
 
       // 3. Call Cloudflare Workers AI FLUX.1 schnell
-      const gen = await generateCoverWithCloudflareFlux({
+      let gen = await generateCoverWithCloudflareFlux({
         accountId: cf.accountId,
         apiToken: cf.apiToken,
         prompt: analysis.prompt,
       });
 
-      if (!gen.ok) {
-        if (gen.rateLimited || gen.dailyExhausted) {
-          const retryIso = gen.retryAfterIso || new Date(Date.now() + 120_000).toISOString();
+      const handleFluxFailure = async (fluxRes: Extract<Awaited<ReturnType<typeof generateCoverWithCloudflareFlux>>, { ok: false }>): Promise<'throttled' | 'continue'> => {
+        if (fluxRes.rateLimited || fluxRes.dailyExhausted) {
+          const retryIso = fluxRes.retryAfterIso || new Date(Date.now() + 120_000).toISOString();
           await mainAdminClient
             .from('ai_artwork_settings')
             .upsert(
               {
                 id: 'default',
                 cloudflare_daily_blocked_until: retryIso,
-                cloudflare_last_error: gen.error,
-                cloudflare_ratelimit_remaining: gen.remaining,
+                cloudflare_last_error: fluxRes.error,
+                cloudflare_ratelimit_remaining: fluxRes.remaining,
                 cloudflare_ratelimit_reset_at: retryIso,
                 updated_at: new Date().toISOString(),
               },
@@ -2734,7 +4746,7 @@ async function processArtworkQueueBatch(params: {
               status: 'retry_wait',
               attempts: Math.max(0, nextAttempts - 1),
               next_retry_at: retryIso,
-              error_message: gen.error,
+              error_message: fluxRes.error,
               updated_at: new Date().toISOString(),
             })
             .eq('id', claimed.id);
@@ -2743,8 +4755,8 @@ async function processArtworkQueueBatch(params: {
             mainAdminClient,
             {
               type: 'quota_paused',
-              title: gen.dailyExhausted ? 'Daily quota reached — paused' : 'Cloudflare rate limit — waiting',
-              message: `${gen.error} Pending jobs remain queued and resume after ${new Date(retryIso).toLocaleString()}.`,
+              title: fluxRes.dailyExhausted ? 'Daily quota reached — paused' : 'Cloudflare rate limit — waiting',
+              message: `${fluxRes.error} Pending jobs remain queued and resume after ${new Date(retryIso).toLocaleString()}.`,
               jobId: claimed.id,
               songId: claimed.song_id,
               songTitle: claimed.song_title || songRow.title || 'Track',
@@ -2757,21 +4769,21 @@ async function processArtworkQueueBatch(params: {
           retryWait += 1;
           throttled = true;
           blockedUntil = retryIso;
-          stopReason = gen.error;
-          lastError = gen.error;
+          stopReason = fluxRes.error;
+          lastError = fluxRes.error;
           lastJob = {
             id: claimed.id,
             song_id: claimed.song_id,
             target_project: project,
             status: 'retry_wait',
-            error_message: gen.error,
+            error_message: fluxRes.error,
             generated_cover_path: null,
             generated_cover_url: null,
             review_status: null,
             applied: false,
             staged_for_review: false,
           };
-          break;
+          return 'throttled';
         }
 
         const maxAttempts = Number(claimed.max_attempts) || 5;
@@ -2783,30 +4795,34 @@ async function processArtworkQueueBatch(params: {
             .update({
               status: 'retry_wait',
               next_retry_at: retryIso,
-              error_message: gen.error,
+              prompt_summary: buildMetaPayload({ researchStatus: 'GENERATION_FAILED' }),
+              error_message: fluxRes.error,
               updated_at: new Date().toISOString(),
             })
             .eq('id', claimed.id);
           retryWait += 1;
-          lastError = gen.error;
+          lastError = fluxRes.error;
           lastJob = {
             id: claimed.id,
             song_id: claimed.song_id,
             target_project: project,
             status: 'retry_wait',
-            error_message: gen.error,
+            error_message: fluxRes.error,
             generated_cover_path: null,
             generated_cover_url: null,
             review_status: null,
             applied: false,
             staged_for_review: false,
+            research_status: 'GENERATION_FAILED',
+            character: analysis.character,
           };
         } else {
           await mainAdminClient
             .from('ai_artwork_jobs')
             .update({
               status: 'failed',
-              error_message: gen.error,
+              prompt_summary: buildMetaPayload({ researchStatus: 'GENERATION_FAILED' }),
+              error_message: fluxRes.error,
               updated_at: new Date().toISOString(),
             })
             .eq('id', claimed.id);
@@ -2815,7 +4831,7 @@ async function processArtworkQueueBatch(params: {
             {
               type: 'failed',
               title: 'Cover generation failed',
-              message: `${songRow.title || claimed.song_title || 'Track'}: ${gen.error}`,
+              message: `${songRow.title || claimed.song_title || 'Track'}: ${fluxRes.error}`,
               jobId: claimed.id,
               songId: claimed.song_id,
               songTitle: claimed.song_title || songRow.title || 'Track',
@@ -2825,21 +4841,174 @@ async function processArtworkQueueBatch(params: {
             [cf.apiToken, cf.accountId]
           );
           failed += 1;
-          lastError = gen.error;
+          lastError = fluxRes.error;
           lastJob = {
             id: claimed.id,
             song_id: claimed.song_id,
             target_project: project,
             status: 'failed',
-            error_message: gen.error,
+            error_message: fluxRes.error,
             generated_cover_path: null,
             generated_cover_url: null,
             review_status: null,
             applied: false,
             staged_for_review: false,
+            research_status: 'GENERATION_FAILED',
+            character: analysis.character,
           };
         }
+        return 'continue';
+      };
+
+      if (!gen.ok) {
+        const outcome = await handleFluxFailure(gen);
+        if (outcome === 'throttled') break;
         continue;
+      }
+
+      // 3b. Binary & near-identical duplicate detection across prior generated covers (never assign/reuse automatically)
+      let { imageHash, bodySignature } = await computeImageSignaturesServer(gen.bytes);
+      const dupMatch = seenImages.find(
+        (s) => s.jobId !== claimed.id && areImageSignaturesNearDuplicate(imageHash, bodySignature, s.imageHash, s.bodySignature)
+      );
+
+      if (dupMatch) {
+        analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient, {
+          songId: String(claimed.song_id || songRow.id || ''),
+          selectedCharacter: researchRecordRef.character,
+          researchedCharacterDescription: researchVisualSummaryRef,
+          characterHint: researchRecordRef.character,
+          excludeCharacters: excludeForSong,
+          characterCounts,
+          recentScenes: [analysis.scene, ...recentScenes],
+          avoidScenes: Array.from(new Set([analysis.scene, ...combinedAvoidScenes])),
+          avoidPoses: Array.from(new Set([analysis.pose, ...combinedAvoidPoses])),
+          avoidExpressions: Array.from(new Set([analysis.expression, ...combinedAvoidExpressions])),
+          avoidCameraAngles: Array.from(new Set([analysis.cameraAngle, ...combinedAvoidCameraAngles])),
+          avoidLightings: Array.from(new Set([analysis.lighting, ...combinedAvoidLightings])),
+          avoidCompositions: Array.from(new Set([analysis.composition, ...combinedAvoidCompositions])),
+          avoidScenarios: Array.from(new Set([analysis.scenarioType, ...combinedAvoidScenarios])) as ArtworkScenarioType[],
+          avoidPromptSignatures: Array.from(new Set([analysis.promptSignature, ...combinedAvoidPromptSignatures])),
+          variationSeed: `dup_retry_${claimed.id}_${Date.now()}_${Math.random()}`,
+          analysisSource: priorMeta.analysisSource,
+          audioSummary: audioSummaryFromMeta,
+        });
+        buildMetaPayload = makeMetaBuilder(analysis);
+        await mainAdminClient
+          .from('ai_artwork_jobs')
+          .update({
+            status: 'generating',
+            analyzed_genre: analysis.genre,
+            analyzed_mood: analysis.mood,
+            prompt_summary: buildMetaPayload({
+              researchStatus: 'GENERATING',
+              reviewStatus: 'pending_review',
+              applied: false,
+            }),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', claimed.id);
+
+        gen = await generateCoverWithCloudflareFlux({
+          accountId: cf.accountId,
+          apiToken: cf.apiToken,
+          prompt: analysis.prompt,
+        });
+        if (!gen.ok) {
+          const outcome = await handleFluxFailure(gen);
+          if (outcome === 'throttled') break;
+          continue;
+        }
+        const retrySigs = await computeImageSignaturesServer(gen.bytes);
+        imageHash = retrySigs.imageHash;
+        bodySignature = retrySigs.bodySignature;
+
+        const stillDup = seenImages.find(
+          (s) => s.jobId !== claimed.id && areImageSignaturesNearDuplicate(imageHash, bodySignature, s.imageHash, s.bodySignature)
+        );
+        if (stillDup) {
+          const dupErr = 'Duplicate or near-identical artwork detected across songs; refused to reuse existing image.';
+          const maxAttempts = Number(claimed.max_attempts) || 5;
+          if (nextAttempts < maxAttempts) {
+            const delaySec = Math.min(900, 15 * Math.pow(2, nextAttempts - 1));
+            const retryIso = new Date(Date.now() + delaySec * 1000).toISOString();
+            await mainAdminClient
+              .from('ai_artwork_jobs')
+              .update({
+                status: 'retry_wait',
+                next_retry_at: retryIso,
+                prompt_summary: buildMetaPayload({
+                  researchStatus: 'GENERATION_FAILED',
+                  imageHash,
+                  bodySignature,
+                }),
+                error_message: dupErr,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', claimed.id);
+            retryWait += 1;
+            lastError = dupErr;
+            lastJob = {
+              id: claimed.id,
+              song_id: claimed.song_id,
+              target_project: project,
+              status: 'retry_wait',
+              error_message: dupErr,
+              generated_cover_path: null,
+              generated_cover_url: null,
+              review_status: null,
+              applied: false,
+              staged_for_review: false,
+              research_status: 'GENERATION_FAILED',
+              character: analysis.character,
+            };
+          } else {
+            await mainAdminClient
+              .from('ai_artwork_jobs')
+              .update({
+                status: 'failed',
+                prompt_summary: buildMetaPayload({
+                  researchStatus: 'GENERATION_FAILED',
+                  imageHash,
+                  bodySignature,
+                }),
+                error_message: dupErr,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', claimed.id);
+            await appendArtworkNotification(
+              mainAdminClient,
+              {
+                type: 'failed',
+                title: 'Duplicate artwork rejected',
+                message: `${songRow.title || claimed.song_title || 'Track'}: ${dupErr}`,
+                jobId: claimed.id,
+                songId: claimed.song_id,
+                songTitle: claimed.song_title || songRow.title || 'Track',
+                targetProject: project,
+                coverUrl: null,
+              },
+              [cf.apiToken, cf.accountId]
+            );
+            failed += 1;
+            lastError = dupErr;
+            lastJob = {
+              id: claimed.id,
+              song_id: claimed.song_id,
+              target_project: project,
+              status: 'failed',
+              error_message: dupErr,
+              generated_cover_path: null,
+              generated_cover_url: null,
+              review_status: null,
+              applied: false,
+              staged_for_review: false,
+              research_status: 'GENERATION_FAILED',
+              character: analysis.character,
+            };
+          }
+          continue;
+        }
       }
 
       // Clear any stale cooldown and record remaining header count if available
@@ -2856,14 +5025,23 @@ async function processArtworkQueueBatch(params: {
           { onConflict: 'id' }
         );
 
-      // 4. Transition to 'saving': upload to target catalog's artwork bucket
+      // Lifecycle Step 4: UPLOADING
+      jobStage = 'uploading';
       await mainAdminClient
         .from('ai_artwork_jobs')
-        .update({ status: 'saving', updated_at: new Date().toISOString() })
+        .update({
+          status: 'saving',
+          prompt_summary: buildMetaPayload({
+            researchStatus: 'UPLOADING',
+            imageHash,
+            bodySignature,
+          }),
+          updated_at: new Date().toISOString(),
+        })
         .eq('id', claimed.id);
 
       const safeId = String(claimed.song_id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
-      const coverPath = `covers/ai_${safeId}_${Date.now()}.${gen.ext}`;
+      const coverPath = `covers/ai_${safeId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${gen.ext}`;
 
       const { error: uploadErr } = await targetClient.storage
         .from(cfg.artworkBucket)
@@ -2904,10 +5082,13 @@ async function processArtworkQueueBatch(params: {
             generated_cover_path: coverPath,
             generated_cover_url: trustedPublicUrl,
             prompt_summary: buildMetaPayload({
+              researchStatus: 'COMPLETED',
               reviewStatus: 'pending_review',
               applied: false,
               autoApplied: false,
               previousCoverUrl: recheckedCoverCheck.validCoverUrl,
+              imageHash,
+              bodySignature,
             }),
             error_message: null,
             completed_at: doneIso,
@@ -2955,6 +5136,8 @@ async function processArtworkQueueBatch(params: {
           review_status: 'pending_review',
           applied: false,
           staged_for_review: true,
+          research_status: 'COMPLETED',
+          character: analysis.character,
         };
         continue;
       }
@@ -2981,10 +5164,13 @@ async function processArtworkQueueBatch(params: {
           generated_cover_path: coverPath,
           generated_cover_url: trustedPublicUrl,
           prompt_summary: buildMetaPayload({
+            researchStatus: 'COMPLETED',
             reviewStatus: 'applied',
             applied: true,
             appliedAt: doneIso,
             autoApplied: true,
+            imageHash,
+            bodySignature,
           }),
           error_message: null,
           completed_at: doneIso,
@@ -3031,10 +5217,24 @@ async function processArtworkQueueBatch(params: {
         review_status: 'applied',
         applied: true,
         staged_for_review: false,
+        research_status: 'COMPLETED',
+        character: analysis.character,
       };
     } catch (jobErr: any) {
       const msg = sanitizeSecretMessage(jobErr, cf.apiToken, cf.accountId, cfg.adminKey);
       lastError = msg;
+      const failureStageStatus: CharacterResearchStatus =
+        jobStage === 'uploading'
+          ? 'UPLOAD_FAILED'
+          : jobStage === 'generating'
+          ? 'GENERATION_FAILED'
+          : 'RESEARCH_FAILED';
+      const failedMeta = buildMetaPayload({
+        researchStatus: failureStageStatus,
+        ...(failureStageStatus === 'RESEARCH_FAILED'
+          ? { researchVerified: false, researchError: msg }
+          : {}),
+      });
       const maxAttempts = Number(claimed.max_attempts) || 5;
       if (nextAttempts < maxAttempts) {
         const delaySec = Math.min(900, 15 * Math.pow(2, nextAttempts - 1));
@@ -3043,6 +5243,7 @@ async function processArtworkQueueBatch(params: {
           .update({
             status: 'retry_wait',
             next_retry_at: new Date(Date.now() + delaySec * 1000).toISOString(),
+            prompt_summary: failedMeta,
             error_message: msg,
             updated_at: new Date().toISOString(),
           })
@@ -3059,12 +5260,15 @@ async function processArtworkQueueBatch(params: {
           review_status: null,
           applied: false,
           staged_for_review: false,
+          research_status: failureStageStatus,
+          character: researchRecordRef?.character || targetCharacterName,
         };
       } else {
         await mainAdminClient
           .from('ai_artwork_jobs')
           .update({
             status: 'failed',
+            prompt_summary: failedMeta,
             error_message: msg,
             updated_at: new Date().toISOString(),
           })
@@ -3073,7 +5277,12 @@ async function processArtworkQueueBatch(params: {
           mainAdminClient,
           {
             type: 'failed',
-            title: 'Cover generation failed',
+            title:
+              failureStageStatus === 'UPLOAD_FAILED'
+                ? 'Cover upload failed'
+                : failureStageStatus === 'RESEARCH_FAILED'
+                ? 'Character research failed'
+                : 'Cover generation failed',
             message: `${claimed.song_title || 'Track'}: ${msg}`,
             jobId: claimed.id,
             songId: claimed.song_id,
@@ -3095,9 +5304,36 @@ async function processArtworkQueueBatch(params: {
           review_status: null,
           applied: false,
           staged_for_review: false,
+          research_status: failureStageStatus,
+          character: researchRecordRef?.character || targetCharacterName,
         };
       }
     }
+  }
+
+  // Report exact remaining eligible work so sequential drain clients never stop early or drop jobs
+  let remainingPending = 0;
+  let remainingDueRetryWait = 0;
+  try {
+    const checkNowIso = new Date().toISOString();
+    let pendQ = mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'pending');
+    let retryQ = mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'retry_wait')
+      .or(`next_retry_at.is.null,next_retry_at.lte.${checkNowIso}`);
+    if (targetProjectFilter) {
+      pendQ = pendQ.eq('target_project', targetProjectFilter);
+      retryQ = retryQ.eq('target_project', targetProjectFilter);
+    }
+    const [pendRes, retryRes] = await Promise.all([pendQ, retryQ]);
+    remainingPending = Number(pendRes?.count) || 0;
+    remainingDueRetryWait = Number(retryRes?.count) || 0;
+  } catch {
+    // Non-blocking remaining-queue count lookup
   }
 
   return {
@@ -3109,6 +5345,9 @@ async function processArtworkQueueBatch(params: {
     blockedUntil,
     reason: stopReason,
     lastError,
+    remainingPending,
+    remainingDueRetryWait,
+    hasMoreWork: !throttled && remainingPending + remainingDueRetryWait > 0,
     lastJob,
   };
 }
@@ -3980,25 +6219,39 @@ Deno.serve(async (req: Request) => {
       jobsQuery = jobsQuery.eq('status', statusFilter);
     }
 
-    const [pendingCount, processingCount, retryWaitCount, completedCount, failedCount, jobsRes, statsRes, notifications] = await Promise.all([
+    const fetchAllStatsRows = async (): Promise<any[]> => {
+      const pageSize = 500;
+      const rows: any[] = [];
+      let scanOffset = 0;
+      while (true) {
+        let sq = auth.mainAdminClient
+          .from('ai_artwork_jobs')
+          .select('status, target_project, song_id, generated_cover_path, generated_cover_url, prompt_summary, analyzed_genre, analyzed_mood, completed_at')
+          .order('created_at', { ascending: false })
+          .range(scanOffset, scanOffset + pageSize - 1);
+        if (catalogFilter) sq = sq.eq('target_project', catalogFilter);
+        const pageRes = await sq;
+        if (pageRes?.error) break;
+        const batch = Array.isArray(pageRes?.data) ? pageRes.data : [];
+        rows.push(...batch);
+        if (batch.length < pageSize) break;
+        scanOffset += pageSize;
+      }
+      return rows;
+    };
+
+    const [pendingCount, processingCount, retryWaitCount, completedCount, failedCount, jobsRes, statsRows, notifications] = await Promise.all([
       countStatus(['pending']),
       countStatus(['analyzing', 'generating', 'saving']),
       countStatus(['retry_wait']),
       countStatus(['completed']),
       countStatus(['failed']),
       jobsQuery,
-      (() => {
-        let sq = auth.mainAdminClient
-          .from('ai_artwork_jobs')
-          .select('status, target_project, song_id, generated_cover_path, generated_cover_url, prompt_summary, analyzed_genre, analyzed_mood, completed_at')
-          .limit(2000);
-        if (catalogFilter) sq = sq.eq('target_project', catalogFilter);
-        return sq;
-      })(),
+      fetchAllStatsRows(),
       readArtworkNotifications(auth.mainAdminClient),
     ]);
 
-    const dailyStats = computeArtworkDailyStatsServer(Array.isArray(statsRes?.data) ? statsRes.data : []);
+    const dailyStats = computeArtworkDailyStatsServer(statsRows);
     const unreadNotifications = notifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
 
     return jsonResponse(
@@ -4284,6 +6537,150 @@ Deno.serve(async (req: Request) => {
     );
   }
 
+  if (action === 'artwork-reuse-existing') {
+    const sourceJobId = String(body?.sourceJobId || '').trim();
+    const targetProject = body?.targetProject as ManagedCatalogTarget;
+    const songId = String(body?.songId || '').trim();
+    const note = typeof body?.note === 'string' ? body.note.trim().slice(0, 240) : null;
+
+    if (!sourceJobId || !songId || !isManagedCatalogTarget(targetProject)) {
+      return jsonResponse(
+        400,
+        { error: 'Valid sourceJobId, targetProject, and songId are required.' },
+        corsHeaders
+      );
+    }
+
+    const targetCfg = getTargetProjectConfig(targetProject);
+    if (!targetCfg.isConfigured) {
+      return jsonResponse(
+        503,
+        { error: `Server credentials missing for ${targetCfg.label}.`, code: 'PROJECT_NOT_CONFIGURED' },
+        corsHeaders
+      );
+    }
+
+    const { data: sourceJob, error: srcErr } = await auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*')
+      .eq('id', sourceJobId)
+      .maybeSingle();
+
+    if (srcErr || !sourceJob) {
+      return jsonResponse(404, { error: 'Source artwork item not found.' }, corsHeaders);
+    }
+
+    const coverUrl = String(sourceJob.generated_cover_url || '').trim();
+    if (sourceJob.status !== 'completed' || !sourceJob.generated_cover_path || !hasValidRealCoverUrl(coverUrl)) {
+      return jsonResponse(400, { error: 'Source artwork job does not have a valid completed cover image.' }, corsHeaders);
+    }
+
+    if (!coverUrl.startsWith(targetCfg.url)) {
+      return jsonResponse(
+        400,
+        { error: 'Source cover URL origin does not match target catalog project.' },
+        corsHeaders
+      );
+    }
+
+    const targetClient = makeTargetClient(targetCfg);
+    const { data: songRow, error: songErr } = await targetClient
+      .from(targetCfg.tableName)
+      .select('*')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (songErr || !songRow) {
+      return jsonResponse(404, { error: songErr?.message || 'Target song not found.' }, corsHeaders);
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevCover = inspectSongCoverFields(songRow).validCoverUrl;
+    const { error: updErr } = await executeAdaptiveDbOp(
+      { cover_url: coverUrl, artwork_url: coverUrl, updated_at: nowIso },
+      (cand) => targetClient.from(targetCfg.tableName).update(cand).eq('id', songId).select('id').maybeSingle()
+    );
+
+    if (updErr) {
+      return jsonResponse(400, { error: `Failed to assign reused cover: ${updErr.message}` }, corsHeaders);
+    }
+
+    const srcMeta = parseArtworkJobMetaServer(
+      sourceJob.prompt_summary,
+      String(sourceJob.status || ''),
+      true,
+      sourceJob.analyzed_genre,
+      sourceJob.analyzed_mood
+    );
+
+    const reuseMeta = encodeArtworkJobMetaServer({
+      ...srcMeta,
+      reviewStatus: 'applied',
+      applied: true,
+      appliedAt: nowIso,
+      reviewedAt: nowIso,
+      reviewNote: note || `Explicitly reused from job ${sourceJobId}`,
+      previousCoverUrl: prevCover,
+      autoApplied: false,
+      reusedFromJobId: sourceJobId,
+    });
+
+    const { data: insertedJob } = await auth.mainAdminClient
+      .from('ai_artwork_jobs')
+      .insert({
+        target_project: targetProject,
+        song_id: songId,
+        song_title: String(songRow.title || 'Untitled').trim().slice(0, 200),
+        song_artist: String(songRow.artist || 'Unknown Artist').trim().slice(0, 200),
+        song_genre: String(songRow.genre || 'Music').trim().slice(0, 100),
+        file_name: String(songRow.file_name || '').trim().slice(0, 240),
+        status: 'completed',
+        attempts: 1,
+        generated_cover_path: sourceJob.generated_cover_path,
+        generated_cover_url: coverUrl,
+        analyzed_genre: sourceJob.analyzed_genre || String(songRow.genre || 'Music'),
+        analyzed_mood: sourceJob.analyzed_mood || null,
+        prompt_summary: reuseMeta,
+        force_regenerate: true,
+        completed_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('*')
+      .maybeSingle();
+
+    await appendArtworkNotification(auth.mainAdminClient, {
+      type: 'applied',
+      title: 'Existing cover manually reused',
+      message: `Manually assigned existing ${srcMeta.character || 'anime'} cover to "${songRow.title || 'Track'}" in ${targetCfg.label}.`,
+      jobId: insertedJob?.id || sourceJobId,
+      songId,
+      songTitle: songRow.title || 'Track',
+      targetProject,
+      coverUrl,
+    });
+
+    await writeAuditLogBestEffort(auth.mainUserClient, 'ai_artwork_explicit_reuse', {
+      project: targetProject,
+      song_id: songId,
+      source_job_id: sourceJobId,
+    });
+
+    const updatedNotifications = await readArtworkNotifications(auth.mainAdminClient);
+    const updatedUnread = updatedNotifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
+
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        coverUrl,
+        item: insertedJob ? enrichJobRow(insertedJob) : null,
+        notifications: updatedNotifications.slice(0, 60),
+        unreadNotifications: updatedUnread,
+      },
+      corsHeaders
+    );
+  }
+
   if (action === 'artwork-notifications-mark-read') {
     const notificationId = typeof body?.notificationId === 'string' ? body.notificationId.trim() : '';
     const markAll = Boolean(body?.markAll);
@@ -4436,6 +6833,44 @@ Deno.serve(async (req: Request) => {
     } catch (err: any) {
       return jsonResponse(500, { error: err?.message || 'Queue processing error.' }, corsHeaders);
     }
+  }
+
+  if (action === 'research-artwork-character') {
+    const character = String(body?.character || '').trim();
+    const forceRefresh = Boolean(body?.forceRefresh);
+    if (!character) {
+      return jsonResponse(400, { ok: false, error: 'Character name is required.' }, corsHeaders);
+    }
+    const result = await researchNarutoCharacter(character, auth.mainAdminClient, { forceRefresh });
+    if (!result.ok) {
+      return jsonResponse(
+        502,
+        {
+          ok: false,
+          code: 'RESEARCH_FAILED',
+          character,
+          error: result.error,
+        },
+        corsHeaders
+      );
+    }
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        research: result.record,
+        visualDescription: result.visualDescription,
+      },
+      corsHeaders
+    );
+  }
+
+  if (action === 'artwork-research-cache') {
+    const cacheMap = await readCharacterResearchCache(auth.mainAdminClient);
+    const entries = Object.values(cacheMap).sort((a, b) =>
+      String(b?.researchedAt || '').localeCompare(String(a?.researchedAt || ''))
+    );
+    return jsonResponse(200, { ok: true, entries }, corsHeaders);
   }
 
   if (action === 'artwork-retry-failed') {

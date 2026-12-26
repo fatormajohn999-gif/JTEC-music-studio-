@@ -73,9 +73,21 @@ function createMockSupabaseFactory(state: MockDbState) {
         if (!String(row[col] || '').toLowerCase().includes(needle)) return false;
       }
       if (orExpr && table === 'ai_artwork_jobs') {
-        // Handles: status.eq.pending,and(status.eq.retry_wait,next_retry_at.is.null),and(status.eq.retry_wait,next_retry_at.lte.<iso>)
         const status = row.status;
-        if (status !== 'pending' && status !== 'retry_wait') return false;
+        if (orExpr.includes('status.eq.pending')) {
+          if (status !== 'pending' && status !== 'retry_wait') return false;
+          if (status === 'retry_wait') {
+            const lteMatch = orExpr.match(/next_retry_at\.lte\.([^,)]+)/);
+            if (row.next_retry_at && lteMatch && String(row.next_retry_at) > lteMatch[1]) {
+              return false;
+            }
+          }
+        } else if (orExpr.includes('next_retry_at.is.null')) {
+          const lteMatch = orExpr.match(/next_retry_at\.lte\.([^,)]+)/);
+          if (row.next_retry_at && lteMatch && String(row.next_retry_at) > lteMatch[1]) {
+            return false;
+          }
+        }
       }
       return true;
     };
@@ -270,6 +282,9 @@ function createMockSupabaseFactory(state: MockDbState) {
             };
           },
           upload: async (filePath: string, bytes: Uint8Array, opts: { contentType?: string }) => {
+            if ((state as any).__failStorageUpload) {
+              return { data: null, error: { message: 'Simulated storage bucket outage' } };
+            }
             if (!state.artworkUploadsByProjectUrl[url]) {
               state.artworkUploadsByProjectUrl[url] = [];
             }
@@ -298,8 +313,12 @@ function loadMusicAdminEdgeRuntime(
   state: MockDbState,
   opts: {
     cloudflareRateLimit429?: boolean;
+    cloudflareFail500?: boolean;
     cloudflareBase64Response?: Uint8Array;
     cloudflareRequests?: Array<{ url: string; body: Record<string, unknown> }>;
+    forceDuplicateCloudflareImage?: boolean;
+    failCharacterResearch?: boolean;
+    researchRequests?: string[];
   } = {}
 ) {
   const srcPath = path.resolve(process.cwd(), 'supabase/functions/music-admin/index.ts');
@@ -324,14 +343,96 @@ function loadMusicAdminEdgeRuntime(
   const validPng = new Uint8Array(1024);
   validPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
 
+  const REFERENCE_FIXTURES: Record<string, { title: string; extract: string }> = {
+    'Naruto Uzumaki': {
+      title: 'Naruto Uzumaki',
+      extract:
+        '== Appearance ==\nNaruto Uzumaki is a teenage shinobi of Konohagakure with spiky golden-blonde hair, vivid blue eyes, and three distinctive whisker markings on each cheek. In Naruto Shippuden he wears an orange and black tracksuit jacket with the red Uzumaki spiral emblem on the back and a blue forehead protector headband.',
+    },
+    'Itachi Uchiha': {
+      title: 'Itachi Uchiha',
+      extract:
+        '== Appearance ==\nItachi Uchiha is a slender Uchiha shinobi with youthful sharp facial features and prominent tear-trough lines under both eyes. He has long raven-black hair tied in a low ponytail framing his face, crimson Sharingan eyes with black tomoe, and wears a black Akatsuki cloak patterned with red clouds and a scratched Konoha forehead protector.',
+    },
+    'Minato Namikaze': {
+      title: 'Minato Namikaze',
+      extract:
+        '== Appearance ==\nMinato Namikaze is a tall Konohagakure shinobi known as the Fourth Hokage with bright spiky yellow-blonde hair framing his jaw and sharp calm blue eyes. He wears a standard dark blue shinobi uniform beneath a green flak vest and a white high-collared Hokage haori cloak edged with red flames.',
+    },
+    'Sakura Haruno': {
+      title: 'Sakura Haruno',
+      extract:
+        '== Appearance ==\nSakura Haruno is a kunoichi of Konohagakure with shoulder-length pastel pink hair, bright emerald-green eyes, and a determined youthful face. In Shippuden she wears a crimson sleeveless qipao tunic over black shorts, dark shinobi gloves, a red forehead protector headband worn like a hairband, and tall dark boots.',
+    },
+  };
+
   const mockFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
+
+    if (url.includes('naruto.fandom.com/api.php')) {
+      if (opts.researchRequests) opts.researchRequests.push(url);
+      if (opts.failCharacterResearch) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      const parsed = new URL(url);
+      const requestedTitle = String(parsed.searchParams.get('titles') || '').trim();
+      const fixture =
+        REFERENCE_FIXTURES[requestedTitle] || {
+          title: requestedTitle,
+          extract: `== Appearance ==\n${requestedTitle} is a recognizable shinobi character from Naruto Shippuden of Konohagakure with sharp anime facial features, distinctive hair and eye colors, classic shinobi outfit, and forehead protector accessories.`,
+        };
+      return new Response(
+        JSON.stringify({
+          query: {
+            pages: {
+              '12345': {
+                pageid: 12345,
+                title: fixture.title,
+                extract: fixture.extract,
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('en.wikipedia.org/api/rest_v1/page/summary/')) {
+      if (opts.researchRequests) opts.researchRequests.push(url);
+      if (opts.failCharacterResearch) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      const rawName = decodeURIComponent(url.split('/summary/')[1] || '').replace(/_/g, ' ');
+      const fixture = REFERENCE_FIXTURES[rawName];
+      const text = fixture
+        ? fixture.extract.replace(/^== Appearance ==\s*/i, '')
+        : `${rawName} is a ninja character appearing in the Naruto Shippuden manga and anime series, depicted with distinctive shinobi hair, eyes, and village attire.`;
+      return new Response(
+        JSON.stringify({
+          title: rawName,
+          extract: text,
+          content_urls: {
+            desktop: {
+              page: `https://en.wikipedia.org/wiki/${encodeURIComponent(rawName.replace(/\s+/g, '_'))}`,
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
     if (url.includes('api.cloudflare.com/client/v4/accounts/')) {
       if (opts.cloudflareRequests) {
         opts.cloudflareRequests.push({
           url,
           body: init?.body ? JSON.parse(String(init.body)) : {},
         });
+      }
+      if (opts.cloudflareFail500) {
+        return new Response(
+          JSON.stringify({ success: false, errors: [{ message: 'Workers AI internal generation error' }] }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } }
+        );
       }
       if (opts.cloudflareRateLimit429) {
         return new Response(
@@ -349,7 +450,28 @@ function loadMusicAdminEdgeRuntime(
           headers: { 'Content-Type': 'application/json', 'Ratelimit': '"default";r=48;t=60' },
         });
       }
-      return new Response(validPng, {
+      if (opts.forceDuplicateCloudflareImage) {
+        return new Response(validPng, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'Ratelimit': '"default";r=49;t=60' },
+        });
+      }
+      // Derive unique deterministic PNG payload from request prompt so distinct prompts produce distinct images
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+      const promptStr = String(reqBody?.prompt || '');
+      const promptPng = new Uint8Array(1024);
+      promptPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      let seedH = 2166136261;
+      for (let i = 0; i < promptStr.length; i++) {
+        seedH ^= promptStr.charCodeAt(i);
+        seedH = Math.imul(seedH, 16777619);
+      }
+      for (let i = 8; i < promptPng.length; i++) {
+        seedH ^= i;
+        seedH = Math.imul(seedH, 16777619);
+        promptPng[i] = (seedH >>> 24) & 0xff;
+      }
+      return new Response(promptPng, {
         status: 200,
         headers: { 'Content-Type': 'image/png', 'Ratelimit': '"default";r=49;t=60' },
       });
@@ -1142,5 +1264,514 @@ describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrob
     assert.ok(procFail.json.lastError);
     const failNotifs = String(failState.artworkSettingsById.notifications_log?.cloudflare_last_error || '');
     assert.ok(failNotifs.includes('failed'), 'Failure notification should be persisted');
+  });
+
+  test('10. Multi-batch full-queue drain processes all 12 jobs sequentially with accurate remainingPending, stale-lock recovery, and uncapped status stats past 500 rows', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    state.artworkJobs = [];
+    state.songsByProjectUrl[mainUrl] = [];
+
+    // Seed 12 songs missing covers and 12 pending jobs (including 1 stale analyzing lock > 5 min old)
+    for (let i = 1; i <= 12; i++) {
+      state.songsByProjectUrl[mainUrl].push({
+        id: `drain-song-${i}`,
+        title: i % 2 === 0 ? `Midnight Rain ${i}` : `Sunrise Victory ${i}`,
+        artist: `Artist ${i}`,
+        genre: i % 2 === 0 ? 'R&B' : 'Afrobeat',
+        cover_url: '',
+        artwork_url: '',
+        file_name: `drain_${i}.mp3`,
+        audio_url: `${mainUrl}/storage/v1/object/public/music/tracks/drain_${i}.mp3`,
+      });
+      state.artworkJobs.push({
+        id: `drain-job-${i}`,
+        target_project: 'love_chill',
+        song_id: `drain-song-${i}`,
+        song_title: `Track ${i}`,
+        song_artist: `Artist ${i}`,
+        status: i === 1 ? 'analyzing' : 'pending',
+        attempts: i === 1 ? 1 : 0,
+        max_attempts: 5,
+        next_retry_at: null,
+        error_message: null,
+        created_at: new Date(Date.now() - (20 - i) * 1000).toISOString(),
+        updated_at:
+          i === 1
+            ? new Date(Date.now() - 10 * 60 * 1000).toISOString() // stale lock (>5 min)
+            : new Date().toISOString(),
+      });
+    }
+
+    // Add 1 future retry_wait job that must NOT inflate due count
+    state.artworkJobs.push({
+      id: 'future-retry-job',
+      target_project: 'love_chill',
+      song_id: 'drain-song-future',
+      song_title: 'Future Retry',
+      status: 'retry_wait',
+      attempts: 1,
+      max_attempts: 5,
+      next_retry_at: new Date(Date.now() + 3600_000).toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      state
+    );
+
+    const charactersUsed: string[] = [];
+    let loops = 0;
+    let lastRes: any = null;
+    while (loops < 20) {
+      loops += 1;
+      const res = await invokeEdge(runtime.handler, {
+        action: 'process-artwork-queue',
+        batchSize: 1,
+      });
+      assert.equal(res.status, 200);
+      lastRes = res.json;
+      assert.equal(res.json.processed, 1);
+      assert.equal(res.json.completed, 1);
+      const job = state.artworkJobs.find((j) => j.id === res.json.lastJob?.id)!;
+      const meta = JSON.parse(job.prompt_summary);
+      if (meta.character) charactersUsed.push(meta.character);
+      if (!res.json.hasMoreWork) break;
+    }
+
+    assert.equal(loops, 12, 'All 12 eligible jobs (11 pending + 1 stale recovered) must drain sequentially');
+    assert.equal(lastRes.remainingPending, 0);
+    assert.equal(lastRes.remainingDueRetryWait, 0);
+    assert.equal(lastRes.hasMoreWork, false);
+
+    // Consecutive jobs must never repeat the same character
+    for (let i = 1; i < charactersUsed.length; i++) {
+      assert.notEqual(
+        charactersUsed[i],
+        charactersUsed[i - 1],
+        `Consecutive drain jobs ${i} and ${i + 1} repeated character ${charactersUsed[i]}`
+      );
+    }
+    assert.ok(new Set(charactersUsed).size >= 6, `Expected strong variety across 12 jobs, got ${new Set(charactersUsed).size}`);
+
+    // Confirm future retry_wait job was preserved untouched
+    assert.equal(state.artworkJobs.find((j) => j.id === 'future-retry-job')?.status, 'retry_wait');
+
+    // Verify artwork-queue-status paginates past 500 rows for dailyStats accurately
+    const bulkState = makeBaseState(mainUrl);
+    bulkState.artworkJobs = Array.from({ length: 560 }, (_, idx) => ({
+      id: `stat-job-${idx + 1}`,
+      target_project: 'love_chill',
+      song_id: `stat-song-${idx + 1}`,
+      status: 'completed',
+      generated_cover_path: `covers/ai_stat_${idx + 1}.png`,
+      generated_cover_url: `${mainUrl}/storage/v1/object/public/artwork/covers/ai_stat_${idx + 1}.png`,
+      prompt_summary: 'Naruto Uzumaki · Sunrise Determination',
+      completed_at: new Date().toISOString(),
+      created_at: new Date(Date.now() - idx * 1000).toISOString(),
+    }));
+    const statusRes = await invokeEdge(
+      loadMusicAdminEdgeRuntime(
+        { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+        bulkState
+      ).handler,
+      { action: 'artwork-queue-status', limit: 20, offset: 0 }
+    );
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.json.counts.completed, 560);
+    assert.equal(statusRes.json.dailyStats.totalGenerated, 560, 'artwork-queue-status must NOT truncate stats at 500 rows');
+  });
+
+  test('11. Character research runs before FLUX for Naruto, Itachi, Minato, and Sakura with persistent caching, force refresh, failure gating, and full lifecycle states', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const researchRequests: string[] = [];
+    const cfRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      state,
+      {
+        researchRequests,
+        cloudflareRequests: cfRequests,
+      }
+    );
+
+    const targets = [
+      { name: 'Naruto Uzumaki', token: 'whisker' },
+      { name: 'Itachi Uchiha', token: 'Sharingan' },
+      { name: 'Minato Namikaze', token: 'Fourth Hokage' },
+      { name: 'Sakura Haruno', token: 'pink hair' },
+    ];
+
+    // 1. Live lookup succeeds for all 4 requested characters with real source URLs & trust tiers
+    for (const target of targets) {
+      const res = await invokeEdge(runtime.handler, {
+        action: 'research-artwork-character',
+        character: target.name,
+      });
+      assert.equal(res.status, 200, `${target.name} research must succeed`);
+      assert.equal(res.json.ok, true);
+      assert.equal(res.json.research.character, target.name);
+      assert.equal(res.json.research.verified, true);
+      assert.equal(res.json.research.cached, false);
+      assert.equal(res.json.research.researchMethod, 'reference_web_lookup');
+      assert.ok(res.json.research.sources.length >= 1);
+      assert.ok(
+        res.json.research.sources.some((s: any) => s.url.includes('naruto.fandom.com') && s.trustTier === 'database'),
+        `${target.name} must cite Narutopedia database source`
+      );
+      assert.ok(
+        String(res.json.visualDescription || '').toLowerCase().includes(target.token.toLowerCase()),
+        `${target.name} description must contain authentic visual token "${target.token}"`
+      );
+    }
+
+    const requestsAfterFirstPass = researchRequests.length;
+    assert.ok(requestsAfterFirstPass >= 4);
+
+    // 2. Second lookup hits persistent cache with zero extra outbound HTTP requests
+    const cachedRes = await invokeEdge(runtime.handler, {
+      action: 'research-artwork-character',
+      character: 'Itachi Uchiha',
+    });
+    assert.equal(cachedRes.status, 200);
+    assert.equal(cachedRes.json.research.cached, true);
+    assert.equal(researchRequests.length, requestsAfterFirstPass, 'Cached research must not refetch external pages');
+
+    // 3. forceRefresh bypasses cache and updates record
+    const refreshRes = await invokeEdge(runtime.handler, {
+      action: 'research-artwork-character',
+      character: 'Itachi Uchiha',
+      forceRefresh: true,
+    });
+    assert.equal(refreshRes.status, 200);
+    assert.equal(refreshRes.json.research.cached, false);
+    assert.ok(researchRequests.length > requestsAfterFirstPass, 'forceRefresh must fetch fresh reference data');
+
+    // 4. artwork-research-cache lists persisted entries
+    const cacheListRes = await invokeEdge(runtime.handler, { action: 'artwork-research-cache' });
+    assert.equal(cacheListRes.status, 200);
+    assert.equal(cacheListRes.json.entries.length, 4);
+
+    // 5. Queue job uses verified cached research, separates researchSummary from prompt, and finishes COMPLETED
+    const enqOk = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+      characterHint: 'Itachi Uchiha',
+    });
+    assert.equal(enqOk.status, 200);
+    const procOk = await invokeEdge(runtime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      jobId: enqOk.json.job.id,
+    });
+    assert.equal(procOk.status, 200);
+    assert.equal(procOk.json.completed, 1);
+    assert.equal(procOk.json.lastJob?.research_status, 'COMPLETED');
+    assert.equal(procOk.json.lastJob?.character, 'Itachi Uchiha');
+    const doneJob = state.artworkJobs.find((j) => j.id === enqOk.json.job.id)!;
+    const doneMeta = JSON.parse(doneJob.prompt_summary);
+    assert.equal(doneMeta.researchStatus, 'COMPLETED');
+    assert.equal(doneMeta.researchVerified, true);
+    assert.equal(doneMeta.researchCached, true);
+    assert.ok(doneMeta.researchSummary.includes('Sharingan'));
+    assert.ok(doneMeta.researchSources.length >= 1);
+    assert.notEqual(doneMeta.researchSummary, doneMeta.prompt, 'Research summary and final prompt must be separate');
+    assert.ok(String(cfRequests[0].body.prompt).includes('Verified character appearance: Itachi Uchiha'));
+    assert.deepEqual(Object.keys(cfRequests[0].body).sort(), ['prompt', 'steps']);
+
+    // 6. Research failure returns 502 RESEARCH_FAILED and BLOCKS Cloudflare FLUX completely
+    const failResearchState = makeBaseState(mainUrl);
+    const blockedCfRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const failResearchRuntime = loadMusicAdminEdgeRuntime(
+      { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+      failResearchState,
+      { failCharacterResearch: true, cloudflareRequests: blockedCfRequests }
+    );
+    const failDirect = await invokeEdge(failResearchRuntime.handler, {
+      action: 'research-artwork-character',
+      character: 'Naruto Uzumaki',
+    });
+    assert.equal(failDirect.status, 502);
+    assert.equal(failDirect.json.code, 'RESEARCH_FAILED');
+
+    const enqBlocked = await invokeEdge(failResearchRuntime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+      characterHint: 'Naruto Uzumaki',
+    });
+    const procBlocked = await invokeEdge(failResearchRuntime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      jobId: enqBlocked.json.job.id,
+    });
+    assert.equal(procBlocked.status, 200);
+    assert.equal(procBlocked.json.completed, 0);
+    assert.equal(procBlocked.json.retryWait, 1);
+    assert.equal(procBlocked.json.lastJob?.research_status, 'RESEARCH_FAILED');
+    assert.equal(blockedCfRequests.length, 0, 'Cloudflare FLUX must NOT be called when character research fails');
+    const blockedMeta = JSON.parse(
+      failResearchState.artworkJobs.find((j) => j.id === enqBlocked.json.job.id)!.prompt_summary
+    );
+    assert.equal(blockedMeta.researchStatus, 'RESEARCH_FAILED');
+    assert.equal(blockedMeta.researchVerified, false);
+    assert.ok(blockedMeta.researchError);
+
+    // 7. Generation failure sets GENERATION_FAILED
+    const genFailState = makeBaseState(mainUrl);
+    const genFailRuntime = loadMusicAdminEdgeRuntime(
+      { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+      genFailState,
+      { cloudflareFail500: true }
+    );
+    const enqGenFail = await invokeEdge(genFailRuntime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+      characterHint: 'Minato Namikaze',
+    });
+    const procGenFail = await invokeEdge(genFailRuntime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      jobId: enqGenFail.json.job.id,
+    });
+    assert.equal(procGenFail.status, 200);
+    assert.equal(procGenFail.json.lastJob?.research_status, 'GENERATION_FAILED');
+
+    // 8. Storage upload failure sets UPLOAD_FAILED
+    const uploadFailState = makeBaseState(mainUrl);
+    (uploadFailState as any).__failStorageUpload = true;
+    const uploadFailRuntime = loadMusicAdminEdgeRuntime(
+      { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+      uploadFailState
+    );
+    const enqUpFail = await invokeEdge(uploadFailRuntime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+      characterHint: 'Sakura Haruno',
+    });
+    const procUpFail = await invokeEdge(uploadFailRuntime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      jobId: enqUpFail.json.job.id,
+    });
+    assert.equal(procUpFail.status, 200);
+    assert.equal(procUpFail.json.lastJob?.research_status, 'UPLOAD_FAILED');
+  });
+
+  test('12. Five songs featuring Naruto Uzumaki generate 5 unique cinematic scenes, duplicate images are rejected/not reused, and explicit manual reuse works', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    state.artworkJobs = [];
+    state.songsByProjectUrl[mainUrl] = [
+      {
+        id: 'naruto-song-1',
+        title: 'Battle for Konoha Gate',
+        artist: 'Ninja Strike',
+        genre: 'Afrobeat',
+        mood: 'Action',
+        lyrics: 'lightning battle fight victory fire surge',
+        file_name: 'naruto_action.mp3',
+        file_path: 'tracks/naruto_action.mp3',
+        cover_url: '',
+        artwork_url: '',
+      },
+      {
+        id: 'naruto-song-2',
+        title: 'Alone Under Falling Rain',
+        artist: 'Acoustic Soul',
+        genre: 'Ballad',
+        mood: 'Sad',
+        lyrics: 'tears falling in grief goodbye memory rain',
+        file_name: 'naruto_sad.mp3',
+        file_path: 'tracks/naruto_sad.mp3',
+        cover_url: '',
+        artwork_url: '',
+      },
+      {
+        id: 'naruto-song-3',
+        title: 'Quiet Dawn Lotus Breeze',
+        artist: 'Calm Horizons',
+        genre: 'Ambient',
+        mood: 'Peaceful',
+        lyrics: 'gentle breeze prayer peace serene horizon',
+        file_name: 'naruto_peaceful.mp3',
+        file_path: 'tracks/naruto_peaceful.mp3',
+        cover_url: '',
+        artwork_url: '',
+      },
+      {
+        id: 'naruto-song-4',
+        title: 'Eclipse Storm Horizon',
+        artist: 'Shadow Echo',
+        genre: 'Drill',
+        mood: 'Dark',
+        lyrics: 'midnight eclipse shadow destiny rises',
+        file_name: 'naruto_dramatic.mp3',
+        file_path: 'tracks/naruto_dramatic.mp3',
+        cover_url: '',
+        artwork_url: '',
+      },
+      {
+        id: 'naruto-song-5',
+        title: 'Promises Together Tonight',
+        artist: 'Velvet Duo',
+        genre: 'R&B',
+        mood: 'Romantic',
+        lyrics: 'holding your heart close under lantern light together',
+        file_name: 'naruto_interaction.mp3',
+        file_path: 'tracks/naruto_interaction.mp3',
+        cover_url: '',
+        artwork_url: '',
+      },
+    ];
+
+    const cfRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const runtime = loadMusicAdminEdgeRuntime(
+      { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+      state,
+      { cloudflareRequests: cfRequests }
+    );
+
+    const jobIds: string[] = [];
+    for (const song of state.songsByProjectUrl[mainUrl]) {
+      const enq = await invokeEdge(runtime.handler, {
+        action: 'enqueue-artwork-job',
+        targetProject: 'love_chill',
+        songId: song.id,
+        characterHint: 'Naruto Uzumaki',
+      });
+      assert.equal(enq.status, 200);
+      assert.equal(enq.json.queued, true);
+      jobIds.push(enq.json.job.id);
+    }
+
+    for (let i = 0; i < 5; i++) {
+      const proc = await invokeEdge(runtime.handler, {
+        action: 'process-artwork-queue',
+        batchSize: 1,
+        jobId: jobIds[i],
+      });
+      assert.equal(proc.status, 200);
+      assert.equal(proc.json.completed, 1, `Naruto song ${i + 1} must complete cleanly`);
+    }
+
+    const metas = jobIds.map((id) => JSON.parse(state.artworkJobs.find((j) => j.id === id)!.prompt_summary));
+    // Research ran on first job and reused cache on subsequent 4 jobs
+    assert.equal(metas[0].researchCached, false);
+    for (let i = 1; i < 5; i++) {
+      assert.equal(metas[i].researchCached, true, `Character research should be cached for job ${i + 1}`);
+    }
+
+    // All 5 preserve recognizable Naruto identity while generating 5 completely unique compositions & covers
+    for (const m of metas) {
+      assert.equal(m.character, 'Naruto Uzumaki');
+      const lowerPrompt = String(m.prompt).toLowerCase();
+      assert.ok(lowerPrompt.includes('naruto uzumaki'));
+      assert.ok(lowerPrompt.includes('whisker'));
+      assert.ok(lowerPrompt.includes('orange') || lowerPrompt.includes('blonde') || lowerPrompt.includes('golden'));
+    }
+
+    assert.equal(new Set(metas.map((m) => m.scene)).size, 5, '5 distinct environments/scenes required');
+    assert.equal(new Set(metas.map((m) => m.pose)).size, 5, '5 distinct poses required');
+    assert.equal(new Set(metas.map((m) => m.expression)).size, 5, '5 distinct facial expressions required');
+    assert.equal(new Set(metas.map((m) => m.cameraAngle)).size, 5, '5 distinct camera angles required');
+    assert.equal(new Set(metas.map((m) => m.lighting)).size, 5, '5 distinct lighting setups required');
+    assert.equal(new Set(metas.map((m) => m.composition)).size, 5, '5 distinct compositions required');
+    assert.equal(new Set(metas.map((m) => m.prompt)).size, 5, '5 distinct prompts required');
+    assert.equal(new Set(metas.map((m) => m.promptSignature)).size, 5, '5 distinct prompt signatures required');
+    assert.equal(new Set(metas.map((m) => m.generationSeed)).size, 5, '5 distinct internal seeds required');
+    assert.equal(new Set(metas.map((m) => m.imageHash)).size, 5, '5 distinct image hashes required');
+    assert.ok(
+      new Set(metas.map((m) => m.scenarioType)).size >= 4,
+      `Expected broad scenario variety across 5 songs, got ${metas.map((m) => m.scenarioType).join(', ')}`
+    );
+
+    const galleryRes = await invokeEdge(runtime.handler, { action: 'artwork-gallery', limit: 24, offset: 0 });
+    assert.equal(galleryRes.status, 200);
+    assert.equal(galleryRes.json.items.length, 5);
+    assert.equal(
+      new Set(galleryRes.json.items.map((item: any) => item.generated_cover_url)).size,
+      5,
+      'Gallery must expose 5 genuinely different cover URLs'
+    );
+
+    // Duplicate image detection refuses to assign or reuse identical generated bytes for a second song
+    const dupState = makeBaseState(mainUrl);
+    dupState.artworkJobs = [];
+    dupState.songsByProjectUrl[mainUrl] = [
+      { ...state.songsByProjectUrl[mainUrl][0], cover_url: '', artwork_url: '' },
+      { ...state.songsByProjectUrl[mainUrl][1], cover_url: '', artwork_url: '' },
+    ];
+    const dupCfCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const dupRuntime = loadMusicAdminEdgeRuntime(
+      { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+      dupState,
+      { forceDuplicateCloudflareImage: true, cloudflareRequests: dupCfCalls }
+    );
+    const dupEnq1 = await invokeEdge(dupRuntime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'naruto-song-1',
+      characterHint: 'Naruto Uzumaki',
+    });
+    const dupProc1 = await invokeEdge(dupRuntime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      jobId: dupEnq1.json.job.id,
+    });
+    assert.equal(dupProc1.json.completed, 1);
+
+    const dupEnq2 = await invokeEdge(dupRuntime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'naruto-song-2',
+      characterHint: 'Naruto Uzumaki',
+    });
+    const dupProc2 = await invokeEdge(dupRuntime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      jobId: dupEnq2.json.job.id,
+    });
+    assert.equal(dupProc2.status, 200);
+    assert.equal(dupProc2.json.completed, 0, 'Duplicate output must never be completed or assigned');
+    assert.equal(dupProc2.json.retryWait, 1);
+    assert.equal(dupProc2.json.lastJob?.research_status, 'GENERATION_FAILED');
+    assert.match(String(dupProc2.json.lastError || ''), /duplicate/i);
+    assert.equal(
+      dupState.songsByProjectUrl[mainUrl].find((s) => s.id === 'naruto-song-2')!.cover_url,
+      '',
+      'Second song cover must remain unassigned when image bytes duplicate an existing song'
+    );
+    assert.equal(dupCfCalls.length, 3, 'First song (1 call) + second song initial (1 call) + second song automatic duplicate retry (1 call)');
+
+    // Explicit manual reuse works ONLY when requested explicitly via artwork-reuse-existing
+    const reuseRes = await invokeEdge(runtime.handler, {
+      action: 'artwork-reuse-existing',
+      sourceJobId: jobIds[0],
+      targetProject: 'love_chill',
+      songId: 'naruto-song-2',
+      note: 'User chose to match single artwork',
+    });
+    assert.equal(reuseRes.status, 200);
+    assert.equal(reuseRes.json.ok, true);
+    const sourceUrl = state.artworkJobs.find((j) => j.id === jobIds[0])!.generated_cover_url;
+    assert.equal(reuseRes.json.coverUrl, sourceUrl);
+    assert.equal(
+      state.songsByProjectUrl[mainUrl].find((s) => s.id === 'naruto-song-2')!.cover_url,
+      sourceUrl
+    );
+    assert.equal(reuseRes.json.item.meta.reusedFromJobId, jobIds[0]);
   });
 });

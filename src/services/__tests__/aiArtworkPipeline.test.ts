@@ -24,6 +24,9 @@ import {
   computeNextUtcMidnightIso,
   computeExponentialBackoffSeconds,
   validateGeneratedImageBytes,
+  resolveResearchDisplayLabel,
+  inferCharacterSourceTrustTier,
+  buildVisualCharacterDescriptionFromResearch,
 } from '../artworkPipelineCore';
 import {
   computeAudioSampleFeatures,
@@ -1238,5 +1241,398 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
     assert.ok(libSrc.includes('Has Cover'));
     assert.ok(libSrc.includes('LIBRARY_PAGE_SIZE'));
     assert.ok(libSrc.includes('analyzeTrackAudioSample'));
+  });
+
+  test('16. Exact 20-character Naruto Shippuden library parity between core and Edge Function', () => {
+    const requiredCharacters = [
+      'Naruto Uzumaki',
+      'Sasuke Uchiha',
+      'Sakura Haruno',
+      'Kakashi Hatake',
+      'Itachi Uchiha',
+      'Minato Namikaze',
+      'Hinata Hyuga',
+      'Jiraiya',
+      'Shikamaru Nara',
+      'Madara Uchiha',
+      'Obito Uchiha',
+      'Pain (Nagato)',
+      'Gaara',
+      'Tsunade',
+      'Orochimaru',
+      'Killer Bee',
+      'Neji Hyuga',
+      'Rock Lee',
+      'Might Guy',
+      'Kurama',
+    ];
+
+    assert.equal(NARUTO_CHARACTER_NAMES.length, 20);
+    for (const name of requiredCharacters) {
+      assert.ok(NARUTO_CHARACTER_NAMES.includes(name), `Core library missing ${name}`);
+    }
+
+    const edgeSrc = readRepoFile('supabase/functions/music-admin/index.ts');
+    for (const name of requiredCharacters) {
+      assert.ok(
+        edgeSrc.includes(`name: '${name}'`),
+        `Edge Function NARUTO_CHARACTER_PROFILES missing ${name}`
+      );
+    }
+    assert.ok(edgeSrc.includes('signatureProps:'), 'Edge Function must include signatureProps');
+    assert.ok(edgeSrc.includes('cameraAngles:'), 'Edge Function must include cameraAngles');
+    // Cloudflare FLUX.1 schnell request contract stays strictly prompt + steps: 4
+    assert.ok(edgeSrc.includes('steps: 4'));
+    assert.equal(edgeSrc.includes('num_steps'), false);
+  });
+
+  test('17. Front-loaded movie-quality prompts for Naruto, Itachi, Sakura, and Minato carry recognizable visual identity anchors', () => {
+    const cases: Array<{
+      hint: string;
+      title: string;
+      catalog: string;
+      mustContain: string[];
+    }> = [
+      {
+        hint: 'Naruto Uzumaki',
+        title: 'Sunrise Willpower',
+        catalog: 'jtec_main',
+        mustContain: [
+          'Naruto Uzumaki',
+          'golden-yellow spiky hair',
+          'cerulean-blue eyes',
+          'three distinct black whisker marks',
+          'orange-and-black',
+          'Konoha leaf forehead protector',
+          'Rasengan',
+        ],
+      },
+      {
+        hint: 'Itachi Uchiha',
+        title: 'Crow in the Midnight Rain',
+        catalog: 'love_chill',
+        mustContain: [
+          'Itachi Uchiha',
+          'low loose ponytail',
+          'tear-trough stress lines',
+          'crimson-red three-tomoe Sharingan',
+          'Akatsuki cloak',
+          'horizontal scratch',
+          'crows',
+        ],
+      },
+      {
+        hint: 'Sakura Haruno',
+        title: 'Spring Sakura Love',
+        catalog: 'love_chill',
+        mustContain: [
+          'Sakura Haruno',
+          'bubblegum-pink chin-length bob',
+          'emerald-green eyes',
+          'red cloth headband',
+          'crimson sleeveless',
+          'medical chakra',
+        ],
+      },
+      {
+        hint: 'Minato Namikaze',
+        title: 'Flash of Victory',
+        catalog: 'afrobeat',
+        mustContain: [
+          'Minato Namikaze',
+          'Fourth Hokage',
+          'golden-yellow spiky hair',
+          'cheek-length side bangs',
+          'white Fourth Hokage haori cloak',
+          'crimson flame',
+          'three-pronged Flying Raijin',
+        ],
+      },
+    ];
+
+    for (const tc of cases) {
+      const id = inferTrackIdentity({
+        catalog: tc.catalog,
+        title: tc.title,
+        artist: 'Test Artist',
+        characterHint: tc.hint,
+      });
+      assert.equal(id.character, tc.hint);
+      const built = buildNinjaAnimeCoverPrompt(id, tc.title);
+
+      // Visual identity anchors must be front-loaded in the first half of the prompt for FLUX.1 schnell
+      const halfLen = Math.ceil(built.prompt.length * 0.65);
+      const frontSection = built.prompt.slice(0, halfLen);
+      for (const anchor of tc.mustContain) {
+        assert.ok(
+          built.prompt.includes(anchor),
+          `${tc.hint} prompt missing recognizable anchor "${anchor}"`
+        );
+      }
+      assert.ok(
+        frontSection.includes(tc.hint),
+        `${tc.hint} identity must be front-loaded near start of prompt`
+      );
+      assert.ok(built.prompt.includes('single main character focus'));
+      assert.ok(built.prompt.includes('theatrical anime film still'));
+      assert.ok(built.prompt.includes('Naruto Shippuden-inspired'));
+      assert.ok(built.prompt.includes('1:1 square'));
+      assert.equal(
+        built.prompt.includes('do not repeat generic front-facing portraits'),
+        false,
+        'Avoid negative-phrasing filler that confuses positive-only FLUX prompts'
+      );
+    }
+  });
+
+  test('18. Mood matching (including aggressive/battle/chill) and honest stored lyrics reporting', () => {
+    const moodCases = [
+      { title: 'Alone in the Storm', lyrics: 'tears falling in sorrow tonight', genre: 'Ballad', catalog: 'love_chill', expected: 'sad' },
+      { title: 'Hold You Forever', lyrics: 'sweet romance beneath the stars', genre: 'R&B', catalog: 'love_chill', expected: 'romantic' },
+      { title: 'Sunset Breeze', lyrics: 'relax and feel the calm evening peace', genre: 'Acoustic', catalog: 'nasheed', expected: 'peaceful' },
+      { title: 'Aggressive Battle Cry', lyrics: 'step into the war fight with fury', genre: 'Hip Hop', catalog: 'afrobeat', expected: 'energetic' },
+      { title: 'Shadow Revenge', lyrics: 'dark rage in the eclipse void', genre: 'Drill', catalog: 'afrobeat', expected: 'dark' },
+      { title: 'Heroic Horizon', lyrics: 'rise with courage at dawn', genre: 'Anthem', catalog: 'jtec_main', expected: 'inspirational' },
+    ];
+
+    for (const tc of moodCases) {
+      const withLyrics = inferTrackIdentity({
+        catalog: tc.catalog,
+        title: tc.title,
+        artist: 'Artist',
+        genre: tc.genre,
+        lyrics: tc.lyrics,
+      });
+      assert.equal(withLyrics.moodTag, tc.expected, `${tc.title} should resolve to ${tc.expected}`);
+      assert.equal(withLyrics.usedLyrics, true);
+      assert.ok(withLyrics.analysisSummary.includes('stored lyrics'));
+      assert.equal(withLyrics.analysisSource, 'metadata', 'Lyrics alone must not claim audio waveform analysis');
+
+      const withoutLyrics = inferTrackIdentity({
+        catalog: tc.catalog,
+        title: tc.title,
+        artist: 'Artist',
+        genre: tc.genre,
+      });
+      assert.equal(withoutLyrics.usedLyrics, false);
+      assert.ok(withoutLyrics.analysisSummary.includes('no lyrics or audio waveform'));
+    }
+  });
+
+  test('19. Balanced least-recently-used character & scene rotation across 24 sequential songs + full-queue UI controls', () => {
+    const characterCounts: Record<string, number> = {};
+    const recentChars: string[] = [];
+    const recentScenes: string[] = [];
+    const sequence: string[] = [];
+    const catalogs = ['jtec_main', 'love_chill', 'nasheed', 'afrobeat'];
+    const titles = [
+      'Heartbreak Rain', 'Sweet Velvet Love', 'Peaceful Dawn', 'Battle Fury', 'Dark Shadow', 'Rise to Glory',
+    ];
+
+    for (let i = 0; i < 24; i++) {
+      const id = inferTrackIdentity({
+        catalog: catalogs[i % catalogs.length],
+        title: `${titles[i % titles.length]} ${i + 1}`,
+        artist: `Artist ${i + 1}`,
+        excludeCharacters: recentChars.slice(0, 10),
+        characterCounts,
+        recentScenes: recentScenes.slice(0, 6),
+      });
+
+      if (sequence.length > 0) {
+        assert.notEqual(
+          id.character,
+          sequence[sequence.length - 1],
+          `Song ${i + 1} must not repeat previous character ${id.character}`
+        );
+      }
+
+      sequence.push(id.character);
+      characterCounts[id.character] = (characterCounts[id.character] || 0) + 1;
+      recentChars.unshift(id.character);
+      recentScenes.unshift(id.setting);
+    }
+
+    const distinctCount = Object.keys(characterCounts).length;
+    assert.ok(distinctCount >= 18, `Expected broad balanced rotation across 24 songs, got ${distinctCount} distinct characters`);
+    const maxUses = Math.max(...Object.values(characterCounts));
+    assert.ok(maxUses <= 2, `Expected no character over-represented in 24 songs, got max=${maxUses}`);
+
+    // Verify full-queue drain UI & Gallery range display exist cleanly in AiMusicManagerPanel
+    const panelSrc = readRepoFile('src/components/developer/AiMusicManagerPanel.tsx');
+    assert.ok(panelSrc.includes('Process Full Queue'));
+    assert.ok(panelSrc.includes('Stop Queue'));
+    assert.ok(panelSrc.includes('handleDrainFullQueue'));
+    assert.ok(panelSrc.includes('total generated'));
+    assert.ok(panelSrc.includes('Gallery items per page'));
+    assert.ok(panelSrc.includes('Total Generated'));
+  });
+
+  test('20. Character research helpers, metadata separation from final prompt, and UI verification controls', () => {
+    assert.equal(resolveResearchDisplayLabel('RESEARCHING'), 'RESEARCHING');
+    assert.equal(resolveResearchDisplayLabel('CHARACTER_VERIFIED'), 'CHARACTER VERIFIED');
+    assert.equal(resolveResearchDisplayLabel('GENERATING'), 'GENERATING');
+    assert.equal(resolveResearchDisplayLabel('UPLOADING'), 'UPLOADING');
+    assert.equal(resolveResearchDisplayLabel('COMPLETED'), 'COMPLETED');
+    assert.equal(resolveResearchDisplayLabel('RESEARCH_FAILED'), 'RESEARCH FAILED');
+    assert.equal(resolveResearchDisplayLabel('GENERATION_FAILED'), 'GENERATION FAILED');
+    assert.equal(resolveResearchDisplayLabel('UPLOAD_FAILED'), 'UPLOAD FAILED');
+
+    assert.equal(inferCharacterSourceTrustTier('https://naruto-official.com/en/characters/naruto'), 'official');
+    assert.equal(inferCharacterSourceTrustTier('https://www.viz.com/naruto'), 'official');
+    assert.equal(inferCharacterSourceTrustTier('https://naruto.fandom.com/wiki/Naruto_Uzumaki'), 'database');
+    assert.equal(inferCharacterSourceTrustTier('https://en.wikipedia.org/wiki/Naruto_Uzumaki'), 'encyclopedia');
+
+    const desc = buildVisualCharacterDescriptionFromResearch({
+      character: 'Itachi Uchiha',
+      faceStructure: 'sharp youthful shinobi features with prominent tear-trough creases',
+      hairstyleAndColor: 'long straight raven-black hair in a low ponytail framing his face',
+      eyes: 'crimson Sharingan eyes with black tomoe',
+      clothingAndAccessories: 'black Akatsuki cloak with red clouds and crossed-out Leaf headband',
+      distinctiveMarkings: 'lines under both eyes',
+      specificDetails: 'silver ring on right ring finger',
+      visualSummary: 'Itachi Uchiha Shippuden visual reference',
+    });
+    assert.ok(desc.includes('Itachi Uchiha'));
+    assert.ok(desc.includes('tear-trough creases'));
+    assert.ok(desc.includes('Sharingan'));
+    assert.ok(desc.includes('Akatsuki cloak'));
+
+    const identity = inferTrackIdentity({
+      catalog: 'love_chill',
+      title: 'Midnight Crow',
+      artist: 'Artist',
+      genre: 'R&B',
+      characterHint: 'Itachi Uchiha',
+    });
+    const built = buildNinjaAnimeCoverPrompt({
+      ...identity,
+      researchedCharacterDescription: desc,
+    });
+    assert.ok(built.prompt.includes('tear-trough creases'));
+    assert.ok(built.prompt.includes('Akatsuki cloak'));
+
+    const encoded = encodeArtworkJobMeta({
+      v: 2,
+      summary: 'Itachi Uchiha · Nocturnal Calm',
+      character: 'Itachi Uchiha',
+      style: 'Naruto Shippuden-inspired anime',
+      expression: 'calm',
+      pose: 'rooftop',
+      scene: 'moonlit shrine',
+      prompt: built.prompt,
+      reviewStatus: 'pending_review',
+      applied: false,
+      appliedAt: null,
+      reviewedAt: null,
+      reviewNote: null,
+      previousCoverUrl: null,
+      autoApplied: false,
+      researchStatus: 'COMPLETED',
+      researchVerified: true,
+      researchSummary: desc,
+      researchSources: [
+        {
+          title: 'Itachi Uchiha — Narutopedia',
+          url: 'https://naruto.fandom.com/wiki/Itachi_Uchiha',
+          domain: 'naruto.fandom.com',
+          trustTier: 'database',
+        },
+      ],
+      researchMethod: 'reference_web_lookup',
+      researchCached: true,
+      researchedAt: '2026-12-26T10:00:00.000Z',
+      researchError: null,
+    });
+    const parsed = parseArtworkJobMeta(encoded, 'completed', true);
+    assert.equal(parsed.researchStatus, 'COMPLETED');
+    assert.equal(parsed.researchVerified, true);
+    assert.equal(parsed.researchCached, true);
+    assert.equal(parsed.researchMethod, 'reference_web_lookup');
+    assert.equal(parsed.researchSources?.length, 1);
+    assert.equal(parsed.researchSources?.[0].trustTier, 'database');
+    assert.notEqual(parsed.researchSummary, parsed.prompt, 'Character research and final prompt must stay strictly separate');
+
+    // UI verification panel includes all 4 requested test characters & separate Character Research block
+    const panelSrc = readRepoFile('src/components/developer/AiMusicManagerPanel.tsx');
+    assert.ok(panelSrc.includes('Character Research Verification'));
+    assert.ok(panelSrc.includes("'Naruto Uzumaki'"));
+    assert.ok(panelSrc.includes("'Itachi Uchiha'"));
+    assert.ok(panelSrc.includes("'Minato Namikaze'"));
+    assert.ok(panelSrc.includes("'Sakura Haruno'"));
+    assert.ok(panelSrc.includes('Final Image Prompt'));
+    assert.ok(panelSrc.includes('resolveResearchDisplayLabel'));
+  });
+
+  test('21. Same character across 5 different songs generates 5 distinct cinematic scenes, angles, lighting, compositions & prompts', () => {
+    const narutoTracks = [
+      { id: 'n1', catalog: 'afrobeat', title: 'Lightning Assault Battle', mood: 'energetic', lyrics: 'fight victory storm roar', artist: 'A1' },
+      { id: 'n2', catalog: 'love_chill', title: 'Tears Beneath Winter Rain', mood: 'sad', lyrics: 'alone sorrow rain memories goodbye', artist: 'A2' },
+      { id: 'n3', catalog: 'nasheed', title: 'Morning Sanctuary Breeze', mood: 'peaceful', lyrics: 'calm horizon prayer morning stillness', artist: 'A3' },
+      { id: 'n4', catalog: 'jtec_main', title: 'Shadow Eclipse Reckoning', mood: 'dark', lyrics: 'midnight eclipse shadow destiny', artist: 'A4' },
+      { id: 'n5', catalog: 'love_chill', title: 'Lantern Promise Together', mood: 'romantic', lyrics: 'hold close evening lantern promise together', artist: 'A5' },
+    ];
+
+    const avoidScenes: string[] = [];
+    const avoidPoses: string[] = [];
+    const avoidExpressions: string[] = [];
+    const avoidCameraAngles: string[] = [];
+    const avoidLightings: string[] = [];
+    const avoidCompositions: string[] = [];
+    const avoidScenarios: any[] = [];
+    const avoidPromptSignatures: string[] = [];
+
+    const results = narutoTracks.map((t) => {
+      const id = inferTrackIdentity({
+        songId: t.id,
+        catalog: t.catalog,
+        title: t.title,
+        artist: t.artist,
+        mood: t.mood,
+        lyrics: t.lyrics,
+        characterHint: 'Naruto Uzumaki',
+        avoidScenes: [...avoidScenes],
+        avoidPoses: [...avoidPoses],
+        avoidExpressions: [...avoidExpressions],
+        avoidCameraAngles: [...avoidCameraAngles],
+        avoidLightings: [...avoidLightings],
+        avoidCompositions: [...avoidCompositions],
+        avoidScenarios: [...avoidScenarios],
+        avoidPromptSignatures: [...avoidPromptSignatures],
+        variationSeed: t.id,
+      });
+      const built = buildNinjaAnimeCoverPrompt(id, t.title);
+      avoidScenes.push(id.setting);
+      avoidPoses.push(id.pose);
+      avoidExpressions.push(id.expression);
+      avoidCameraAngles.push(id.cameraAngle);
+      avoidLightings.push(id.lighting);
+      avoidCompositions.push(id.composition);
+      avoidScenarios.push(id.scenarioType);
+      avoidPromptSignatures.push(id.promptSignature);
+      return { id, built };
+    });
+
+    assert.equal(new Set(results.map((r) => r.id.character)).size, 1);
+    assert.equal(results[0].id.character, 'Naruto Uzumaki');
+    assert.equal(new Set(results.map((r) => r.id.setting)).size, 5, 'Must produce 5 unique scenes');
+    assert.equal(new Set(results.map((r) => r.id.pose)).size, 5, 'Must produce 5 unique poses');
+    assert.equal(new Set(results.map((r) => r.id.expression)).size, 5, 'Must produce 5 unique expressions');
+    assert.equal(new Set(results.map((r) => r.id.cameraAngle)).size, 5, 'Must produce 5 unique camera angles');
+    assert.equal(new Set(results.map((r) => r.id.lighting)).size, 5, 'Must produce 5 unique lighting setups');
+    assert.equal(new Set(results.map((r) => r.id.composition)).size, 5, 'Must produce 5 unique compositions');
+    assert.equal(new Set(results.map((r) => r.id.scenarioType)).size, 5, 'Must cover all 5 scenario types');
+    assert.equal(new Set(results.map((r) => r.id.promptSignature)).size, 5, 'Must produce 5 unique signatures');
+    assert.equal(new Set(results.map((r) => r.built.prompt)).size, 5, 'Must produce 5 unique final prompts');
+    assert.equal(new Set(results.map((r) => r.built.generationSeed)).size, 5, 'Must generate 5 distinct internal seeds');
+
+    for (const r of results) {
+      assert.ok(r.built.prompt.includes('Naruto Uzumaki'));
+      assert.ok(r.built.prompt.includes('three distinct black whisker marks'));
+    }
+
+    const panelSrc = readRepoFile('src/components/developer/AiMusicManagerPanel.tsx');
+    assert.ok(panelSrc.includes('Manual Reuse'));
+    assert.ok(panelSrc.includes('reuseExistingArtworkForSong'));
   });
 });

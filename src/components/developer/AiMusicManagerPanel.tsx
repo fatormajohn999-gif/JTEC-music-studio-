@@ -35,6 +35,7 @@ import {
   ThumbsDown,
   LayoutGrid,
   ListOrdered,
+  Square,
 } from 'lucide-react';
 import {
   SupabaseService,
@@ -59,6 +60,7 @@ import {
   ArtworkAnalysisSource,
   AiArtworkJob,
   AiMetadataSuggestion,
+  CharacterResearchRecord,
   getCloudflareConfigStatus,
   saveCloudflareConfig,
   removeCloudflareConfig,
@@ -66,12 +68,14 @@ import {
   getArtworkQueueStatus,
   getArtworkGallery,
   reviewArtworkJob,
+  reuseExistingArtworkForSong,
   markArtworkNotificationsRead,
   setArtworkAutoEnabled,
   scanMissingCoversForQueue,
   processArtworkQueueBatch,
   retryFailedArtworkJobs,
   enqueueSongArtworkJob,
+  researchArtworkCharacter,
   loadAllCatalogSongsPaginated,
   getGeminiKeyStatus,
   saveGeminiKey,
@@ -91,6 +95,7 @@ import {
   inspectSongCoverFields,
   NARUTO_CHARACTER_NAMES,
   parseArtworkJobMeta,
+  resolveResearchDisplayLabel,
 } from '../../services/artworkPipelineCore';
 import {
   MusicBrainzCandidate,
@@ -167,6 +172,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const catalogAbortRef = useRef<AbortController | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
   const workerRunningRef = useRef(false);
+  const stopDrainRef = useRef(false);
 
   // Catalog song state (strictly isolated per selected canonical category)
   const [songs, setSongs] = useState<CloudSong[]>([]);
@@ -201,6 +207,14 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [isTogglingAuto, setIsTogglingAuto] = useState(false);
   const [isScanningCovers, setIsScanningCovers] = useState(false);
   const [isProcessingQueue, setIsProcessingQueue] = useState(false);
+  const [isDrainingQueue, setIsDrainingQueue] = useState(false);
+  const [drainProgress, setDrainProgress] = useState<{
+    processed: number;
+    completed: number;
+    failed: number;
+    retryWait: number;
+    remaining: number;
+  } | null>(null);
   const [isRetryingFailed, setIsRetryingFailed] = useState(false);
   const [jobFilter, setJobFilter] = useState<JobFilterType>('all');
   const [queuePage, setQueuePage] = useState(0);
@@ -222,6 +236,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [isLoadingGallery, setIsLoadingGallery] = useState(false);
   const [galleryFilter, setGalleryFilter] = useState<GalleryFilterType>('all');
   const [galleryPage, setGalleryPage] = useState(0);
+  const [galleryPageSize, setGalleryPageSize] = useState<number>(GALLERY_PAGE_SIZE);
 
   const [notifications, setNotifications] = useState<ArtworkNotification[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
@@ -233,6 +248,16 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [previewJob, setPreviewJob] = useState<AiArtworkJob | null>(null);
   const [isReviewingJob, setIsReviewingJob] = useState(false);
   const [reviewNoteInput, setReviewNoteInput] = useState('');
+  const [reuseTargetSongId, setReuseTargetSongId] = useState('');
+  const [isReusingCover, setIsReusingCover] = useState(false);
+
+  // Pre-queue Character Research Verification state
+  const [researchingChar, setResearchingChar] = useState<string | null>(null);
+  const [researchResultsByChar, setResearchResultsByChar] = useState<
+    Record<string, { record: CharacterResearchRecord; visualDescription: string }>
+  >({});
+  const [researchErrorsByChar, setResearchErrorsByChar] = useState<Record<string, string>>({});
+  const [selectedResearchChar, setSelectedResearchChar] = useState<string>('Naruto Uzumaki');
 
   // Optional Gemini Text Settings state
   const [geminiStatus, setGeminiStatus] = useState<GeminiKeyStatus | null>(null);
@@ -277,6 +302,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      stopDrainRef.current = true;
       catalogAbortRef.current?.abort();
       auditAbortRef.current?.abort();
     };
@@ -436,8 +462,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       if (!silent) setIsLoadingGallery(true);
       try {
         const res = await getArtworkGallery(adminClient, {
-          limit: GALLERY_PAGE_SIZE,
-          offset: galleryPage * GALLERY_PAGE_SIZE,
+          limit: galleryPageSize,
+          offset: galleryPage * galleryPageSize,
           reviewFilter: galleryFilter,
         });
         if (isMountedRef.current) {
@@ -454,7 +480,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         }
       }
     },
-    [adminClient, galleryFilter, galleryPage, handleFailure, syncNotificationsFromPayload]
+    [adminClient, galleryFilter, galleryPage, galleryPageSize, handleFailure, syncNotificationsFromPayload]
   );
 
   const loadCatalogSongs = useCallback(async () => {
@@ -583,7 +609,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     if (!autoOn || !cfReady || isQuotaBlocked || !hasPendingWork) return;
 
     const timer = setInterval(async () => {
-      if (!isMountedRef.current || workerRunningRef.current) return;
+      if (!isMountedRef.current || workerRunningRef.current || isDrainingQueue) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
       workerRunningRef.current = true;
@@ -615,6 +641,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     queueStatus?.counts?.pending,
     queueStatus?.counts?.retry_wait,
     queueStatus?.quota?.blockedUntil,
+    isDrainingQueue,
   ]);
 
   // --- Handlers: Cloudflare Workers AI Config ---
@@ -741,9 +768,14 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   };
 
   const handleProcessQueueBatch = async () => {
+    if (workerRunningRef.current) {
+      setBannerSuccess('Another artwork job is currently processing. Please wait a moment.');
+      return;
+    }
     setBannerError(null);
     setBannerSuccess(null);
     setIsProcessingQueue(true);
+    workerRunningRef.current = true;
     try {
       const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
       if (res.busy) {
@@ -756,8 +788,12 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       } else if (res.processed === 0) {
         setBannerSuccess('No eligible artwork jobs waiting right now.');
       } else {
+        const rem =
+          typeof res.remainingPending === 'number' || typeof res.remainingDueRetryWait === 'number'
+            ? (res.remainingPending || 0) + (res.remainingDueRetryWait || 0)
+            : null;
         setBannerSuccess(
-          `Processed ${res.processed} job: ${res.completed} completed, ${res.retryWait} waiting retry, ${res.failed} failed.`
+          `Processed ${res.processed} job: ${res.completed} completed, ${res.retryWait} waiting retry, ${res.failed} failed.${rem !== null ? ` Remaining: ${rem}.` : ''}`
         );
         if (res.completed > 0) {
           void loadCatalogSongs();
@@ -767,7 +803,149 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     } catch (err) {
       handleFailure(err, 'Queue run failed.');
     } finally {
+      workerRunningRef.current = false;
       if (isMountedRef.current) setIsProcessingQueue(false);
+    }
+  };
+
+  const RESEARCH_VERIFICATION_TARGETS = [
+    'Naruto Uzumaki',
+    'Itachi Uchiha',
+    'Minato Namikaze',
+    'Sakura Haruno',
+  ] as const;
+
+  const handleVerifyCharacterResearch = async (character: string, forceRefresh = false) => {
+    setSelectedResearchChar(character);
+    setResearchingChar(character);
+    setResearchErrorsByChar((prev) => {
+      const next = { ...prev };
+      delete next[character];
+      return next;
+    });
+    try {
+      const res = await researchArtworkCharacter(adminClient, { character, forceRefresh });
+      if (!isMountedRef.current) return;
+      setResearchResultsByChar((prev) => ({
+        ...prev,
+        [character]: {
+          record: res.research,
+          visualDescription: res.visualDescription || res.research.visualSummary,
+        },
+      }));
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
+      setResearchErrorsByChar((prev) => ({ ...prev, [character]: msg }));
+    } finally {
+      if (isMountedRef.current) setResearchingChar(null);
+    }
+  };
+
+  const handleStopDrain = () => {
+    stopDrainRef.current = true;
+  };
+
+  const handleDrainFullQueue = async () => {
+    if (isDrainingQueue || workerRunningRef.current) {
+      setBannerSuccess('Queue worker is already running.');
+      return;
+    }
+    setBannerError(null);
+    setBannerSuccess(null);
+    stopDrainRef.current = false;
+    setIsDrainingQueue(true);
+    setIsProcessingQueue(true);
+    workerRunningRef.current = true;
+
+    const initialRemaining = (queueStatus?.counts?.pending || 0) + (queueStatus?.counts?.retry_wait || 0);
+    let processedTotal = 0;
+    let completedTotal = 0;
+    let failedTotal = 0;
+    let retryWaitTotal = 0;
+    let remaining = initialRemaining;
+    let consecutiveBusy = 0;
+
+    setDrainProgress({ processed: 0, completed: 0, failed: 0, retryWait: 0, remaining });
+
+    try {
+      while (isMountedRef.current && !stopDrainRef.current) {
+        const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
+        if (!isMountedRef.current) break;
+
+        if (res.throttled) {
+          setBannerError(
+            res.reason ||
+              `Cloudflare quota pause active until ${res.blockedUntil ? new Date(res.blockedUntil).toLocaleString() : 'reset'}. Remaining jobs are safely preserved in retry_wait.`
+          );
+          await Promise.all([refreshQueueStatus(true, true), refreshGallery(true, true)]);
+          break;
+        }
+
+        if (res.busy) {
+          consecutiveBusy += 1;
+          if (consecutiveBusy >= 6) {
+            setBannerSuccess('Another worker is actively processing the queue. Check back shortly for live progress.');
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          continue;
+        }
+        consecutiveBusy = 0;
+
+        processedTotal += res.processed || 0;
+        completedTotal += res.completed || 0;
+        failedTotal += res.failed || 0;
+        retryWaitTotal += res.retryWait || 0;
+
+        if (typeof res.remainingPending === 'number' || typeof res.remainingDueRetryWait === 'number') {
+          remaining = (res.remainingPending || 0) + (res.remainingDueRetryWait || 0);
+        } else {
+          remaining = Math.max(0, remaining - (res.processed || 0));
+        }
+
+        setDrainProgress({
+          processed: processedTotal,
+          completed: completedTotal,
+          failed: failedTotal,
+          retryWait: retryWaitTotal,
+          remaining,
+        });
+
+        await Promise.all([refreshQueueStatus(true, true), refreshGallery(true, true)]);
+        if (res.completed > 0) {
+          void loadCatalogSongs();
+        }
+
+        if (res.processed === 0 || res.hasMoreWork === false) {
+          break;
+        }
+
+        // Brief pause keeps rate limits gentle and allows the UI to paint cleanly on mobile
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      }
+
+      if (isMountedRef.current) {
+        if (stopDrainRef.current) {
+          setBannerSuccess(
+            `Stopped queue run after ${processedTotal} job(s): ${completedTotal} completed, ${retryWaitTotal} retry wait, ${failedTotal} failed. ${remaining} remaining.`
+          );
+        } else if (processedTotal > 0) {
+          setBannerSuccess(
+            `Queue run finished: ${processedTotal} processed (${completedTotal} completed, ${retryWaitTotal} retry wait, ${failedTotal} failed). ${remaining} remaining.`
+          );
+        } else {
+          setBannerSuccess('No eligible artwork jobs waiting in the queue.');
+        }
+      }
+    } catch (err) {
+      handleFailure(err, 'Full queue run stopped due to an error. Remaining jobs stay safely queued.');
+    } finally {
+      workerRunningRef.current = false;
+      if (isMountedRef.current) {
+        setIsDrainingQueue(false);
+        setIsProcessingQueue(false);
+      }
     }
   };
 
@@ -942,6 +1120,37 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const handleOpenPreview = (job: AiArtworkJob) => {
     setPreviewJob(job);
     setReviewNoteInput(job.meta?.reviewNote || '');
+    setReuseTargetSongId('');
+  };
+
+  const handleReuseExistingArtwork = async (job: AiArtworkJob) => {
+    if (!reuseTargetSongId) return;
+    setBannerError(null);
+    setBannerSuccess(null);
+    setIsReusingCover(true);
+    try {
+      const res = await reuseExistingArtworkForSong(adminClient, {
+        sourceJobId: job.id,
+        targetProject: job.target_project,
+        songId: reuseTargetSongId,
+        note: reviewNoteInput.trim() || undefined,
+      });
+      if (!isMountedRef.current) return;
+      syncNotificationsFromPayload(res.notifications, res.unreadNotifications, false);
+      const targetSong = songs.find((s) => s.id === reuseTargetSongId);
+      setBannerSuccess(
+        `Manually reused cover for "${targetSong?.title || reuseTargetSongId}" in ${job.target_project}.`
+      );
+      setReuseTargetSongId('');
+      await Promise.all([refreshGallery(true, false), refreshQueueStatus(true, false)]);
+      if (job.target_project === activeCategory || (job.target_project === 'love_chill' && activeCategory === 'love_chill')) {
+        void loadCatalogSongs();
+      }
+    } catch (err) {
+      handleFailure(err, 'Could not reuse existing cover for selected song.');
+    } finally {
+      if (isMountedRef.current) setIsReusingCover(false);
+    }
   };
 
   const handleReviewArtwork = async (job: AiArtworkJob, decision: 'approve' | 'reject') => {
@@ -1294,7 +1503,13 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const quotaBlockedUntil = queueStatus?.quota?.blockedUntil || null;
   const isQuotaBlocked = Boolean(quotaBlockedUntil && Date.parse(quotaBlockedUntil) > Date.now());
   const totalQueuePages = Math.max(1, Math.ceil((queueStatus?.totalJobs || 0) / QUEUE_PAGE_SIZE));
-  const totalGalleryPages = Math.max(1, Math.ceil((galleryData?.totalItems || 0) / GALLERY_PAGE_SIZE));
+  const totalGalleryItems = galleryData?.totalItems ?? 0;
+  const totalGalleryPages = Math.max(1, Math.ceil(totalGalleryItems / galleryPageSize));
+  const galleryRangeStart = totalGalleryItems === 0 ? 0 : galleryPage * galleryPageSize + 1;
+  const galleryRangeEnd =
+    totalGalleryItems === 0
+      ? 0
+      : Math.min(totalGalleryItems, galleryPage * galleryPageSize + (galleryData?.items?.length || 0));
   const dailyStats = galleryData?.dailyStats ?? queueStatus?.dailyStats ?? {
     generatedToday: 0,
     pendingReview: 0,
@@ -1732,27 +1947,169 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   <span>Scan All Catalogs</span>
                 </button>
 
+                {!isDrainingQueue ? (
+                  <button
+                    type="button"
+                    onClick={handleDrainFullQueue}
+                    disabled={isProcessingQueue || !isCfConfigured}
+                    className="min-h-[40px] px-3 py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-xs font-bold text-cyan-100 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
+                  >
+                    <Play className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Process Full Queue
+                      {((queueStatus?.counts?.pending || 0) + (queueStatus?.counts?.retry_wait || 0)) > 0
+                        ? ` (${(queueStatus?.counts?.pending || 0) + (queueStatus?.counts?.retry_wait || 0)})`
+                        : ''}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStopDrain}
+                    className="min-h-[40px] px-3 py-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-xs font-bold text-rose-100 flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Square className="w-3.5 h-3.5 shrink-0" />
+                    <span>Stop Queue</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleProcessQueueBatch}
-                  disabled={isProcessingQueue || !isCfConfigured}
+                  disabled={isProcessingQueue || isDrainingQueue || !isCfConfigured}
                   className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
                 >
-                  <Play className={`w-3.5 h-3.5 shrink-0 ${isProcessingQueue ? 'animate-pulse' : ''}`} />
-                  <span>{isProcessingQueue ? 'Processing...' : 'Run Queue Batch'}</span>
+                  <Play className={`w-3.5 h-3.5 shrink-0 ${isProcessingQueue && !isDrainingQueue ? 'animate-pulse' : ''}`} />
+                  <span>{isProcessingQueue && !isDrainingQueue ? 'Processing...' : 'Run Queue Batch'}</span>
                 </button>
 
                 {((queueStatus?.counts?.failed || 0) + (queueStatus?.counts?.retry_wait || 0)) > 0 && (
                   <button
                     type="button"
                     onClick={handleRetryFailedJobs}
-                    disabled={isRetryingFailed}
+                    disabled={isRetryingFailed || isDrainingQueue}
                     className="min-h-[40px] px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-semibold text-amber-200 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
                   >
                     <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${isRetryingFailed ? 'animate-spin' : ''}`} />
                     <span>Retry Failed / Waiting</span>
                   </button>
                 )}
+              </div>
+
+              {drainProgress && (isDrainingQueue || drainProgress.processed > 0) && (
+                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono tabular-nums text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {isDrainingQueue ? 'Running sequentially...' : 'Last full run:'} Processed{' '}
+                    <strong className="text-white">{drainProgress.processed}</strong> · Completed{' '}
+                    <strong className="text-emerald-400">{drainProgress.completed}</strong> · Retry{' '}
+                    <strong className="text-amber-300">{drainProgress.retryWait}</strong> · Failed{' '}
+                    <strong className="text-rose-400">{drainProgress.failed}</strong>
+                  </span>
+                  <span className="text-cyan-300">Remaining: {drainProgress.remaining}</span>
+                </div>
+              )}
+
+              {/* Pre-Queue Character Research Verification */}
+              <div className="pt-3 border-t border-slate-800/90 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-white">Character Research Verification</p>
+                    <p className="text-[11px] text-slate-400">
+                      Every queued track researches its selected character before generating artwork. Test key characters here or refresh cached references.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {RESEARCH_VERIFICATION_TARGETS.map((charName) => {
+                    const isBusy = researchingChar === charName;
+                    const verified = Boolean(researchResultsByChar[charName]);
+                    const failed = Boolean(researchErrorsByChar[charName]);
+                    const isSelected = selectedResearchChar === charName;
+                    return (
+                      <button
+                        key={charName}
+                        type="button"
+                        onClick={() => handleVerifyCharacterResearch(charName, false)}
+                        disabled={Boolean(researchingChar)}
+                        className={`min-h-[34px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition ${
+                          isSelected
+                            ? 'bg-cyan-500/15 border-cyan-400/60 text-cyan-100'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        {isBusy ? (
+                          <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                        ) : verified ? (
+                          <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                        ) : failed ? (
+                          <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                        ) : (
+                          <Search className="w-3 h-3 text-slate-400 shrink-0" />
+                        )}
+                        <span>{charName}</span>
+                      </button>
+                    );
+                  })}
+                  {selectedResearchChar && (
+                    <button
+                      type="button"
+                      onClick={() => handleVerifyCharacterResearch(selectedResearchChar, true)}
+                      disabled={Boolean(researchingChar)}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-[11px] text-slate-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      title="Bypass cache and fetch fresh references"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${researchingChar === selectedResearchChar ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  )}
+                </div>
+
+                {researchErrorsByChar[selectedResearchChar] && (
+                  <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/35 text-[11px] text-rose-200 break-words">
+                    <span className="font-mono font-semibold mr-1.5">RESEARCH FAILED:</span>
+                    {researchErrorsByChar[selectedResearchChar]}
+                  </div>
+                )}
+
+                {researchResultsByChar[selectedResearchChar] && (() => {
+                  const item = researchResultsByChar[selectedResearchChar];
+                  const methodLabel =
+                    item.record.researchMethod === 'gemini_google_search'
+                      ? 'Google Search Grounded'
+                      : 'Reference Web Lookup';
+                  return (
+                    <div className="p-2.5 rounded-lg bg-slate-950 border border-emerald-500/30 text-[11px] space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-emerald-300">
+                          CHARACTER VERIFIED · {item.record.character}
+                        </span>
+                        <span className="font-mono text-slate-400">
+                          {methodLabel}
+                          {item.record.cached ? ' · Cached' : ' · Live'}
+                        </span>
+                      </div>
+                      <p className="text-slate-300 leading-relaxed break-words">{item.visualDescription}</p>
+                      {item.record.sources.length > 0 && (
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1">
+                          {item.record.sources.map((src) => (
+                            <a
+                              key={src.url}
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                            >
+                              <span>
+                                {src.domain || src.title} ({src.trustTier})
+                              </span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1783,7 +2140,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 </strong>
               </div>
               <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 col-span-2 sm:col-span-1">
-                <span className="text-[11px] text-slate-400 block">Total</span>
+                <span className="text-[11px] text-slate-400 block">Total Generated</span>
                 <strong className="text-lg font-bold text-white font-mono tabular-nums">
                   {dailyStats.totalGenerated}
                 </strong>
@@ -1892,9 +2249,24 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                       </button>
                     ))}
                   </div>
-                  <span className="text-xs font-mono tabular-nums text-slate-400">
-                    Page {galleryPage + 1} / {totalGalleryPages} ({galleryData?.totalItems ?? 0})
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-mono tabular-nums text-slate-300">
+                      Showing {galleryRangeStart}–{galleryRangeEnd} of {totalGalleryItems} total generated
+                    </span>
+                    <select
+                      aria-label="Gallery items per page"
+                      value={galleryPageSize}
+                      onChange={(e) => {
+                        setGalleryPageSize(Number(e.target.value) || GALLERY_PAGE_SIZE);
+                        setGalleryPage(0);
+                      }}
+                      className="min-h-[32px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 font-mono cursor-pointer"
+                    >
+                      <option value={16}>16 / page</option>
+                      <option value={48}>48 / page</option>
+                      <option value={100}>100 / page</option>
+                    </select>
+                  </div>
                 </div>
 
                 {!galleryData || galleryData.items.length === 0 ? (
@@ -1958,7 +2330,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                             </span>
                             {meta.character && (
                               <span className="absolute bottom-2 left-2 right-2 px-1.5 py-0.5 rounded bg-slate-950/85 border border-slate-700/80 text-[10px] font-medium text-cyan-200 truncate">
-                                {meta.character}
+                                {meta.character}{meta.scenarioType ? ` · ${meta.scenarioType}` : ''}
                               </span>
                             )}
                           </div>
@@ -2139,8 +2511,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                                   {meta.summary ? ` · ${meta.summary}` : ''}
                                   {job.attempts > 0 ? ` · Attempt ${job.attempts}/${job.max_attempts}` : ''}
                                 </p>
-                                {job.error_message && (
-                                  <p className="text-[11px] text-amber-300/90 break-words">{job.error_message}</p>
+                                {(job.error_message || meta.researchError) && (
+                                  <p className="text-[11px] text-amber-300/90 break-words">
+                                    {job.error_message || meta.researchError}
+                                  </p>
                                 )}
                               </div>
                             </div>
@@ -2149,6 +2523,22 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                               {job.next_retry_at && job.status === 'retry_wait' && (
                                 <span className="text-[11px] font-mono text-slate-400 tabular-nums">
                                   Retry: {new Date(job.next_retry_at).toLocaleTimeString()}
+                                </span>
+                              )}
+                              {meta.researchStatus && meta.researchStatus !== 'idle' && (
+                                <span
+                                  className={`px-2 py-0.5 rounded border text-[10px] font-mono uppercase ${
+                                    meta.researchStatus === 'RESEARCH_FAILED' ||
+                                    meta.researchStatus === 'GENERATION_FAILED' ||
+                                    meta.researchStatus === 'UPLOAD_FAILED'
+                                      ? 'text-rose-300 bg-rose-500/15 border-rose-500/35'
+                                      : meta.researchStatus === 'CHARACTER_VERIFIED' ||
+                                        meta.researchStatus === 'COMPLETED'
+                                      ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                                      : 'text-cyan-200 bg-cyan-500/10 border-cyan-500/30'
+                                  }`}
+                                >
+                                  {resolveResearchDisplayLabel(meta.researchStatus)}
                                 </span>
                               )}
                               {job.generated_cover_url && (
@@ -3496,7 +3886,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-2 flex flex-col justify-between">
                     <div className="space-y-1.5">
                       <p className="text-[11px] uppercase font-mono text-slate-400">Artwork Details</p>
-                      <p className="text-slate-200"><span className="text-slate-400">Character:</span> {meta.character || 'Auto'}</p>
+                      <p className="text-slate-200">
+                        <span className="text-slate-400">Character:</span> {meta.character || 'Auto'}
+                        {meta.scenarioType ? ` · ${meta.scenarioType}` : ''}
+                      </p>
                       <p className="text-slate-200"><span className="text-slate-400">Style:</span> {meta.style}</p>
                       {previewJob.analyzed_mood && (
                         <p className="text-slate-200"><span className="text-slate-400">Mood:</span> {previewJob.analyzed_mood}</p>
@@ -3507,8 +3900,20 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                       {meta.pose && (
                         <p className="text-slate-200"><span className="text-slate-400">Pose:</span> {meta.pose}</p>
                       )}
+                      {meta.cameraAngle && (
+                        <p className="text-slate-200"><span className="text-slate-400">Camera:</span> {meta.cameraAngle}</p>
+                      )}
                       {meta.scene && (
                         <p className="text-slate-200"><span className="text-slate-400">Scene:</span> {meta.scene}</p>
+                      )}
+                      {meta.lighting && (
+                        <p className="text-slate-200"><span className="text-slate-400">Lighting:</span> {meta.lighting}</p>
+                      )}
+                      {meta.composition && (
+                        <p className="text-slate-200"><span className="text-slate-400">Composition:</span> {meta.composition}</p>
+                      )}
+                      {meta.reusedFromJobId && (
+                        <p className="text-amber-300 text-[11px]">Explicitly reused from job {meta.reusedFromJobId}</p>
                       )}
                       {meta.analysisSummary && (
                         <p className="text-cyan-300/90 text-[11px]">{meta.analysisSummary}</p>
@@ -3529,7 +3934,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                       {new Date(previewJob.completed_at || previewJob.updated_at).toLocaleString()}
                     </p>
                   </div>
-                  <p className="text-slate-200"><span className="text-slate-400">Character:</span> {meta.character || 'Auto'} · <span className="text-slate-400">Style:</span> {meta.style}</p>
+                  <p className="text-slate-200">
+                    <span className="text-slate-400">Character:</span> {meta.character || 'Auto'}
+                    {meta.scenarioType ? ` (${meta.scenarioType})` : ''} · <span className="text-slate-400">Style:</span> {meta.style}
+                  </p>
                   {(previewJob.analyzed_mood || meta.expression) && (
                     <p className="text-slate-200">
                       {previewJob.analyzed_mood ? <><span className="text-slate-400">Mood:</span> {previewJob.analyzed_mood} </> : null}
@@ -3537,14 +3945,80 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                     </p>
                   )}
                   {meta.pose && <p className="text-slate-200"><span className="text-slate-400">Pose:</span> {meta.pose}</p>}
+                  {meta.cameraAngle && <p className="text-slate-200"><span className="text-slate-400">Camera:</span> {meta.cameraAngle}</p>}
                   {meta.scene && <p className="text-slate-200"><span className="text-slate-400">Scene:</span> {meta.scene}</p>}
+                  {meta.lighting && <p className="text-slate-200"><span className="text-slate-400">Lighting:</span> {meta.lighting}</p>}
+                  {meta.composition && <p className="text-slate-200"><span className="text-slate-400">Composition:</span> {meta.composition}</p>}
+                  {meta.reusedFromJobId && (
+                    <p className="text-amber-300 text-[11px]">Explicitly reused from job {meta.reusedFromJobId}</p>
+                  )}
                   {meta.analysisSummary && <p className="text-cyan-300/90 text-[11px]">{meta.analysisSummary}</p>}
+                </div>
+              )}
+
+              {(meta.researchStatus || meta.researchSummary || (meta.researchSources && meta.researchSources.length > 0) || meta.researchError) && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-emerald-500/25 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-mono uppercase text-emerald-300">Character Research</p>
+                    <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                      {meta.researchMethod && (
+                        <span className="text-slate-400">
+                          {meta.researchMethod === 'gemini_google_search'
+                            ? 'Google Search Grounded'
+                            : 'Reference Web Lookup'}
+                          {meta.researchCached ? ' · Cached' : ''}
+                        </span>
+                      )}
+                      {meta.researchStatus && meta.researchStatus !== 'idle' && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded border ${
+                            meta.researchStatus === 'RESEARCH_FAILED' ||
+                            meta.researchStatus === 'GENERATION_FAILED' ||
+                            meta.researchStatus === 'UPLOAD_FAILED'
+                              ? 'text-rose-300 border-rose-500/40 bg-rose-500/10'
+                              : 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10'
+                          }`}
+                        >
+                          {resolveResearchDisplayLabel(meta.researchStatus)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {meta.researchSummary && (
+                    <p className="text-slate-300 leading-relaxed break-words">{meta.researchSummary}</p>
+                  )}
+                  {meta.researchError && (
+                    <p className="text-rose-300 leading-relaxed break-words">{meta.researchError}</p>
+                  )}
+                  {meta.researchSources && meta.researchSources.length > 0 && (
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1">
+                      {meta.researchSources.map((src) => (
+                        <a
+                          key={src.url}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                        >
+                          <span>
+                            {src.domain || src.title} ({src.trustTier})
+                          </span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                  {meta.researchedAt && (
+                    <p className="text-[10px] font-mono text-slate-500">
+                      Researched: {new Date(meta.researchedAt).toLocaleString()}
+                    </p>
+                  )}
                 </div>
               )}
 
               {meta.prompt && (
                 <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1 text-xs">
-                  <p className="text-[11px] font-mono uppercase text-slate-400">Prompt</p>
+                  <p className="text-[11px] font-mono uppercase text-slate-400">Final Image Prompt</p>
                   <p className="text-slate-300 leading-relaxed break-words">{meta.prompt}</p>
                 </div>
               )}
@@ -3562,6 +4036,39 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                 />
               </div>
+
+              {previewJob.target_project === activeCategory && songs.length > 1 && previewJob.generated_cover_url && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
+                  <label htmlFor="artwork-manual-reuse-select" className="text-[11px] font-medium text-slate-300 block">
+                    Manual Reuse (only assign this image to another track if you choose)
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      id="artwork-manual-reuse-select"
+                      value={reuseTargetSongId}
+                      onChange={(e) => setReuseTargetSongId(e.target.value)}
+                      className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
+                    >
+                      <option value="">Select another track in {activeCategoryMeta.title}...</option>
+                      {songs
+                        .filter((s) => s.id !== previewJob.song_id)
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.title} — {s.artist || 'Unknown'}
+                          </option>
+                        ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleReuseExistingArtwork(previewJob)}
+                      disabled={!reuseTargetSongId || isReusingCover || isReviewingJob}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs disabled:opacity-45 cursor-pointer transition shrink-0"
+                    >
+                      {isReusingCover ? 'Assigning...' : 'Reuse for Song'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800">
                 <button
