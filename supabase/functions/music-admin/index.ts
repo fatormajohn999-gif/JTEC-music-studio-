@@ -43,7 +43,7 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-22-ai-artwork-naruto-v7';
+const EDGE_FUNCTION_VERSION = '2026-12-26-ai-artwork-library-v8';
 const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 const PROJECT_SCOPED_ACTIONS = new Set([
@@ -550,7 +550,7 @@ async function listAllSongs(
       if (cleanSearch) {
         const escaped = cleanSearch.replace(/[,%()]/g, ' ').trim();
         if (escaped) {
-          q = q.or(`title.ilike.%${escaped}%,artist.ilike.%${escaped}%,genre.ilike.%${escaped}%`);
+          q = q.or(`title.ilike.%${escaped}%,artist.ilike.%${escaped}%,genre.ilike.%${escaped}%,file_name.ilike.%${escaped}%`);
         }
       }
       if (withOrder) q = q.order('created_at', { ascending: false });
@@ -1144,6 +1144,16 @@ type ArtworkNotificationType =
   | 'failed'
   | 'quota_paused';
 
+type ArtworkMoodTag =
+  | 'sad'
+  | 'romantic'
+  | 'peaceful'
+  | 'energetic'
+  | 'dark'
+  | 'inspirational';
+
+type ArtworkAnalysisSource = 'metadata' | 'metadata_plus_audio_sample';
+
 interface ArtworkJobMeta {
   v: 2;
   summary: string;
@@ -1160,6 +1170,8 @@ interface ArtworkJobMeta {
   reviewNote: string | null;
   previousCoverUrl: string | null;
   autoApplied: boolean;
+  analysisSource?: ArtworkAnalysisSource;
+  analysisSummary?: string | null;
 }
 
 interface ArtworkNotificationItem {
@@ -1179,7 +1191,7 @@ interface ArtworkNotificationItem {
 interface NarutoCharacterProfile {
   name: string;
   visual: string;
-  moodTags: Array<'peaceful' | 'love' | 'energetic' | 'melancholy'>;
+  moodTags: ArtworkMoodTag[];
   expressions: string[];
   poses: string[];
   scenes: string[];
@@ -1189,7 +1201,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Naruto Uzumaki',
     visual: 'spiky golden-blond shinobi youth in black and orange high-collar ninja jacket with blue headband and glowing warm amber aura',
-    moodTags: ['energetic', 'peaceful'],
+    moodTags: ['energetic', 'inspirational', 'peaceful'],
     expressions: ['determined fiery grin', 'warm hopeful smile looking toward the sunrise', 'focused resolute eyes glowing with resolve'],
     poses: ['dynamic mid-air lunge trailing golden wind swirls', 'confident standing portrait atop ancient cliff monument', 'relaxed back-turned glance over shoulder as wind lifts cloak'],
     scenes: ['sun-drenched hidden leaf village rooftops at golden hour', 'misty mountain ridge overlooking glowing sea of clouds', 'shimmering waterfall valley lit by warm dusk rays'],
@@ -1197,7 +1209,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Sasuke Uchiha',
     visual: 'dark-haired lone shinobi swordsman in crisp indigo-and-white open collar cloak with purple rope belt and sleek katana hilt',
-    moodTags: ['melancholy', 'energetic'],
+    moodTags: ['dark', 'sad', 'energetic'],
     expressions: ['stoic intense side-glance', 'brooding reflective gaze through falling rain', 'sharp fearless focus framed by crackling blue sparks'],
     poses: ['calm crouch on rain-slicked torii beam gripping katana', 'three-quarter silhouette walking through misty corridor', 'dramatic close portrait lit by electric cobalt rim light'],
     scenes: ['stormy midnight stone bridge crackling with distant lightning', 'ancient moonlit shrine courtyard drifting with ash and embers', 'dark rain-soaked bamboo avenue reflecting blue moonlight'],
@@ -1205,7 +1217,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Itachi Uchiha',
     visual: 'serene raven-haired shinobi wanderer in flowing obsidian cloak lined with faint crimson cloud motifs, calm piercing gaze and low tied ponytail',
-    moodTags: ['melancholy', 'love', 'peaceful'],
+    moodTags: ['sad', 'dark', 'peaceful'],
     expressions: ['bittersweet tranquil gaze', 'quiet contemplative half-profile', 'solemn compassionate eyes shadowed by moonlight'],
     poses: ['still silhouette perched atop wooden power pole beneath full moon', 'gentle side-profile standing calmly as black feathers swirl around cloak', 'atmospheric medium portrait turning slightly into drifting mist'],
     scenes: ['giant luminous crimson-tinted full moon over quiet tile rooftops', 'twilight cedar forest filled with drifting obsidian crows and embers', 'rain-softened lantern pathway leading into indigo fog'],
@@ -1213,7 +1225,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Kakashi Hatake',
     visual: 'silver-haired laid-back shinobi mentor wearing dark green tactical vest, tilted metal headband, and fabric lower-face mask',
-    moodTags: ['love', 'peaceful', 'melancholy'],
+    moodTags: ['romantic', 'peaceful', 'sad'],
     expressions: ['relaxed crinkled-eye smile', 'quiet thoughtful glance at the horizon', 'sharp vigilant gaze through swirling mist'],
     poses: ['casual lean against weathered stone rail holding a small pocketbook', 'balanced standing stance on mossy cedar branch', 'intimate portrait framed by warm twilight lantern bokeh'],
     scenes: ['quiet cherry-blossom cliff overlooking misty pine valley', 'foggy stone memorial clearing under soft dawn rays', 'dusk rooftop balcony illuminated by warm paper lanterns'],
@@ -1221,7 +1233,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Minato Namikaze',
     visual: 'bright-haired swift shinobi hero in billowing white flame-hemmed haori cloak over blue tactical gear, carrying a gleaming three-pronged kunai',
-    moodTags: ['peaceful', 'love', 'energetic'],
+    moodTags: ['inspirational', 'romantic', 'energetic'],
     expressions: ['gentle confident smile', 'calm protective gaze in warm breeze', 'fierce lightning-fast focus'],
     poses: ['heroic mid-stride stance with flowing white cloak billowing wide', 'graceful rooftop landing trailing golden spark ribbons', 'warm side-profile gazing across sunset valley'],
     scenes: ['amber sunset canyon streaked with golden wind flashes', 'high cliff overlooking glowing village lanterns at twilight', 'bright storm-breaking sky filled with radiant gold rays'],
@@ -1229,7 +1241,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Hinata Hyuga',
     visual: 'graceful indigo-haired kunoichi with gentle pale lavender eyes, wearing a lavender-and-cream hooded ninja jacket and flowing dark hair',
-    moodTags: ['love', 'peaceful'],
+    moodTags: ['romantic', 'peaceful', 'inspirational'],
     expressions: ['tender shy smile beneath drifting blossoms', 'serene hopeful gaze illuminated by moonlight', 'quiet determined resolve with soft aura'],
     poses: ['delicate portrait catching glowing cherry blossom petals in open hands', 'graceful martial stance surrounded by soft pale-blue wind rings', 'peaceful side-profile sitting beside reflective mirror lake'],
     scenes: ['moonlit sakura garden shimmering with floating lanterns', 'tranquil wooden veranda beside still indigo water at dusk', 'dreamy twilight meadow glowing with gentle fireflies'],
@@ -1237,7 +1249,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Gaara',
     visual: 'auburn-haired desert shinobi guardian in deep crimson cloak carrying a carved sandstone gourd across his back, intense sea-green eyes',
-    moodTags: ['melancholy', 'peaceful', 'energetic'],
+    moodTags: ['sad', 'peaceful', 'dark'],
     expressions: ['quiet solitary calm', 'fierce unwavering determination', 'soft reflective look toward open night sky'],
     poses: ['regal silhouette standing atop swirling golden sand dunes', 'medium portrait framed by drifting desert dust catching sunset light', 'calm crossed-arm stance watching crescent moon rise'],
     scenes: ['vast wind-sculpted desert canyon under violet starry sky', 'amber sandstorm citadel bathed in warm sunset glow', 'high sandstone parapet overlooking illuminated oasis town'],
@@ -1245,7 +1257,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Jiraiya',
     visual: 'boisterous wild white-haired sage shinobi with twin crimson cheek markings, red sleeveless haori coat, and large rolled parchment scroll on his back',
-    moodTags: ['peaceful', 'energetic', 'love'],
+    moodTags: ['inspirational', 'peaceful', 'romantic'],
     expressions: ['hearty charismatic grin', 'wise nostalgic gaze toward sunset', 'spirited playful confidence'],
     poses: ['relaxed seat on lantern-lit wooden ledge writing in a scroll', 'dynamic sage stance framed by billowing white hair and mist', 'heroic back silhouette gazing over misty mountain peaks'],
     scenes: ['steaming bamboo hot-spring village glowing with amber dusk', 'ancient mossy mountain temple shrouded in golden clouds', 'sunset highway bridge bordered by fluttering crimson banners'],
@@ -1253,7 +1265,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Pain (Nagato)',
     visual: 'copper-haired austere shinobi leader with subtle metallic studs, dark high-collared obsidian cloak drifting in relentless silver rain, glowing ringed eyes',
-    moodTags: ['melancholy', 'energetic'],
+    moodTags: ['dark', 'sad'],
     expressions: ['stoic solemn stillness', 'piercing dramatic intensity', 'distant sorrowful calm'],
     poses: ['levitating silhouette against stormy towering skyline', 'three-quarter rain-soaked portrait looking downward from high ledge', 'dramatic wide shot overlooking industrial mist towers'],
     scenes: ['rain-drenched steel-and-stone futurist pagoda skyline at midnight', 'towering storm clouds pierced by cold slate lightning rays', 'elevated gargoyle ledge reflecting neon twilight mist'],
@@ -1261,7 +1273,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Shikamaru Nara',
     visual: 'laid-back pineapple-ponytail shinobi strategist in dark olive tactical vest, resting quietly with sharp intelligent eyes',
-    moodTags: ['peaceful', 'love'],
+    moodTags: ['peaceful', 'romantic'],
     expressions: ['calm half-smiling smirk', 'thoughtful relaxed gaze at drifting clouds', 'composed tactical concentration'],
     poses: ['leaning comfortably on grassy hillside watching twilight sky', 'seated cross-legged beside glowing lanterns and wooden board game', 'quiet rooftop silhouette bathed in afternoon breeze'],
     scenes: ['sweeping green hilltop overlooking sunset clouds and village lights', 'cozy twilight courtyard framed by hanging warm lanterns', 'autumn forest clearing carpeted in crimson maple leaves'],
@@ -1269,7 +1281,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Tsunade',
     visual: 'commanding blonde kunoichi leader in sage-green haori jacket over crisp cream wrap, warm amber eyes and small violet diamond forehead mark',
-    moodTags: ['love', 'peaceful', 'energetic'],
+    moodTags: ['romantic', 'inspirational', 'energetic'],
     expressions: ['warm fearless smile', 'composed regal determination', 'reflective evening calm'],
     poses: ['confident balcony portrait overlooking glowing village at dusk', 'graceful standing stance with silk haori catching evening breeze', 'dynamic sunlit close-up with radiant gold highlights'],
     scenes: ['high wooden terrace overlooking warm lantern-lit skyline', 'golden hour blossom courtyard with drifting petals', 'majestic mountain pagoda balcony under starry dusk sky'],
@@ -1277,7 +1289,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Sakura Haruno',
     visual: 'rose-pink-haired kunoichi warrior in crimson sleeveless tunic and white gloves, bright emerald eyes glowing with vitality and warmth',
-    moodTags: ['love', 'energetic', 'peaceful'],
+    moodTags: ['romantic', 'inspirational', 'energetic'],
     expressions: ['radiant confident smile', 'gentle emotional twilight glance', 'determined fierce focus'],
     poses: ['expressive portrait framed by swirling pink cherry blossoms', 'kinetic balanced landing trailing glowing jade light', 'quiet side-profile holding warm glowing lantern at dusk'],
     scenes: ['blooming spring avenue bathed in rose-gold sunset light', 'misty stone garden reflecting sakura canopies in water', 'vibrant evening festival bridge glowing with soft coral lanterns'],
@@ -1285,7 +1297,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Killer Bee',
     visual: 'energetic braided-hair shinobi rapper wearing tinted round shades, crisp white scarf, and shoulder blades slung across his back',
-    moodTags: ['energetic'],
+    moodTags: ['energetic', 'inspirational'],
     expressions: ['joyful hyped grin', 'bold rhythmic swagger', 'cool relaxed vibe nodding to the beat'],
     poses: ['dynamic rhythmic stance with flowing scarf and ink-wave trails', 'bold low-angle portrait framed by neon sound-wave brushstrokes', 'vibrant mid-stride pose clutching scrolled lyric notebook'],
     scenes: ['electrifying cloud-peak canyon glowing with tangerine sunset and cyan lightning', 'vibrant rain-slicked pagoda street bursting with warm festival neon', 'dramatic misty mountain amphitheater swept by golden sound ripples'],
@@ -1293,7 +1305,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Rock Lee',
     visual: 'earnest bowl-cut martial artist shinobi in emerald training jumpsuit, crisp white ankle wraps, bushy brows, and fiery orange scarf',
-    moodTags: ['energetic', 'peaceful'],
+    moodTags: ['inspirational', 'energetic'],
     expressions: ['passionate unstoppable grin', 'focused intense martial determination', 'warm earnest smile under bright sky'],
     poses: ['explosive high-kick silhouette bursting with wind pressure rings', 'disciplined warm-up stance atop dawn training ground', 'dynamic forward sprint kicking up glowing leaf swirls'],
     scenes: ['radiant sunrise clearing ringed by towering ancient cedars', 'dusty golden-hour mountain path drifting with autumn leaves', 'misty waterfall training basin sparkling with morning spray'],
@@ -1301,7 +1313,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Obito Uchiha',
     visual: 'masked enigmatic shinobi wanderer holding cracked ceramic half-mask beside dark spiky hair and billowing navy cloak',
-    moodTags: ['melancholy', 'love'],
+    moodTags: ['sad', 'dark', 'romantic'],
     expressions: ['haunted bittersweet gaze', 'quiet reflective solitude', 'intense brooding resolve'],
     poses: ['dramatic twilight silhouette standing in swirling dark petals', 'three-quarter profile glancing back toward distant sunset horizon', 'contemplative portrait amid drifting embers and blue rain'],
     scenes: ['shattered dusk cliff overlooking glowing crimson twilight clouds', 'quiet rain-swept stone path fading into deep violet mist', 'dramatic canyon bathed in split sunset gold and midnight blue'],
@@ -1309,7 +1321,7 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
   {
     name: 'Madara Uchiha',
     visual: 'imposing long-haired legendary shinobi in layered crimson lacquered armor plates and billowing indigo scarf, fierce commanding presence',
-    moodTags: ['energetic', 'melancholy'],
+    moodTags: ['dark', 'energetic'],
     expressions: ['imperious calm confidence', 'dramatic blazing intensity', 'cool aloof stare over battlefield mist'],
     poses: ['epic wide portrait standing atop jagged cliff overlooking storm horizon', 'dynamic flowing hair framed by swirling crimson embers', 'majestic side-profile lit by burning orange moonlight'],
     scenes: ['colossal volcanic ridge lit by giant twilight moon and embers', 'ancient fog-choked valley framed by twin colossal stone statues', 'storm-torn crimson dusk sky reflecting off dark obsidian rock'],
@@ -1317,39 +1329,53 @@ const NARUTO_CHARACTER_PROFILES: NarutoCharacterProfile[] = [
 ];
 
 const MOOD_PROFILES: Array<{
-  tag: 'peaceful' | 'love' | 'energetic' | 'melancholy';
+  tag: ArtworkMoodTag;
   match: RegExp;
   mood: string;
   atmosphere: string;
   palette: string;
 }> = [
   {
-    tag: 'peaceful',
-    match: /(nasheed|spiritual|prayer|quran|devotion|peace|dua|dhikr|sabr|hymn|acoustic|faith|ramadan|calm|dawn|serenity)/i,
-    mood: 'Peaceful Devotion',
-    atmosphere: 'serene moonlit contemplation, quiet spiritual warmth, drifting golden dust motes',
-    palette: 'deep midnight indigo, soft crescent silver, antique warm gold, ivory highlights',
+    tag: 'inspirational',
+    match: /\b(rise|hope|dream\s*big|victory|believe|courage|dawn|sunrise|champion|never\s*give\s*up|glory|inspire|inspirational|determination|overcome|hero|wings|shine)\b/i,
+    mood: 'Sunrise Determination',
+    atmosphere: 'uplifting golden sunrise breaking through storm clouds, hopeful wind currents and radiant horizon light',
+    palette: 'radiant sunrise gold, warm amber, sky cerulean, crisp ivory highlights',
   },
   {
-    tag: 'love',
-    match: /(love|romance|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|soft|sweet|baby|miss|kiss)/i,
-    mood: 'Warm Velvet Midnight',
-    atmosphere: 'intimate twilight romance, gentle lantern bokeh, drifting cherry blossoms in soft breeze',
+    tag: 'sad',
+    match: /\b(sad|heartbreak|broken\s*heart|tears|lonely|loneliness|broken|alone|memory|sorry|goodbye|cry|hurt|missing\s*you|miss\s*you|pain|regret|rain)\b/i,
+    mood: 'Rainy Heartbreak',
+    atmosphere: 'emotional rainfall reflections, quiet solitude, windswept cloak and glistening silver droplets',
+    palette: 'stormy slate blue, cold silver rain, muted indigo, subtle pale ember accent',
+  },
+  {
+    tag: 'dark',
+    match: /\b(dark|shadow|ghost|drill|revenge|demon|curse|midnight\s*storm|thunder|villain|abyss|mysterious|danger|blood|ash|eclipse|void)\b/i,
+    mood: 'Shadowed Intensity',
+    atmosphere: 'mysterious dramatic chiaroscuro rim lighting, swirling embers, heavy mist and towering silhouettes',
+    palette: 'obsidian black, crimson ember glow, deep violet mist, steel silver highlights',
+  },
+  {
+    tag: 'peaceful',
+    match: /\b(nasheed|spiritual|prayer|quran|devotion|peace|peaceful|dua|dhikr|sabr|hymn|acoustic|faith|ramadan|calm|serenity|meditat\w*|gentle|nature)\b/i,
+    mood: 'Peaceful Serenity',
+    atmosphere: 'calm nature stillness, gentle moonlight or morning rays, drifting golden dust motes and soft breeze',
+    palette: 'deep midnight indigo, soft crescent silver, antique warm gold, serene sage green',
+  },
+  {
+    tag: 'romantic',
+    match: /\b(love|romance|romantic|affection|chill|r&b|soul|heart|slow|night|midnight|dream|velvet|lofi|sleep|soft|sweet|baby|kiss|forever|yours)\b/i,
+    mood: 'Romantic Twilight',
+    atmosphere: 'warm affectionate twilight scenery, glowing lantern bokeh, drifting cherry blossoms in soft breeze',
     palette: 'velvet plum, dusky rose-coral, twilight teal, warm amber lantern glow',
   },
   {
     tag: 'energetic',
-    match: /(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|vibe|bass|trap|hip\s*hop|drum|festival|fire|fast|run|beat)/i,
-    mood: 'Electric Kinetic Groove',
-    atmosphere: 'vibrant rhythmic kinetic energy, glowing ink-brush motion trails and dynamic wind shockwaves',
+    match: /\b(afrobeat|afro|amapiano|lagos|party|dance|groove|hype|energy|energetic|power|powerful|vibe|bass|trap|hip\s*hop|drum|festival|fire|fast|run|beat|action)\b/i,
+    mood: 'Electric Action Energy',
+    atmosphere: 'powerful dynamic kinetic energy, glowing ink-brush motion trails and explosive wind shockwaves',
     palette: 'electric cyan, sunset tangerine, royal violet, deep obsidian shadows',
-  },
-  {
-    tag: 'melancholy',
-    match: /(sad|pain|tears|lonely|broken|alone|memory|ghost|shadow|dark|drill|storm|thunder|rain|sorry|goodbye|cry|hurt)/i,
-    mood: 'Stormy Melancholy',
-    atmosphere: 'cinematic rainfall reflections, wind-blown cloak, brooding dramatic rim light',
-    palette: 'stormy slate blue, cold silver rain, subtle crimson ember accent, charcoal contrast',
   },
 ];
 
@@ -1370,6 +1396,8 @@ function encodeArtworkJobMetaServer(meta: ArtworkJobMeta): string {
     reviewNote: meta.reviewNote ? String(meta.reviewNote).slice(0, 240) : null,
     previousCoverUrl: meta.previousCoverUrl || null,
     autoApplied: Boolean(meta.autoApplied),
+    ...(meta.analysisSource ? { analysisSource: meta.analysisSource } : {}),
+    ...(meta.analysisSummary ? { analysisSummary: String(meta.analysisSummary).slice(0, 220) } : {}),
   });
 }
 
@@ -1394,6 +1422,10 @@ function parseArtworkJobMetaServer(
             : hasGeneratedCover && jobStatus === 'completed'
             ? 'applied'
             : 'pending_review';
+        const analysisSource: ArtworkAnalysisSource | undefined =
+          parsed.analysisSource === 'metadata_plus_audio_sample' || parsed.analysisSource === 'metadata'
+            ? parsed.analysisSource
+            : undefined;
         return {
           v: 2,
           summary: String(parsed.summary || '').trim(),
@@ -1410,6 +1442,8 @@ function parseArtworkJobMetaServer(
           reviewNote: typeof parsed.reviewNote === 'string' ? parsed.reviewNote : null,
           previousCoverUrl: typeof parsed.previousCoverUrl === 'string' ? parsed.previousCoverUrl : null,
           autoApplied: Boolean(parsed.autoApplied),
+          analysisSource,
+          analysisSummary: typeof parsed.analysisSummary === 'string' ? parsed.analysisSummary : null,
         };
       }
     } catch {
@@ -1598,11 +1632,16 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   characterHint?: string;
   excludeCharacters?: string[];
   variationSeed?: string | number;
+  analysisSource?: ArtworkAnalysisSource;
+  audioSummary?: string;
+  audioEnergy?: 'low' | 'medium' | 'high';
+  audioBrightness?: 'dark' | 'balanced' | 'bright';
 }): {
   cleanTitle: string;
   cleanArtist: string;
   genre: string;
   mood: string;
+  moodTag: ArtworkMoodTag;
   character: string;
   expression: string;
   pose: string;
@@ -1611,6 +1650,8 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   prompt: string;
   numericSeed: number;
   promptSummary: string;
+  analysisSource: ArtworkAnalysisSource;
+  analysisSummary: string;
 } {
   const fileClean = cleanTrackNoise(input.fileName || '');
   const titleClean = cleanTrackNoise(input.title || '');
@@ -1636,17 +1677,29 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   const genre =
     rawGenre && !/^(music|unknown|other|general)$/i.test(rawGenre) ? rawGenre : defaultGenre;
 
-  const combined = `${cleanTitle} ${cleanArtist} ${input.album || ''} ${genre} ${input.mood || ''} ${input.geminiTheme || ''} ${input.catalog}`;
-  let profile =
-    input.catalog === 'nasheed'
-      ? MOOD_PROFILES[0]
-      : input.catalog === 'love_chill'
-      ? MOOD_PROFILES[1]
-      : MOOD_PROFILES[2];
+  const combined = `${cleanTitle} ${cleanArtist} ${input.album || ''} ${genre} ${input.mood || ''} ${input.geminiTheme || ''} ${input.audioSummary || ''} ${input.catalog}`;
+  let profile = MOOD_PROFILES.find((m) => m.tag === 'peaceful')!;
+  let matched = false;
   for (const candidate of MOOD_PROFILES) {
     if (candidate.match.test(combined)) {
       profile = candidate;
+      matched = true;
       break;
+    }
+  }
+  if (!matched) {
+    if (input.audioEnergy === 'high') {
+      profile = MOOD_PROFILES.find((m) => m.tag === 'energetic')!;
+    } else if (input.audioBrightness === 'dark' && input.audioEnergy === 'low') {
+      profile = MOOD_PROFILES.find((m) => m.tag === 'sad')!;
+    } else {
+      const defaultTag: ArtworkMoodTag =
+        input.catalog === 'nasheed'
+          ? 'peaceful'
+          : input.catalog === 'love_chill'
+          ? 'romantic'
+          : 'energetic';
+      profile = MOOD_PROFILES.find((m) => m.tag === defaultTag) || MOOD_PROFILES[0];
     }
   }
 
@@ -1676,7 +1729,19 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   const numericSeed = (hash % 2147483000) + 1;
   const style = 'Naruto Shippuden-inspired anime';
 
-  const atmosphere = input.geminiTheme ? `${profile.atmosphere}, ${input.geminiTheme}` : profile.atmosphere;
+  const analysisSource: ArtworkAnalysisSource =
+    input.analysisSource === 'metadata_plus_audio_sample' || Boolean(input.audioSummary)
+      ? 'metadata_plus_audio_sample'
+      : 'metadata';
+  const analysisSummary =
+    analysisSource === 'metadata_plus_audio_sample' && input.audioSummary
+      ? `Metadata + bounded audio sample (${input.audioSummary})`
+      : 'Metadata inference only (audio waveform unavailable)';
+
+  const atmosphereParts = [profile.atmosphere];
+  if (input.geminiTheme) atmosphereParts.push(input.geminiTheme);
+  if (input.audioSummary) atmosphereParts.push(`audio feel: ${input.audioSummary}`);
+  const atmosphere = atmosphereParts.join(', ');
   const negativeGuard =
     'no copyrighted logos, no franchise title logos, no existing album covers, no copied movie screenshots, no official anime promo posters, no text, no letters, no watermark, no signature, no typography';
 
@@ -1695,6 +1760,7 @@ function buildOriginalNinjaPromptFromMetadata(input: {
     cleanArtist,
     genre,
     mood,
+    moodTag: profile.tag,
     character: chosenProfile.name,
     expression,
     pose,
@@ -1703,6 +1769,8 @@ function buildOriginalNinjaPromptFromMetadata(input: {
     prompt,
     numericSeed,
     promptSummary: `${chosenProfile.name} · ${mood}`,
+    analysisSource,
+    analysisSummary,
   };
 }
 
@@ -1861,10 +1929,19 @@ async function analyzeSongIdentityForArtwork(
   song: Record<string, any>,
   catalog: string,
   mainAdminClient: SupabaseClient,
-  options: { characterHint?: string; excludeCharacters?: string[] } = {}
+  options: {
+    characterHint?: string;
+    excludeCharacters?: string[];
+    analysisSource?: ArtworkAnalysisSource;
+    audioSummary?: string;
+    audioEnergy?: 'low' | 'medium' | 'high';
+    audioBrightness?: 'dark' | 'balanced' | 'bright';
+    musicBrainzGenre?: string;
+  } = {}
 ): Promise<{
   genre: string;
   mood: string;
+  moodTag: ArtworkMoodTag;
   character: string;
   expression: string;
   pose: string;
@@ -1873,6 +1950,8 @@ async function analyzeSongIdentityForArtwork(
   prompt: string;
   numericSeed: number;
   promptSummary: string;
+  analysisSource: ArtworkAnalysisSource;
+  analysisSummary: string;
 }> {
   const rawTitle = String(song.title || '').trim();
   const rawArtist = String(song.artist || '').trim();
@@ -1880,7 +1959,7 @@ async function analyzeSongIdentityForArtwork(
   const rawMood = String(song.mood || '').trim();
   const fileName = String(song.file_name || '').trim();
 
-  const mbGenre = await fetchMusicBrainzTagHintBestEffort(rawTitle || fileName, rawArtist);
+  const mbGenre = options.musicBrainzGenre?.trim() || (await fetchMusicBrainzTagHintBestEffort(rawTitle || fileName, rawArtist));
 
   let geminiGenre = '';
   let geminiMood = '';
@@ -1935,6 +2014,10 @@ async function analyzeSongIdentityForArtwork(
     characterHint: options.characterHint,
     excludeCharacters: options.excludeCharacters,
     variationSeed: `${song.id || ''}_${Date.now()}`,
+    analysisSource: options.analysisSource,
+    audioSummary: options.audioSummary,
+    audioEnergy: options.audioEnergy,
+    audioBrightness: options.audioBrightness,
   });
 }
 
@@ -2124,8 +2207,10 @@ async function enqueueSongArtworkJobIfNeeded(params: {
   song: Record<string, any>;
   forceRegenerate?: boolean;
   characterHint?: string;
+  analysisSource?: ArtworkAnalysisSource;
+  analysisSummary?: string;
 }): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: Record<string, any> | null }> {
-  const { mainAdminClient, targetProject, song, forceRegenerate, characterHint } = params;
+  const { mainAdminClient, targetProject, song, forceRegenerate, characterHint, analysisSource, analysisSummary } = params;
   const songId = String(song?.id || '').trim();
   if (!songId) return { queued: false, skipped: true, reason: 'missing_song_id' };
 
@@ -2152,6 +2237,8 @@ async function enqueueSongArtworkJobIfNeeded(params: {
     reviewNote: null,
     previousCoverUrl: coverCheck.validCoverUrl,
     autoApplied: false,
+    analysisSource: analysisSource || 'metadata',
+    analysisSummary: analysisSummary ? String(analysisSummary).slice(0, 220) : null,
   });
 
   const payload = {
@@ -2438,9 +2525,40 @@ async function processArtworkQueueBatch(params: {
 
       // 2. Analyze track identity & build distinct Naruto Shippuden-inspired anime prompt
       const priorMeta = parseArtworkJobMetaServer(claimed.prompt_summary, claimed.status, false);
+      const excludeForSong = [...recentCharacters];
+      // When regenerating an existing song, also avoid characters previously used for THIS song
+      if (claimed.force_regenerate) {
+        try {
+          const { data: songHistory } = await mainAdminClient
+            .from('ai_artwork_jobs')
+            .select('prompt_summary')
+            .eq('target_project', project)
+            .eq('song_id', claimed.song_id)
+            .eq('status', 'completed')
+            .order('completed_at', { ascending: false })
+            .limit(8);
+          for (const h of songHistory || []) {
+            const hm = parseArtworkJobMetaServer(h?.prompt_summary, 'completed', true);
+            if (hm.character && !excludeForSong.includes(hm.character)) {
+              excludeForSong.unshift(hm.character);
+            }
+          }
+        } catch {
+          // Non-blocking per-song variety check
+        }
+      }
+
+      const audioHintMatch = priorMeta.analysisSummary?.match(/\(([^)]+)\)/);
+      const audioSummaryFromMeta =
+        priorMeta.analysisSource === 'metadata_plus_audio_sample' && audioHintMatch?.[1]
+          ? audioHintMatch[1].trim()
+          : undefined;
+
       const analysis = await analyzeSongIdentityForArtwork(songRow, project, mainAdminClient, {
         characterHint: priorMeta.character || undefined,
-        excludeCharacters: recentCharacters,
+        excludeCharacters: excludeForSong,
+        analysisSource: priorMeta.analysisSource,
+        audioSummary: audioSummaryFromMeta,
       });
 
       const hadValidExistingCover = coverCheck.hasValidCover;
@@ -2461,6 +2579,8 @@ async function processArtworkQueueBatch(params: {
           reviewNote: null,
           previousCoverUrl: hadValidExistingCover ? currentCover : null,
           autoApplied: false,
+          analysisSource: analysis.analysisSource,
+          analysisSummary: analysis.analysisSummary,
           ...overrides,
         });
 
@@ -2630,7 +2750,7 @@ async function processArtworkQueueBatch(params: {
 
       if (shouldStageForReview) {
         // Save candidate in Gallery as `pending_review` — existing song cover stays 100% untouched!
-        await mainAdminClient
+        const { error: stageSaveErr } = await mainAdminClient
           .from('ai_artwork_jobs')
           .update({
             status: 'completed',
@@ -2647,6 +2767,11 @@ async function processArtworkQueueBatch(params: {
             updated_at: doneIso,
           })
           .eq('id', claimed.id);
+
+        if (stageSaveErr) {
+          await targetClient.storage.from(cfg.artworkBucket).remove([coverPath]).catch(() => {});
+          throw new Error(`Artwork job save failed: ${stageSaveErr.message}`);
+        }
 
         await appendArtworkNotification(
           mainAdminClient,
@@ -2689,7 +2814,7 @@ async function processArtworkQueueBatch(params: {
         throw new Error(`Song cover update failed: ${dbUpdateErr.message}`);
       }
 
-      await mainAdminClient
+      const { error: jobSaveErr } = await mainAdminClient
         .from('ai_artwork_jobs')
         .update({
           status: 'completed',
@@ -2706,6 +2831,10 @@ async function processArtworkQueueBatch(params: {
           updated_at: doneIso,
         })
         .eq('id', claimed.id);
+
+      if (jobSaveErr) {
+        throw new Error(`Artwork job save failed after applying cover: ${jobSaveErr.message}`);
+      }
 
       await appendArtworkNotification(
         mainAdminClient,
@@ -3729,19 +3858,27 @@ Deno.serve(async (req: Request) => {
         ? body.catalogFilter
         : null;
 
-    let q = auth.mainAdminClient
-      .from('ai_artwork_jobs')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(500);
-    if (catalogFilter) q = q.eq('target_project', catalogFilter);
-
-    const [rowsRes, notifications] = await Promise.all([q, readArtworkNotifications(auth.mainAdminClient)]);
-    if (rowsRes.error) {
-      return jsonResponse(400, { error: rowsRes.error.message }, corsHeaders);
+    const galleryPageSize = 500;
+    const allRows: any[] = [];
+    let scanOffset = 0;
+    while (true) {
+      let pageQuery = auth.mainAdminClient
+        .from('ai_artwork_jobs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .range(scanOffset, scanOffset + galleryPageSize - 1);
+      if (catalogFilter) pageQuery = pageQuery.eq('target_project', catalogFilter);
+      const pageRes = await pageQuery;
+      if (pageRes.error) {
+        return jsonResponse(400, { error: pageRes.error.message }, corsHeaders);
+      }
+      const batch = Array.isArray(pageRes.data) ? pageRes.data : [];
+      allRows.push(...batch);
+      if (batch.length < galleryPageSize) break;
+      scanOffset += galleryPageSize;
     }
 
-    const allRows = Array.isArray(rowsRes.data) ? rowsRes.data : [];
+    const notifications = await readArtworkNotifications(auth.mainAdminClient);
     const dailyStats = computeArtworkDailyStatsServer(allRows);
     const unreadNotifications = notifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
 
@@ -3848,7 +3985,19 @@ Deno.serve(async (req: Request) => {
         job_id: jobId,
       });
 
-      return jsonResponse(200, { ok: true, item: enrichJobRow(updatedJob || jobRow) }, corsHeaders);
+      const updatedNotifications = await readArtworkNotifications(auth.mainAdminClient);
+      const updatedUnread = updatedNotifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
+
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          item: enrichJobRow(updatedJob || jobRow),
+          notifications: updatedNotifications.slice(0, 60),
+          unreadNotifications: updatedUnread,
+        },
+        corsHeaders
+      );
     }
 
     // Approve & apply explicitly to the target catalog song record
@@ -3920,7 +4069,19 @@ Deno.serve(async (req: Request) => {
       job_id: jobId,
     });
 
-    return jsonResponse(200, { ok: true, item: enrichJobRow(updatedJob || jobRow) }, corsHeaders);
+    const updatedNotifications = await readArtworkNotifications(auth.mainAdminClient);
+    const updatedUnread = updatedNotifications.reduce((acc, n) => (n.read ? acc : acc + 1), 0);
+
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        item: enrichJobRow(updatedJob || jobRow),
+        notifications: updatedNotifications.slice(0, 60),
+        unreadNotifications: updatedUnread,
+      },
+      corsHeaders
+    );
   }
 
   if (action === 'artwork-notifications-mark-read') {
@@ -4121,6 +4282,13 @@ Deno.serve(async (req: Request) => {
     const songId = String(body?.songId || '').trim();
     const forceRegenerate = Boolean(body?.forceRegenerate);
     const characterHint = typeof body?.characterHint === 'string' ? body.characterHint.trim().slice(0, 80) : undefined;
+    const rawAnalysisSource = body?.analysisSource;
+    const analysisSource: ArtworkAnalysisSource | undefined =
+      rawAnalysisSource === 'metadata_plus_audio_sample' || rawAnalysisSource === 'metadata'
+        ? rawAnalysisSource
+        : undefined;
+    const analysisSummary =
+      typeof body?.analysisSummary === 'string' ? body.analysisSummary.trim().slice(0, 220) : undefined;
     if (!isManagedCatalogTarget(targetProject) || !songId) {
       return jsonResponse(400, { error: 'Valid targetProject and songId are required.' }, corsHeaders);
     }
@@ -4151,6 +4319,8 @@ Deno.serve(async (req: Request) => {
       song: songRow,
       forceRegenerate,
       characterHint,
+      analysisSource,
+      analysisSummary,
     });
 
     return jsonResponse(200, { ok: true, ...res, job: res.job ? enrichJobRow(res.job) : null }, corsHeaders);

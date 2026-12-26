@@ -455,26 +455,17 @@ export const SupabaseService = {
 
       envTable = (import.meta.env.VITE_SUPABASE_NASHEED_TABLE || '').trim();
     } else if (categoryKey === 'love_chill' || categoryKey === 'jtec_main') {
-      // Love & Chill is the sole owner of the existing JTEC Main backend, preserving its songs, playlists & metadata
-      envUrl = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_URL ||
-                import.meta.env.VITE_LOVE_CHILL_SUPABASE_URL ||
-                import.meta.env.VITE_LOVE_CHILL_URL ||
-                import.meta.env.VITE_SUPABASE_LOVE_URL ||
-                import.meta.env.VITE_LOVE_URL ||
-                import.meta.env.VITE_SUPABASE_JTEC_MAIN_URL ||
+      // Love & Chill owns the canonical JTEC Main Supabase backend.
+      // Always prioritize VITE_SUPABASE_JTEC_MAIN_* with JTEC Main aliases only as fallbacks.
+      // Legacy VITE_SUPABASE_LOVE_CHILL_* / VITE_LOVE_* URL and key vars must never override JTEC Main.
+      envUrl = (import.meta.env.VITE_SUPABASE_JTEC_MAIN_URL ||
                 import.meta.env.VITE_SUPABASE_JTEC_URL ||
                 import.meta.env.VITE_JTEC_SUPABASE_URL ||
                 import.meta.env.VITE_JTEC_MAIN_URL ||
                 import.meta.env.VITE_JTEC_URL ||
                 import.meta.env.VITE_SUPABASE_URL || '').trim();
 
-      envKey = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_ANON_KEY ||
-                import.meta.env.VITE_LOVE_CHILL_SUPABASE_ANON_KEY ||
-                import.meta.env.VITE_LOVE_CHILL_ANON_KEY ||
-                import.meta.env.VITE_LOVE_CHILL_KEY ||
-                import.meta.env.VITE_SUPABASE_LOVE_ANON_KEY ||
-                import.meta.env.VITE_LOVE_ANON_KEY ||
-                import.meta.env.VITE_SUPABASE_JTEC_MAIN_ANON_KEY ||
+      envKey = (import.meta.env.VITE_SUPABASE_JTEC_MAIN_ANON_KEY ||
                 import.meta.env.VITE_SUPABASE_JTEC_ANON_KEY ||
                 import.meta.env.VITE_JTEC_SUPABASE_ANON_KEY ||
                 import.meta.env.VITE_JTEC_MAIN_ANON_KEY ||
@@ -482,13 +473,13 @@ export const SupabaseService = {
                 import.meta.env.VITE_JTEC_KEY ||
                 import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-      envBucket = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_BUCKET ||
-                   import.meta.env.VITE_SUPABASE_JTEC_BUCKET ||
-                   import.meta.env.VITE_SUPABASE_BUCKET || '').trim();
+      envBucket = (import.meta.env.VITE_SUPABASE_JTEC_BUCKET ||
+                   import.meta.env.VITE_SUPABASE_BUCKET ||
+                   import.meta.env.VITE_SUPABASE_LOVE_CHILL_BUCKET || '').trim();
 
-      envTable = (import.meta.env.VITE_SUPABASE_LOVE_CHILL_TABLE ||
-                  import.meta.env.VITE_SUPABASE_JTEC_TABLE ||
-                  import.meta.env.VITE_SUPABASE_TABLE || '').trim();
+      envTable = (import.meta.env.VITE_SUPABASE_JTEC_TABLE ||
+                  import.meta.env.VITE_SUPABASE_TABLE ||
+                  import.meta.env.VITE_SUPABASE_LOVE_CHILL_TABLE || '').trim();
     } else if (categoryKey === 'afrobeat') {
       // Dedicated independent backend configuration for Afrobeat (Nigerian music, Afrobeats & African hits)
       // Completely isolated: NEVER falls back to JTEC Main or Love & Chill credentials

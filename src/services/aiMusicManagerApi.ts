@@ -8,20 +8,24 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { CloudSong } from '../types/music';
 import { CloudCategoryKey } from './supabase';
-import { invokeMusicAdminEdge, MusicAdminApiOptions, MusicAdminError } from './musicAdminApi';
+import { invokeMusicAdminEdge, listProjectSongsAdmin, MusicAdminApiOptions, MusicAdminError } from './musicAdminApi';
 import { MusicBrainzCandidate } from './musicBrainz';
 import { isManagedCatalogProject, ManagedCatalogTarget } from './musicAdminCore';
 import type {
+  ArtworkAnalysisSource,
   ArtworkDailyStats,
   ArtworkJobMeta,
+  ArtworkMoodTag,
   ArtworkNotification,
   ArtworkNotificationType,
   ArtworkReviewStatus,
 } from './artworkPipelineCore';
 
 export type {
+  ArtworkAnalysisSource,
   ArtworkDailyStats,
   ArtworkJobMeta,
+  ArtworkMoodTag,
   ArtworkNotification,
   ArtworkNotificationType,
   ArtworkReviewStatus,
@@ -429,6 +433,95 @@ export async function retryFailedArtworkJobs(
   return { resetCount: Number(res.resetCount) || 0 };
 }
 
+export interface PaginatedCatalogResult {
+  songs: CloudSong[];
+  totalCount: number;
+  pagesFetched: number;
+  source: 'server' | 'direct_admin' | 'direct_public';
+}
+
+/**
+ * Loads EVERY song in the selected catalog using safe server-side pagination
+ * (never capped at 80 or 1,000 tracks) while respecting abort signals.
+ */
+export async function loadAllCatalogSongsPaginated(
+  adminClient: SupabaseClient | null,
+  category: CloudCategoryKey,
+  options: {
+    pageSize?: number;
+    maxPages?: number;
+    signal?: AbortSignal;
+    onProgress?: (loaded: number, total: number | null) => void;
+    listFn?: typeof listProjectSongsAdmin;
+  } = {}
+): Promise<PaginatedCatalogResult> {
+  if (!isManagedCatalogProject(category)) {
+    throw new MusicAdminError(
+      'invalid_project',
+      `Invalid catalog "${String(category)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
+    );
+  }
+
+  const pageSize = Math.min(Math.max(Math.floor(options.pageSize ?? 200), 20), 250);
+  const maxPages = Math.min(Math.max(Math.floor(options.maxPages ?? 50), 1), 200);
+  const listFn = options.listFn ?? listProjectSongsAdmin;
+
+  const seenIds = new Set<string>();
+  const allSongs: CloudSong[] = [];
+  let offset = 0;
+  let pagesFetched = 0;
+  let reportedTotal: number | null = null;
+  let source: PaginatedCatalogResult['source'] = 'server';
+
+  while (pagesFetched < maxPages) {
+    if (options.signal?.aborted) {
+      throw new MusicAdminError('cancelled', 'Catalog loading cancelled.');
+    }
+
+    const res = await listFn(adminClient, category, {
+      includeStorageAudit: false,
+      limit: pageSize,
+      offset,
+      signal: options.signal,
+    });
+    source = res.source;
+    pagesFetched += 1;
+
+    if (typeof res.totalCount === 'number' && res.totalCount >= 0) {
+      reportedTotal = res.totalCount;
+    }
+
+    const batch = Array.isArray(res.songs) ? res.songs : [];
+    let added = 0;
+    for (const song of batch) {
+      const id = String(song?.id || '');
+      if (id && !seenIds.has(id)) {
+        seenIds.add(id);
+        allSongs.push(song);
+        added += 1;
+      }
+    }
+
+    options.onProgress?.(allSongs.length, reportedTotal);
+
+    if (batch.length === 0) break;
+    // If direct fallback returned the entire catalog in one response, don't loop infinitely
+    if (source !== 'server') break;
+    if (batch.length < pageSize) break;
+    if (reportedTotal !== null && allSongs.length >= reportedTotal) break;
+    if (added === 0) break;
+
+    offset += batch.length;
+  }
+
+  return {
+    songs: allSongs,
+    totalCount: reportedTotal !== null ? Math.max(reportedTotal, allSongs.length) : allSongs.length,
+    pagesFetched,
+    source,
+  };
+}
+
 export async function enqueueSongArtworkJob(
   adminClient: SupabaseClient | null,
   params: {
@@ -436,6 +529,8 @@ export async function enqueueSongArtworkJob(
     songId: string;
     forceRegenerate?: boolean;
     characterHint?: string;
+    analysisSource?: ArtworkAnalysisSource;
+    analysisSummary?: string;
   },
   options: MusicAdminApiOptions = {}
 ): Promise<{ queued: boolean; skipped?: boolean; reason?: string; job?: AiArtworkJob | null }> {
@@ -448,6 +543,7 @@ export async function enqueueSongArtworkJob(
   const cleanHint = params.characterHint && params.characterHint !== 'auto'
     ? String(params.characterHint).trim()
     : undefined;
+  const cleanSummary = params.analysisSummary ? String(params.analysisSummary).trim().slice(0, 220) : undefined;
   return invokeMusicAdminEdge(
     adminClient,
     {
@@ -456,6 +552,8 @@ export async function enqueueSongArtworkJob(
       songId: params.songId,
       forceRegenerate: Boolean(params.forceRegenerate),
       ...(cleanHint ? { characterHint: cleanHint } : {}),
+      ...(params.analysisSource ? { analysisSource: params.analysisSource } : {}),
+      ...(cleanSummary ? { analysisSummary: cleanSummary } : {}),
     },
     options
   );

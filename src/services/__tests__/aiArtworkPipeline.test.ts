@@ -25,6 +25,10 @@ import {
   computeExponentialBackoffSeconds,
   validateGeneratedImageBytes,
 } from '../artworkPipelineCore';
+import {
+  computeAudioSampleFeatures,
+  analyzeTrackAudioSample,
+} from '../audioFeatureAnalyzer';
 
 class MemoryStorage implements Storage {
   private map = new Map<string, string>();
@@ -1077,5 +1081,148 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
     assert.equal(report.sharedCoverReview.length, 1);
     assert.equal(report.sharedCoverReview[0].coverUrl, sharedValidCover);
     assert.equal(report.sharedCoverReview[0].songIds.length, 2);
+  });
+
+  test('13. loadAllCatalogSongsPaginated fetches every track past 80 and past 1,000 rows without truncation', async () => {
+    const { loadAllCatalogSongsPaginated } = await import('../aiMusicManagerApi');
+    const total = 1050;
+    const allSongs: CloudSong[] = Array.from({ length: total }, (_, idx) => ({
+      id: `song-${idx + 1}`,
+      title: `Track ${idx + 1}`,
+      artist: `Artist ${(idx % 20) + 1}`,
+      album: 'Catalog',
+      duration: 180,
+      genre: 'R&B',
+      cover_url: idx % 3 === 0 ? `https://cdn.example.com/c/${idx + 1}.jpg` : '',
+      audio_url: `https://cdn.example.com/a/${idx + 1}.mp3`,
+      file_name: `track_${idx + 1}.mp3`,
+      file_size: 4_000_000,
+      file_hash: `hash_${idx + 1}`,
+      created_at: '2026-12-01T00:00:00Z',
+    }));
+
+    const seenOffsets: number[] = [];
+    const progressCalls: Array<[number, number | null]> = [];
+    const res = await loadAllCatalogSongsPaginated(null, 'love_chill', {
+      pageSize: 200,
+      onProgress: (loaded, t) => progressCalls.push([loaded, t]),
+      listFn: async (_client, _cat, opts) => {
+        const offset = opts?.offset ?? 0;
+        const limit = opts?.limit ?? 200;
+        seenOffsets.push(offset);
+        return {
+          songs: allSongs.slice(offset, offset + limit),
+          totalCount: total,
+          storageAudioCount: null,
+          storageAuditError: null,
+          source: 'server',
+        };
+      },
+    });
+
+    assert.equal(res.songs.length, total);
+    assert.equal(res.totalCount, total);
+    assert.equal(res.pagesFetched, 6);
+    assert.deepEqual(seenOffsets, [0, 200, 400, 600, 800, 1000]);
+    assert.equal(progressCalls[progressCalls.length - 1][0], total);
+
+    // Rejects JTEC Party strictly
+    await assert.rejects(
+      () => loadAllCatalogSongsPaginated(null, 'jtec_party' as any),
+      /Invalid catalog/
+    );
+  });
+
+  test('14. All 6 visual mood directions map cleanly and bounded audio analyzer reports honest metadata fallback', async () => {
+    const moodCases: Array<{ title: string; genre: string; catalog: string; expected: string }> = [
+      { title: 'Broken Heart Tears in the Rain', genre: 'Ballad', catalog: 'love_chill', expected: 'sad' },
+      { title: 'Sweet Velvet Romance Tonight', genre: 'R&B', catalog: 'love_chill', expected: 'romantic' },
+      { title: 'Peaceful Morning Serenity', genre: 'Nasheed', catalog: 'nasheed', expected: 'peaceful' },
+      { title: 'Lagos Dance Party Bass Drop', genre: 'Afrobeat', catalog: 'afrobeat', expected: 'energetic' },
+      { title: 'Dark Shadow Curse of the Abyss', genre: 'Drill', catalog: 'afrobeat', expected: 'dark' },
+      { title: 'Rise and Believe in Victory', genre: 'Anthem', catalog: 'jtec_main', expected: 'inspirational' },
+    ];
+
+    for (const tc of moodCases) {
+      const id = inferTrackIdentity({
+        catalog: tc.catalog,
+        title: tc.title,
+        artist: 'Test Artist',
+        genre: tc.genre,
+      });
+      assert.equal(id.moodTag, tc.expected, `"${tc.title}" should map to ${tc.expected}`);
+      assert.equal(id.analysisSource, 'metadata');
+      assert.ok(id.analysisSummary.toLowerCase().includes('metadata'));
+      const built = buildNinjaAnimeCoverPrompt(id, tc.title);
+      assert.ok(built.prompt.includes('1:1 square'));
+      assert.ok(built.prompt.includes('no watermark'));
+      assert.ok(built.prompt.includes('no text'));
+    }
+
+    // Pure PCM sample feature computation works accurately
+    const pcm = new Float32Array(4096);
+    for (let i = 0; i < pcm.length; i++) {
+      pcm[i] = Math.sin(i * 0.25) * 0.32;
+    }
+    const audioRes = computeAudioSampleFeatures(pcm, 44100, 65536);
+    assert.equal(audioRes.available, true);
+    assert.equal(audioRes.source, 'bounded_audio_sample');
+    assert.equal(audioRes.energyLevel, 'high');
+    assert.ok(audioRes.summary && audioRes.summary.includes('high energy'));
+
+    // Metadata envelope preserves analysisSource + analysisSummary without any new DB column
+    const encoded = encodeArtworkJobMeta({
+      v: 2,
+      summary: 'Sasuke Uchiha · Shadowed Intensity',
+      character: 'Sasuke Uchiha',
+      style: 'Naruto Shippuden-inspired anime',
+      expression: 'stoic intense side-glance',
+      pose: 'calm crouch',
+      scene: 'stormy bridge',
+      prompt: 'test prompt',
+      reviewStatus: 'pending_review',
+      applied: false,
+      appliedAt: null,
+      reviewedAt: null,
+      reviewNote: null,
+      previousCoverUrl: 'https://cdn.example.com/old.jpg',
+      autoApplied: false,
+      analysisSource: 'metadata_plus_audio_sample',
+      analysisSummary: `Metadata + bounded audio sample (${audioRes.summary})`,
+    });
+    const parsed = parseArtworkJobMeta(encoded, 'completed', true);
+    assert.equal(parsed.analysisSource, 'metadata_plus_audio_sample');
+    assert.ok(parsed.analysisSummary?.includes('high energy'));
+
+    // Browser-less / missing Web Audio API fails honestly with unavailable source
+    const unavailable = await analyzeTrackAudioSample('https://cdn.example.com/track.mp3');
+    assert.equal(unavailable.available, false);
+    assert.equal(unavailable.source, 'unavailable');
+    assert.ok(unavailable.reason && unavailable.reason.length > 0);
+  });
+
+  test('15. Music Library UI includes all 4 isolated catalogs, status filters, search, pagination, and unblocked regeneration', () => {
+    const panelSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/developer/AiMusicManagerPanel.tsx'), 'utf8');
+    const libSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/developer/ArtworkLibraryBrowser.tsx'), 'utf8');
+
+    // All 4 isolated catalogs in AI Manager, never JTEC Party
+    assert.ok(panelSrc.includes("key: 'jtec_main'"));
+    assert.ok(panelSrc.includes('...CLOUD_CATEGORIES.map'));
+    assert.equal(panelSrc.includes("key: 'jtec_party'"), false);
+    assert.ok(panelSrc.includes('loadAllCatalogSongsPaginated'));
+    assert.ok(panelSrc.includes("setArtworkView('library')") || panelSrc.includes("artworkView === 'library'"));
+    assert.equal(panelSrc.includes('forceSingleOverwrite'), false, 'Regeneration must not be blocked behind hidden checkbox');
+
+    // ArtworkLibraryBrowser shows required labels, filters, search, pagination, and honest audio fallback
+    assert.ok(libSrc.includes('REAL COVER'));
+    assert.ok(libSrc.includes('FALLBACK'));
+    assert.ok(libSrc.includes('MISSING'));
+    assert.ok(libSrc.includes('INVALID'));
+    assert.ok(libSrc.includes('Regenerate Cover'));
+    assert.ok(libSrc.includes('Generate Cover'));
+    assert.ok(libSrc.includes('file_name'));
+    assert.ok(libSrc.includes('Has Cover'));
+    assert.ok(libSrc.includes('LIBRARY_PAGE_SIZE'));
+    assert.ok(libSrc.includes('analyzeTrackAudioSample'));
   });
 });

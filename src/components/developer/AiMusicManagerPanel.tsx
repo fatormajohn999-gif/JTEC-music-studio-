@@ -45,7 +45,6 @@ import {
 import { isManagedCatalogProject } from '../../services/musicAdminCore';
 import {
   MusicAdminError,
-  listProjectSongsAdmin,
   updateSongMetadataAdmin,
 } from '../../services/musicAdminApi';
 import {
@@ -57,6 +56,7 @@ import {
   ArtworkGalleryResponse,
   ArtworkNotification,
   ArtworkReviewStatus,
+  ArtworkAnalysisSource,
   AiArtworkJob,
   AiMetadataSuggestion,
   getCloudflareConfigStatus,
@@ -72,6 +72,7 @@ import {
   processArtworkQueueBatch,
   retryFailedArtworkJobs,
   enqueueSongArtworkJob,
+  loadAllCatalogSongsPaginated,
   getGeminiKeyStatus,
   saveGeminiKey,
   removeGeminiKey,
@@ -96,6 +97,7 @@ import {
   searchMusicBrainzRecordings,
 } from '../../services/musicBrainz';
 import { CloudSong } from '../../types/music';
+import { ArtworkLibraryBrowser } from './ArtworkLibraryBrowser';
 
 interface AiMusicManagerPanelProps {
   adminClient: SupabaseClient | null;
@@ -109,7 +111,7 @@ type AiManagerSubTab =
   | 'quality_checker'
   | 'provider_settings';
 
-type ArtworkViewTab = 'gallery' | 'queue' | 'alerts';
+type ArtworkViewTab = 'library' | 'gallery' | 'queue' | 'alerts';
 type GalleryFilterType = 'all' | ArtworkReviewStatus;
 type QualityFilterType = 'all_issues' | QualityIssueCategory | 'healthy';
 type JobFilterType = 'all' | 'pending' | 'processing' | 'retry_wait' | 'completed' | 'failed';
@@ -128,6 +130,15 @@ const DIAGNOSTICS_PAGE_SIZE = 20;
 const QUEUE_PAGE_SIZE = 20;
 const GALLERY_PAGE_SIZE = 16;
 const PICKER_MAX_OPTIONS = 80;
+
+const AI_MANAGER_CATALOGS: ReadonlyArray<{
+  key: CloudCategoryKey;
+  title: string;
+  badge: string;
+}> = [
+  { key: 'jtec_main', title: 'JTEC MAIN', badge: 'Primary Catalog' },
+  ...CLOUD_CATEGORIES.map((c) => ({ key: c.key, title: c.title, badge: c.badge })),
+];
 
 const AI_MANAGER_NAV_ITEMS: ReadonlyArray<{
   id: AiManagerSubTab;
@@ -160,6 +171,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   // Catalog song state (strictly isolated per selected canonical category)
   const [songs, setSongs] = useState<CloudSong[]>([]);
   const [isLoadingSongs, setIsLoadingSongs] = useState(false);
+  const [catalogLoadProgress, setCatalogLoadProgress] = useState<{ loaded: number; total: number | null } | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [selectedSongId, setSelectedSongId] = useState<string>('');
   const [songPickerSearch, setSongPickerSearch] = useState('');
@@ -182,8 +194,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [cfTestResult, setCfTestResult] = useState<CloudflareConnectionTestResult | null>(null);
   const [cfTestError, setCfTestError] = useState<string | null>(null);
 
-  // Automatic Artwork Queue, Gallery, Stats & Notifications state
-  const [artworkView, setArtworkView] = useState<ArtworkViewTab>('gallery');
+  // Automatic Artwork Queue, Library, Gallery, Stats & Notifications state
+  const [artworkView, setArtworkView] = useState<ArtworkViewTab>('library');
   const [queueStatus, setQueueStatus] = useState<ArtworkQueueStatusResponse | null>(null);
   const [isLoadingQueue, setIsLoadingQueue] = useState(false);
   const [isTogglingAuto, setIsTogglingAuto] = useState(false);
@@ -192,9 +204,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [isRetryingFailed, setIsRetryingFailed] = useState(false);
   const [jobFilter, setJobFilter] = useState<JobFilterType>('all');
   const [queuePage, setQueuePage] = useState(0);
-  const [forceSingleOverwrite, setForceSingleOverwrite] = useState(false);
   const [characterHint, setCharacterHint] = useState<string>('auto');
   const [isQueueingSingle, setIsQueueingSingle] = useState(false);
+  const [queueingSongId, setQueueingSongId] = useState<string | null>(null);
 
   const [galleryData, setGalleryData] = useState<ArtworkGalleryResponse | null>(null);
   const [isLoadingGallery, setIsLoadingGallery] = useState(false);
@@ -261,7 +273,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   }, []);
 
   const activeCategoryMeta = useMemo(
-    () => CLOUD_CATEGORIES.find((c) => c.key === activeCategory) || CLOUD_CATEGORIES[0],
+    () => AI_MANAGER_CATALOGS.find((c) => c.key === activeCategory) || AI_MANAGER_CATALOGS[0],
     [activeCategory]
   );
 
@@ -446,6 +458,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     catalogAbortRef.current = ctrl;
 
     setIsLoadingSongs(true);
+    setCatalogLoadProgress({ loaded: 0, total: null });
     setCatalogError(null);
     setDuplicateReport(null);
     setQualityReport(null);
@@ -453,9 +466,14 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     setQualityPage(0);
 
     try {
-      const res = await listProjectSongsAdmin(adminClient, activeCategory, {
-        includeStorageAudit: false,
+      const res = await loadAllCatalogSongsPaginated(adminClient, activeCategory, {
+        pageSize: 200,
         signal: ctrl.signal,
+        onProgress: (loaded, total) => {
+          if (isMountedRef.current && !ctrl.signal.aborted) {
+            setCatalogLoadProgress({ loaded, total });
+          }
+        },
       });
       if (!isMountedRef.current || ctrl.signal.aborted) return;
       setSongs(res.songs);
@@ -485,6 +503,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     } finally {
       if (isMountedRef.current && !ctrl.signal.aborted) {
         setIsLoadingSongs(false);
+        setCatalogLoadProgress(null);
       }
     }
   }, [adminClient, activeCategory, activeCategoryMeta.title]);
@@ -518,7 +537,6 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
 
   // Synchronize editor state cleanly when selectedSong changes
   useEffect(() => {
-    setForceSingleOverwrite(false);
     setAiSuggestion(null);
     setMbResults([]);
     setMbError(null);
@@ -754,39 +772,57 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     }
   };
 
-  const handleEnqueueSelectedSong = async () => {
-    if (!selectedSong) return;
-    const hasReal = inspectSongCoverFields(selectedSong).hasValidCover;
-    if (hasReal && !forceSingleOverwrite) {
-      setBannerError('This song already has a real cover. Check "Stage regenerated cover for review" to create a replacement candidate.');
-      return;
-    }
+  const handleQueueOrRegenerateSong = async (
+    song: CloudSong,
+    options: {
+      forceRegenerate?: boolean;
+      characterHint?: string;
+      analysisSource?: ArtworkAnalysisSource;
+      analysisSummary?: string;
+    } = {}
+  ) => {
+    const hasReal = inspectSongCoverFields(song).hasValidCover;
+    const shouldForce = Boolean(options.forceRegenerate) || hasReal;
 
     setBannerError(null);
     setBannerSuccess(null);
     setIsQueueingSingle(true);
+    setQueueingSongId(song.id);
     try {
       const res = await enqueueSongArtworkJob(adminClient, {
         targetProject: activeCategory,
-        songId: selectedSong.id,
-        forceRegenerate: hasReal && forceSingleOverwrite,
-        characterHint: characterHint !== 'auto' ? characterHint : undefined,
+        songId: song.id,
+        forceRegenerate: shouldForce,
+        characterHint:
+          (options.characterHint ?? characterHint) !== 'auto'
+            ? options.characterHint ?? characterHint
+            : undefined,
+        analysisSource: options.analysisSource,
+        analysisSummary: options.analysisSummary,
       });
       if (res.queued) {
         setBannerSuccess(
           hasReal
-            ? `Queued Naruto Shippuden-inspired cover candidate for "${selectedSong.title}". Existing cover stays untouched until you approve.`
-            : `Queued Naruto Shippuden-inspired artwork generation for "${selectedSong.title}".`
+            ? `Queued fresh Naruto Shippuden-inspired cover candidate for "${song.title}". Existing cover stays untouched until you approve in Gallery.`
+            : `Queued Naruto Shippuden-inspired artwork generation for "${song.title}".`
         );
       } else {
-        setBannerSuccess(`Track status: ${res.reason || 'Already queued or has cover'}.`);
+        setBannerSuccess(`Track status: ${res.reason || 'Already queued'}.`);
       }
       await refreshQueueStatus(true, false);
     } catch (err) {
       handleFailure(err, 'Failed to queue song artwork job.');
     } finally {
-      if (isMountedRef.current) setIsQueueingSingle(false);
+      if (isMountedRef.current) {
+        setIsQueueingSingle(false);
+        setQueueingSongId(null);
+      }
     }
+  };
+
+  const handleEnqueueSelectedSong = async () => {
+    if (!selectedSong) return;
+    await handleQueueOrRegenerateSong(selectedSong);
   };
 
   const handleOpenPreview = (job: AiArtworkJob) => {
@@ -1372,9 +1408,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
           </div>
         </div>
 
-        {/* Isolated Catalog Switcher (strict canonical keys only) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          {CLOUD_CATEGORIES.map((cat) => {
+        {/* Isolated Catalog Switcher (all 4 canonical managed catalogs — never JTEC Party) */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+          {AI_MANAGER_CATALOGS.map((cat) => {
             const isActive = activeCategory === cat.key;
             const cfg = SupabaseService.getCategoryConfig(cat.key);
             return (
@@ -1382,18 +1418,18 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 key={cat.key}
                 type="button"
                 onClick={() => setActiveCategory(cat.key)}
-                className={`min-h-[52px] px-3.5 py-2.5 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 min-w-0 ${
+                className={`min-h-[52px] px-3 py-2 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 min-w-0 ${
                   isActive
                     ? 'bg-slate-900 border-cyan-400/80'
                     : 'bg-slate-950/80 border-slate-800 hover:border-slate-700'
                 }`}
               >
                 <div className="min-w-0">
-                  <span className="text-[11px] font-medium text-slate-400 block truncate">{cat.badge}</span>
+                  <span className="text-[10px] font-medium text-slate-400 block truncate">{cat.badge}</span>
                   <span className="text-xs sm:text-sm font-bold text-white truncate block">{cat.title}</span>
                 </div>
                 <span
-                  className={`text-[11px] font-mono shrink-0 ${
+                  className={`text-[10px] font-mono shrink-0 ${
                     cfg.isConfigured ? 'text-emerald-400' : 'text-amber-400'
                   }`}
                 >
@@ -1641,7 +1677,19 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
             </div>
 
             {/* Compact Sub-View Segmented Toggle */}
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-900 border border-slate-800">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-xl bg-slate-900 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setArtworkView('library')}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  artworkView === 'library'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Disc3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Library ({songs.length})</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setArtworkView('gallery')}
@@ -1679,6 +1727,22 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 <span>Alerts{unreadNotifications > 0 ? ` (${unreadNotifications})` : ''}</span>
               </button>
             </div>
+
+            {/* SUB-VIEW 0: COMPLETE MUSIC LIBRARY & ARTWORK BROWSER */}
+            {artworkView === 'library' && (
+              <ArtworkLibraryBrowser
+                songs={songs}
+                activeCategory={activeCategory}
+                catalogLabel={activeCategoryMeta.title}
+                isLoadingSongs={isLoadingSongs}
+                loadProgress={catalogLoadProgress}
+                queueingSongId={queueingSongId}
+                characterHint={characterHint}
+                onCharacterHintChange={setCharacterHint}
+                onGenerateOrRegenerate={handleQueueOrRegenerateSong}
+                onSelectSong={(s) => setSelectedSongId(s.id)}
+              />
+            )}
 
             {/* SUB-VIEW A: ARTWORK GALLERY & HISTORY */}
             {artworkView === 'gallery' && (
@@ -2041,32 +2105,30 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                         <button
                           type="button"
                           onClick={handleEnqueueSelectedSong}
-                          disabled={
-                            isQueueingSingle ||
-                            (inspectSongCoverFields(selectedSong).hasValidCover && !forceSingleOverwrite)
-                          }
+                          disabled={isQueueingSingle}
                           className="min-h-[40px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-45 shrink-0 cursor-pointer transition"
                         >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>{isQueueingSingle ? 'Queueing...' : 'Queue Selected Track'}</span>
+                          {inspectSongCoverFields(selectedSong).hasValidCover ? (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {isQueueingSingle
+                              ? 'Queueing...'
+                              : inspectSongCoverFields(selectedSong).hasValidCover
+                              ? 'Regenerate Cover'
+                              : 'Generate Cover'}
+                          </span>
                         </button>
                       </div>
 
-                      <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                      <div className="pt-2 border-t border-slate-800/80 space-y-1">
                         <p className="text-slate-400">
-                          Existing valid covers are never overwritten automatically. Regenerated covers are staged in the Gallery for your approval.
+                          {inspectSongCoverFields(selectedSong).hasValidCover
+                            ? 'Existing valid cover stays protected. Clicking Regenerate stages a separate candidate in the Gallery until you explicitly approve it.'
+                            : 'Missing/fallback cover will be generated via FLUX.1 schnell and saved to this catalog’s artwork bucket.'}
                         </p>
-                        {inspectSongCoverFields(selectedSong).hasValidCover && (
-                          <label className="inline-flex items-center gap-2 text-amber-200 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={forceSingleOverwrite}
-                              onChange={(e) => setForceSingleOverwrite(e.target.checked)}
-                              className="rounded border-slate-600 bg-slate-950 text-cyan-500"
-                            />
-                            <span>Stage regenerated cover for review (existing cover stays safe)</span>
-                          </label>
-                        )}
                       </div>
                     </div>
                   )}
@@ -3331,6 +3393,9 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                       {meta.scene && (
                         <p className="text-slate-200"><span className="text-slate-400">Scene:</span> {meta.scene}</p>
                       )}
+                      {meta.analysisSummary && (
+                        <p className="text-cyan-300/90 text-[11px]">{meta.analysisSummary}</p>
+                      )}
                     </div>
                     <p className="text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800">
                       Generated: {new Date(previewJob.completed_at || previewJob.updated_at).toLocaleString()}
@@ -3356,6 +3421,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                   )}
                   {meta.pose && <p className="text-slate-200"><span className="text-slate-400">Pose:</span> {meta.pose}</p>}
                   {meta.scene && <p className="text-slate-200"><span className="text-slate-400">Scene:</span> {meta.scene}</p>}
+                  {meta.analysisSummary && <p className="text-cyan-300/90 text-[11px]">{meta.analysisSummary}</p>}
                 </div>
               )}
 

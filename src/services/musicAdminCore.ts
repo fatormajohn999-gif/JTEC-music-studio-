@@ -91,6 +91,99 @@ export function deriveDirectStorageTusEndpoint(supabaseUrl: string): string {
   }
 }
 
+/**
+ * Extracts the project ref from a standard Supabase URL (`https://<ref>.supabase.co`
+ * or `https://<ref>.storage.supabase.co`). Returns null for custom domains or invalid URLs.
+ */
+export function extractSupabaseProjectRef(rawUrl: string | null | undefined): string | null {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    const host = parsed.hostname.toLowerCase();
+    if (host.endsWith('.storage.supabase.co')) {
+      const ref = host.slice(0, -'.storage.supabase.co'.length);
+      return ref || null;
+    }
+    if (host.endsWith('.supabase.co')) {
+      const ref = host.slice(0, -'.supabase.co'.length);
+      return ref || null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeJwtPayloadSafe(token: string | null | undefined): Record<string, unknown> | null {
+  const clean = String(token || '').trim();
+  const parts = clean.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const jsonStr =
+      typeof globalThis.atob === 'function'
+        ? globalThis.atob(padded)
+        : typeof Buffer !== 'undefined'
+        ? Buffer.from(padded, 'base64').toString('utf8')
+        : '';
+    if (!jsonStr) return null;
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies that the frontend Supabase URL, anon key (when JWT includes `ref`),
+ * and server-issued signed upload ticket URLs all target the same Supabase project.
+ * Skips project-ref comparison safely for custom domains or opaque non-JWT keys.
+ */
+export function verifySupabaseUploadProjectMatch(params: {
+  configUrl: string;
+  anonKey?: string;
+  tusEndpoint?: string;
+  signedUrl?: string;
+  publicUrl?: string;
+}): { ok: boolean; reason?: string; projectRef?: string | null } {
+  const configRef = extractSupabaseProjectRef(params.configUrl);
+  if (!configRef) {
+    return { ok: true, projectRef: null };
+  }
+
+  const keyPayload = decodeJwtPayloadSafe(params.anonKey);
+  const keyRef = typeof keyPayload?.ref === 'string' ? keyPayload.ref.trim().toLowerCase() : '';
+  if (keyRef && keyRef !== configRef) {
+    return {
+      ok: false,
+      projectRef: configRef,
+      reason: `Supabase credential mismatch: anon key project "${keyRef}" does not match configured URL project "${configRef}".`,
+    };
+  }
+
+  const ticketUrls: Array<[string, string | undefined]> = [
+    ['signed upload endpoint', params.tusEndpoint],
+    ['signed upload URL', params.signedUrl],
+    ['public asset URL', params.publicUrl],
+  ];
+
+  for (const [label, candidateUrl] of ticketUrls) {
+    if (!candidateUrl) continue;
+    const candidateRef = extractSupabaseProjectRef(candidateUrl);
+    if (candidateRef && candidateRef !== configRef) {
+      return {
+        ok: false,
+        projectRef: configRef,
+        reason: `Supabase upload token mismatch: ${label} targets project "${candidateRef}", but frontend is configured for "${configRef}".`,
+      };
+    }
+  }
+
+  return { ok: true, projectRef: configRef };
+}
+
 export function isDeterministicContentHash(rawHash: string): boolean {
   const h = String(rawHash || '').trim();
   if (!h) return false;

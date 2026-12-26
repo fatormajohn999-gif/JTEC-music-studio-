@@ -76,9 +76,9 @@ JTEC MUSIC is a high-performance music player built with **React 18**, **TypeScr
 
 | Logical Project | Purpose | Auth Model | Env Prefix / Config |
 |---|---|---|---|
-| **JTEC Main (`jtec_main`)** | Mainstream song catalog (`songs` + `music` bucket), `app_config` (`id=1`), `app_installs` telemetry, Admin Auth & immutable audit logs | Public anon read for `songs` & `app_config (id=1)`; anon/auth device pings solely via hardened `ping_install`/`touch_install` RPCs; **authoritative `admin_users` + mandatory TOTP MFA (`aal2`)** for admin portal & mutations | `VITE_SUPABASE_JTEC_*` / `VITE_SUPABASE_URL` |
+| **JTEC Main / Love & Chill (`jtec_main`, `love_chill`)** | Main song catalog (`songs` + `music` bucket), `app_config` (`id=1`), `app_installs` telemetry, Admin Auth & immutable audit logs | Public anon read for `songs` & `app_config (id=1)`; anon/auth device pings solely via hardened `ping_install`/`touch_install` RPCs; **authoritative `admin_users` + mandatory TOTP MFA (`aal2`)** for admin portal & mutations | `VITE_SUPABASE_JTEC_MAIN_*` (JTEC Main aliases as fallback) |
 | **Nasheed** | Dedicated Nasheed & spiritual vocal catalog (`songs` + `music` bucket) | Public anon read (`persistSession: false`) | `VITE_SUPABASE_NASHEED_*` |
-| **Love & Chill** | Dedicated melodic & chill catalog (`songs` + `music` bucket) | Public anon read (`persistSession: false`) | `VITE_SUPABASE_LOVE_CHILL_*` |
+| **Afrobeat** | Independent Nigerian music & Afrobeats catalog (`songs` + `music` bucket) | Public anon read (`persistSession: false`). Never falls back to JTEC Main / Love & Chill | `VITE_AFROBEAT_SUPABASE_*` |
 | **JTEC Party (`jtec-party`, ID `dihyzyqhppmqtkheqpbs`)** | Isolated real-time Party rooms, broadcast playback sync, presence, and live listener stats | Anonymous Party user sign-in (`jtec_party_supabase_auth_token`). Never falls back to `jtec_main` and never receives admin privileges | `VITE_PARTY_SUPABASE_URL` & `VITE_PARTY_SUPABASE_ANON_KEY` |
 
 ---
@@ -88,10 +88,11 @@ JTEC MUSIC is a high-performance music player built with **React 18**, **TypeScr
 > **Security Rule**: Never commit secret values, service-role keys, or raw tokens to Git or documentation. Configure values exclusively in local `.env` (gitignored) or **GitHub Repository Settings -> Secrets and variables -> Actions**.
 
 - **Frontend (`VITE_` prefix enforced by `vite.config.ts`)**:
-  - `VITE_SUPABASE_JTEC_URL` / `VITE_SUPABASE_JTEC_MAIN_URL` / `VITE_SUPABASE_URL`
-  - `VITE_SUPABASE_JTEC_ANON_KEY` / `VITE_SUPABASE_JTEC_MAIN_ANON_KEY` / `VITE_SUPABASE_ANON_KEY`
+  - `VITE_SUPABASE_JTEC_MAIN_URL` / `VITE_SUPABASE_JTEC_MAIN_ANON_KEY` *(canonical for both `jtec_main` and `love_chill`; legacy `VITE_SUPABASE_LOVE_CHILL_*` URL/key vars are ignored)*
+  - `VITE_SUPABASE_JTEC_URL` / `VITE_SUPABASE_URL` *(fallback aliases for JTEC Main)*
+  - `VITE_SUPABASE_JTEC_ANON_KEY` / `VITE_SUPABASE_ANON_KEY` *(fallback aliases for JTEC Main)*
   - `VITE_SUPABASE_NASHEED_URL` / `VITE_SUPABASE_NASHEED_ANON_KEY`
-  - `VITE_SUPABASE_LOVE_CHILL_URL` / `VITE_SUPABASE_LOVE_CHILL_ANON_KEY`
+  - `VITE_AFROBEAT_SUPABASE_URL` / `VITE_AFROBEAT_SUPABASE_ANON_KEY`
   - `VITE_PARTY_SUPABASE_URL` / `VITE_PARTY_SUPABASE_ANON_KEY`
   - `VITE_JAMENDO_CLIENT_ID`
   - `VITE_ADMIN_ALLOWED_EMAILS` *(optional build-time email allowlist)*

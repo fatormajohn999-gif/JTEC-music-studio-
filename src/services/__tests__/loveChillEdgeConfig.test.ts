@@ -814,4 +814,105 @@ describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrob
     assert.equal(state.artworkJobs.length, 1);
     assert.equal(state.artworkJobs[0].song_id, 'lc-fallback-storage');
   });
+
+  test('7. Artwork review returns notifications, gallery paginates past 500 rows, regeneration avoids prior song character, and enqueue stores analysis context', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      state
+    );
+
+    // a) Enqueue with explicit analysisSource & analysisSummary (for existing real-cover song)
+    const enq1 = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-2',
+      forceRegenerate: true,
+      analysisSource: 'metadata_plus_audio_sample',
+      analysisSummary: 'Metadata + bounded audio sample (high energy, bright tone, dynamic dynamics (3.2s sample))',
+    });
+    assert.equal(enq1.status, 200);
+    assert.equal(enq1.json.queued, true);
+    assert.equal(enq1.json.job.meta.analysisSource, 'metadata_plus_audio_sample');
+
+    const proc1 = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(proc1.status, 200);
+    assert.equal(proc1.json.completed, 1);
+
+    const job1 = state.artworkJobs[0];
+    const firstMeta = JSON.parse(job1.prompt_summary);
+    assert.equal(firstMeta.analysisSource, 'metadata_plus_audio_sample');
+    const firstCharacter = firstMeta.character;
+    assert.ok(firstCharacter);
+
+    // b) Reject returns updated notifications & unreadNotifications immediately
+    const rejectRes = await invokeEdge(runtime.handler, {
+      action: 'artwork-review',
+      jobId: job1.id,
+      decision: 'reject',
+      note: 'Try another character',
+    });
+    assert.equal(rejectRes.status, 200);
+    assert.ok(Array.isArray(rejectRes.json.notifications));
+    assert.ok(rejectRes.json.notifications.length >= 1);
+    assert.equal(typeof rejectRes.json.unreadNotifications, 'number');
+
+    // c) Second regeneration for same song with auto character avoids the first character
+    const enq2 = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-2',
+      forceRegenerate: true,
+    });
+    assert.equal(enq2.status, 200);
+    assert.equal(enq2.json.queued, true);
+    const proc2 = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(proc2.status, 200);
+    assert.equal(proc2.json.completed, 1);
+    const job2Meta = JSON.parse(state.artworkJobs[1].prompt_summary);
+    assert.notEqual(job2Meta.character, firstCharacter, 'Regeneration must vary character when previous job exists for same song');
+
+    // d) Gallery paginates past 500 completed rows without truncating at 500
+    for (let i = 0; i < 520; i++) {
+      state.artworkJobs.push({
+        id: `bulk-gal-${i}`,
+        target_project: 'love_chill',
+        song_id: `bulk-song-${i}`,
+        song_title: `Bulk Track ${i}`,
+        song_artist: 'Artist',
+        status: 'completed',
+        generated_cover_path: `covers/bulk_${i}.png`,
+        generated_cover_url: `${mainUrl}/storage/v1/object/public/artwork/covers/bulk_${i}.png`,
+        prompt_summary: JSON.stringify({
+          v: 2,
+          summary: 'Anime',
+          character: 'Naruto Uzumaki',
+          style: 'Naruto Shippuden-inspired anime',
+          expression: '',
+          pose: '',
+          scene: '',
+          prompt: '',
+          reviewStatus: 'applied',
+          applied: true,
+          appliedAt: new Date().toISOString(),
+          reviewedAt: null,
+          reviewNote: null,
+          previousCoverUrl: null,
+          autoApplied: true,
+        }),
+        completed_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    }
+
+    const galRes = await invokeEdge(runtime.handler, { action: 'artwork-gallery', limit: 24, offset: 0 });
+    assert.equal(galRes.status, 200);
+    assert.equal(galRes.json.totalItems, 522);
+    assert.equal(galRes.json.items.length, 24);
+  });
 });

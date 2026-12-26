@@ -51,10 +51,21 @@ const readRepoFile = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf
 const TRACKED_ENV_KEYS = [
   'VITE_SUPABASE_URL',
   'VITE_SUPABASE_ANON_KEY',
+  'VITE_SUPABASE_JTEC_MAIN_URL',
+  'VITE_SUPABASE_JTEC_MAIN_ANON_KEY',
   'VITE_SUPABASE_JTEC_URL',
   'VITE_SUPABASE_JTEC_ANON_KEY',
   'VITE_SUPABASE_LOVE_CHILL_URL',
   'VITE_SUPABASE_LOVE_CHILL_ANON_KEY',
+  'VITE_LOVE_CHILL_SUPABASE_URL',
+  'VITE_LOVE_CHILL_SUPABASE_ANON_KEY',
+  'VITE_LOVE_CHILL_URL',
+  'VITE_LOVE_CHILL_ANON_KEY',
+  'VITE_LOVE_CHILL_KEY',
+  'VITE_SUPABASE_LOVE_URL',
+  'VITE_SUPABASE_LOVE_ANON_KEY',
+  'VITE_LOVE_URL',
+  'VITE_LOVE_ANON_KEY',
   'VITE_AFROBEAT_SUPABASE_URL',
   'VITE_AFROBEAT_SUPABASE_ANON_KEY',
   'VITE_AFROBEAT_SUPABASE_BUCKET',
@@ -104,26 +115,60 @@ describe('JTEC Music → Afrobeat & Love & Chill Catalog Separation', () => {
     assert.equal(afrobeatMeta.imagePath, './images/cloud/afrobeat.jpg');
   });
 
-  test('2. Love & Chill owns the existing JTEC Main Supabase backend when dedicated Love & Chill vars are unset', () => {
+  test('2. Love & Chill and JTEC Main prioritize VITE_SUPABASE_JTEC_MAIN_* and ignore legacy Love & Chill URL/key overrides', () => {
+    // Primary canonical vars win over both JTEC fallbacks AND legacy Love & Chill vars
     setMockEnv({
-      VITE_SUPABASE_URL: 'https://existing-main-backend.supabase.co',
-      VITE_SUPABASE_ANON_KEY: 'existing-main-anon-key-123456',
+      VITE_SUPABASE_JTEC_MAIN_URL: 'https://canonical-jtec-main.supabase.co',
+      VITE_SUPABASE_JTEC_MAIN_ANON_KEY: 'canonical-jtec-main-anon-key',
+      VITE_SUPABASE_JTEC_URL: 'https://fallback-jtec.supabase.co',
+      VITE_SUPABASE_JTEC_ANON_KEY: 'fallback-jtec-anon-key',
+      VITE_SUPABASE_URL: 'https://generic-fallback.supabase.co',
+      VITE_SUPABASE_ANON_KEY: 'generic-fallback-anon-key',
+      VITE_SUPABASE_LOVE_CHILL_URL: 'https://old-love-chill-override.supabase.co',
+      VITE_SUPABASE_LOVE_CHILL_ANON_KEY: 'old-love-chill-anon-key',
+      VITE_LOVE_CHILL_SUPABASE_URL: 'https://old-love-chill-alias.supabase.co',
+      VITE_LOVE_CHILL_SUPABASE_ANON_KEY: 'old-love-chill-alias-key',
+      VITE_LOVE_URL: 'https://old-love.supabase.co',
+      VITE_LOVE_ANON_KEY: 'old-love-key',
     });
 
     const loveCfg = SupabaseService.getCategoryConfig('love_chill');
-    const legacyCfg = SupabaseService.getCategoryConfig('jtec_main');
+    const mainCfg = SupabaseService.getCategoryConfig('jtec_main');
 
     assert.equal(loveCfg.isConfigured, true);
-    assert.equal(loveCfg.url, 'https://existing-main-backend.supabase.co');
-    assert.equal(loveCfg.anonKey, 'existing-main-anon-key-123456');
-    assert.equal(legacyCfg.url, loveCfg.url);
-    assert.equal(legacyCfg.anonKey, loveCfg.anonKey);
+    assert.equal(loveCfg.url, 'https://canonical-jtec-main.supabase.co');
+    assert.equal(loveCfg.anonKey, 'canonical-jtec-main-anon-key');
+    assert.equal(mainCfg.url, loveCfg.url);
+    assert.equal(mainCfg.anonKey, loveCfg.anonKey);
+
+    // Fallback aliases work when VITE_SUPABASE_JTEC_MAIN_* are unset (still ignoring legacy Love & Chill vars)
+    setMockEnv({
+      VITE_SUPABASE_URL: 'https://existing-main-backend.supabase.co',
+      VITE_SUPABASE_ANON_KEY: 'existing-main-anon-key-123456',
+      VITE_SUPABASE_LOVE_CHILL_URL: 'https://old-love-chill-override.supabase.co',
+      VITE_SUPABASE_LOVE_CHILL_ANON_KEY: 'old-love-chill-anon-key',
+    });
+
+    const fallbackLoveCfg = SupabaseService.getCategoryConfig('love_chill');
+    const fallbackMainCfg = SupabaseService.getCategoryConfig('jtec_main');
+    assert.equal(fallbackLoveCfg.url, 'https://existing-main-backend.supabase.co');
+    assert.equal(fallbackLoveCfg.anonKey, 'existing-main-anon-key-123456');
+    assert.equal(fallbackMainCfg.url, fallbackLoveCfg.url);
+    assert.equal(fallbackMainCfg.anonKey, fallbackLoveCfg.anonKey);
+
+    // Legacy Love & Chill vars alone never configure love_chill
+    setMockEnv({
+      VITE_SUPABASE_LOVE_CHILL_URL: 'https://old-love-chill-only.supabase.co',
+      VITE_SUPABASE_LOVE_CHILL_ANON_KEY: 'old-love-chill-only-key',
+    });
+    assert.equal(SupabaseService.getCategoryConfig('love_chill').isConfigured, false);
+    assert.equal(SupabaseService.getCategoryConfig('love_chill').url, '');
   });
 
   test('3. Afrobeat is completely isolated and NEVER falls back to Love & Chill or JTEC Main Supabase', async () => {
     setMockEnv({
-      VITE_SUPABASE_URL: 'https://existing-main-backend.supabase.co',
-      VITE_SUPABASE_ANON_KEY: 'existing-main-anon-key-123456',
+      VITE_SUPABASE_JTEC_MAIN_URL: 'https://existing-main-backend.supabase.co',
+      VITE_SUPABASE_JTEC_MAIN_ANON_KEY: 'existing-main-anon-key-123456',
       VITE_SUPABASE_LOVE_CHILL_URL: 'https://love-chill-backend.supabase.co',
       VITE_SUPABASE_LOVE_CHILL_ANON_KEY: 'love-chill-anon-key-123456',
       VITE_AFROBEAT_SUPABASE_URL: undefined,
@@ -141,10 +186,12 @@ describe('JTEC Music → Afrobeat & Love & Chill Catalog Separation', () => {
     assert.deepEqual(songs, []);
   });
 
-  test('4. Afrobeat uses only its dedicated backend variables when configured', () => {
+  test('4. Afrobeat uses only its dedicated backend variables when configured while Love & Chill stays on JTEC Main', () => {
     setMockEnv({
-      VITE_SUPABASE_LOVE_CHILL_URL: 'https://love-chill-backend.supabase.co',
-      VITE_SUPABASE_LOVE_CHILL_ANON_KEY: 'love-chill-anon-key-123456',
+      VITE_SUPABASE_JTEC_MAIN_URL: 'https://canonical-jtec-main.supabase.co',
+      VITE_SUPABASE_JTEC_MAIN_ANON_KEY: 'canonical-jtec-main-anon-key',
+      VITE_SUPABASE_LOVE_CHILL_URL: 'https://old-love-chill-backend.supabase.co',
+      VITE_SUPABASE_LOVE_CHILL_ANON_KEY: 'old-love-chill-anon-key-123456',
       VITE_AFROBEAT_SUPABASE_URL: 'https://afrobeat-independent.supabase.co',
       VITE_AFROBEAT_SUPABASE_ANON_KEY: 'afrobeat-anon-key-987654',
       VITE_AFROBEAT_SUPABASE_BUCKET: 'afrobeat_music',
@@ -154,7 +201,8 @@ describe('JTEC Music → Afrobeat & Love & Chill Catalog Separation', () => {
     const loveCfg = SupabaseService.getCategoryConfig('love_chill');
     const afrobeatCfg = SupabaseService.getCategoryConfig('afrobeat');
 
-    assert.equal(loveCfg.url, 'https://love-chill-backend.supabase.co');
+    assert.equal(loveCfg.url, 'https://canonical-jtec-main.supabase.co');
+    assert.equal(loveCfg.anonKey, 'canonical-jtec-main-anon-key');
     assert.equal(afrobeatCfg.isConfigured, true);
     assert.equal(afrobeatCfg.url, 'https://afrobeat-independent.supabase.co');
     assert.equal(afrobeatCfg.anonKey, 'afrobeat-anon-key-987654');
@@ -178,11 +226,23 @@ describe('JTEC Music → Afrobeat & Love & Chill Catalog Separation', () => {
     assert.equal(cloudScreen.includes('Afrobeat Catalog Coming Soon'), true);
     assert.equal(cloudScreen.includes('VITE_AFROBEAT_SUPABASE_URL'), true);
 
-    // Env example & GitHub Actions expose dedicated Afrobeat configuration
+    // Env example & GitHub Actions expose dedicated Afrobeat configuration and canonical JTEC Main vars
     for (const file of ['.env.example', '.github/workflows/deploy.yml', '.github/workflows/android-build.yml']) {
       const content = readRepoFile(file);
       assert.equal(content.includes('VITE_AFROBEAT_SUPABASE_URL'), true, `${file} must configure VITE_AFROBEAT_SUPABASE_URL`);
       assert.equal(content.includes('VITE_AFROBEAT_SUPABASE_ANON_KEY'), true, `${file} must configure VITE_AFROBEAT_SUPABASE_ANON_KEY`);
+      assert.equal(content.includes('VITE_SUPABASE_JTEC_MAIN_URL'), true, `${file} must configure VITE_SUPABASE_JTEC_MAIN_URL`);
+      assert.equal(content.includes('VITE_SUPABASE_JTEC_MAIN_ANON_KEY'), true, `${file} must configure VITE_SUPABASE_JTEC_MAIN_ANON_KEY`);
+      assert.equal(
+        /^[\s]*VITE_SUPABASE_LOVE_CHILL_URL:/m.test(content) || /^VITE_SUPABASE_LOVE_CHILL_URL=/m.test(content),
+        false,
+        `${file} must not inject legacy VITE_SUPABASE_LOVE_CHILL_URL`
+      );
+      assert.equal(
+        /^[\s]*VITE_SUPABASE_LOVE_CHILL_ANON_KEY:/m.test(content) || /^VITE_SUPABASE_LOVE_CHILL_ANON_KEY=/m.test(content),
+        false,
+        `${file} must not inject legacy VITE_SUPABASE_LOVE_CHILL_ANON_KEY`
+      );
     }
   });
 });

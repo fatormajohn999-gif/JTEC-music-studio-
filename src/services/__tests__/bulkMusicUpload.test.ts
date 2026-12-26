@@ -13,6 +13,8 @@ import {
   SUPABASE_TUS_RETRY_DELAYS,
   buildUniqueStoragePath,
   deriveDirectStorageTusEndpoint,
+  extractSupabaseProjectRef,
+  verifySupabaseUploadProjectMatch,
 } from '../musicAdminCore';
 import { extractAudioMetadata } from '../id3Parser';
 
@@ -58,6 +60,8 @@ const {
   MusicAdminError,
   computeStableFileHash,
   uploadSongAdmin,
+  replaceSongAudioAdmin,
+  replaceSongCoverAdmin,
 } = await import('../musicAdminApi');
 const {
   createInitialBulkQueueItems,
@@ -795,5 +799,215 @@ describe('Bulk Music Upload, 6 MB TUS Protocol, Orphan Cleanup & Duplicate Preve
     const configToml = fs.readFileSync(path.resolve(process.cwd(), 'supabase/config.toml'), 'utf8');
     assert.ok(configToml.includes('[functions.music-admin]'));
     assert.ok(configToml.includes('verify_jwt = false'));
+  });
+
+  test('8. Love & Chill single upload, bulk upload, audio replacement, and cover upload verify matching JTEC Main project and preserve x-signature TUS auth', async () => {
+    const makeRefJwt = (ref: string) => {
+      const b64 = (obj: Record<string, unknown>) =>
+        Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+      return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ role: 'anon', ref })}.sig`;
+    };
+
+    const mainRef = 'jtecmainref123';
+    const otherRef = 'oldlovechill999';
+    const mainUrl = `https://${mainRef}.supabase.co`;
+    const mainTus = `https://${mainRef}.storage.supabase.co/storage/v1/upload/resumable`;
+    const mainAnonKey = makeRefJwt(mainRef);
+    const wrongAnonKey = makeRefJwt(otherRef);
+
+    assert.equal(extractSupabaseProjectRef(mainUrl), mainRef);
+    assert.equal(extractSupabaseProjectRef(mainTus), mainRef);
+    assert.equal(extractSupabaseProjectRef('https://custom.audio.example.com'), null);
+
+    // Matching URL + anonKey + ticket passes
+    assert.equal(
+      verifySupabaseUploadProjectMatch({
+        configUrl: mainUrl,
+        anonKey: mainAnonKey,
+        tusEndpoint: mainTus,
+        signedUrl: `${mainUrl}/storage/v1/object/upload/sign/music/tracks/a.mp3?token=t`,
+        publicUrl: `${mainUrl}/storage/v1/object/public/music/tracks/a.mp3`,
+      }).ok,
+      true
+    );
+
+    // Mismatched anon key ref rejected
+    assert.equal(
+      verifySupabaseUploadProjectMatch({
+        configUrl: mainUrl,
+        anonKey: wrongAnonKey,
+        tusEndpoint: mainTus,
+      }).ok,
+      false
+    );
+
+    // Mismatched signed upload endpoint ref rejected
+    assert.equal(
+      verifySupabaseUploadProjectMatch({
+        configUrl: mainUrl,
+        anonKey: mainAnonKey,
+        tusEndpoint: `https://${otherRef}.storage.supabase.co/storage/v1/upload/resumable`,
+      }).ok,
+      false
+    );
+
+    // Point both jtec_main and love_chill to canonical JTEC Main
+    SupabaseService.getCategoryConfig = () => ({
+      url: mainUrl,
+      anonKey: mainAnonKey,
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+
+    const publicClient = makeMockAdminAndStorageClient();
+    SupabaseService.getClientForCategory = () => publicClient;
+    const adminClient = makeMockAdminAndStorageClient();
+
+    const capturedTusHeaders: Array<Record<string, string>> = [];
+    const capturedEndpoints: string[] = [];
+
+    const mockEdgeFetch = (ticketRef: string): typeof fetch => async (_input, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      const ticketUrl = `https://${ticketRef}.supabase.co`;
+      if (body.action === 'create-upload-url') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            signedUrl: `${ticketUrl}/storage/v1/object/upload/sign/${body.bucket}/${body.path}?token=sig-1`,
+            token: 'sig-token-abc',
+            path: body.path,
+            bucket: body.bucket,
+            publicUrl: `${ticketUrl}/storage/v1/object/public/${body.bucket}/${body.path}`,
+            tusEndpoint: `https://${ticketRef}.storage.supabase.co/storage/v1/upload/resumable`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (body.action === 'insert-song') {
+        return new Response(
+          JSON.stringify({ ok: true, row: { id: 'lc-new-1', ...body.song } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const tusFactory = (file: File | Blob, opts: TusUploadOptions) => {
+      capturedEndpoints.push(String(opts.endpoint || ''));
+      capturedTusHeaders.push({ ...(opts.headers as Record<string, string>) });
+      return {
+        findPreviousUploads: async () => [],
+        resumeFromPreviousUpload: () => {},
+        start: () => {
+          opts.onProgress?.((file as File).size, (file as File).size);
+          opts.onSuccess?.({ lastResponse: {} as any });
+        },
+        abort: async () => {},
+      };
+    };
+
+    const audioFile = new File([new Uint8Array(1024)], 'velvet.mp3', { type: 'audio/mpeg' });
+    const coverFile = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'cover.jpg', { type: 'image/jpeg' });
+
+    // Single Love & Chill upload (audio + cover) uses JTEC Main URL, anonKey, and x-signature (no Bearer)
+    await uploadSongAdmin(
+      adminClient,
+      'love_chill',
+      {
+        audioFile,
+        coverFile,
+        title: 'Velvet Evening',
+        artist: 'Luna',
+        album: 'Chill',
+        genre: 'Chill',
+        duration: 180,
+      },
+      undefined,
+      { fetchImpl: mockEdgeFetch(mainRef), tusUploadFactory: tusFactory }
+    );
+
+    // Replace audio on Love & Chill uses matching JTEC Main project & x-signature
+    await replaceSongAudioAdmin(
+      adminClient,
+      'love_chill',
+      {
+        id: 'lc-new-1',
+        title: 'Velvet Evening',
+        artist: 'Luna',
+        album: 'Chill',
+        genre: 'Chill',
+        duration: 180,
+        file_name: 'velvet.mp3',
+        file_path: 'tracks/old.mp3',
+        file_size: 1024,
+        audio_url: `${mainUrl}/storage/v1/object/public/music/tracks/old.mp3`,
+        cover_url: '',
+        file_hash: 'hash_1',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      audioFile,
+      180,
+      { fetchImpl: mockEdgeFetch(mainRef), tusUploadFactory: tusFactory }
+    );
+
+    // Replace cover on Love & Chill uses matching JTEC Main project
+    const tinyJpegDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+    await replaceSongCoverAdmin(
+      adminClient,
+      'love_chill',
+      {
+        id: 'lc-new-1',
+        title: 'Velvet Evening',
+        artist: 'Luna',
+        album: 'Chill',
+        genre: 'Chill',
+        duration: 180,
+        file_name: 'velvet.mp3',
+        file_path: 'tracks/old.mp3',
+        file_size: 1024,
+        audio_url: `${mainUrl}/storage/v1/object/public/music/tracks/old.mp3`,
+        cover_url: '',
+        file_hash: 'hash_1',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      tinyJpegDataUrl,
+      { fetchImpl: mockEdgeFetch(mainRef) }
+    );
+
+    assert.equal(capturedEndpoints.length, 2);
+    for (const ep of capturedEndpoints) {
+      assert.equal(ep, mainTus);
+    }
+    for (const hdrs of capturedTusHeaders) {
+      assert.equal(hdrs['apikey'], mainAnonKey);
+      assert.equal(hdrs['x-signature'], 'sig-token-abc');
+      assert.equal(hdrs['authorization'], undefined, 'Signed TUS upload must keep x-signature and not add Bearer authorization');
+    }
+
+    // Mismatched Edge Function signed ticket is blocked before TUS start
+    await assert.rejects(
+      () =>
+        uploadSongAdmin(
+          adminClient,
+          'love_chill',
+          {
+            audioFile,
+            coverFile: null,
+            title: 'Mismatched Track',
+            artist: 'Luna',
+            album: 'Chill',
+            genre: 'Chill',
+            duration: 180,
+          },
+          undefined,
+          { fetchImpl: mockEdgeFetch(otherRef), tusUploadFactory: tusFactory }
+        ),
+      (err: any) => err instanceof MusicAdminError && /mismatch/i.test(err.message)
+    );
+    assert.equal(capturedEndpoints.length, 2, 'Mismatched ticket must never initiate a TUS upload');
   });
 });

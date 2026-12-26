@@ -28,6 +28,7 @@ import {
   buildSafeStoragePath,
   buildUniqueStoragePath,
   deriveDirectStorageTusEndpoint,
+  verifySupabaseUploadProjectMatch,
   isDeterministicContentHash,
   buildSongInsertPayload,
   buildAudioUpdatePayload,
@@ -1155,6 +1156,16 @@ export async function uploadSongAdmin(
     );
 
     const tusEndpoint = audioTicket.tusEndpoint || deriveDirectStorageTusEndpoint(cfg.url);
+    const audioProjectMatch = verifySupabaseUploadProjectMatch({
+      configUrl: cfg.url,
+      anonKey: cfg.anonKey,
+      tusEndpoint,
+      signedUrl: audioTicket.signedUrl,
+      publicUrl: audioTicket.publicUrl,
+    });
+    if (!audioProjectMatch.ok) {
+      throw new MusicAdminError('request_failed', audioProjectMatch.reason || 'Supabase project mismatch for audio upload.');
+    }
     onProgress?.('Uploading audio (resumable 6 MB chunks)...');
     await uploadFileResumableTus({
       file: params.audioFile,
@@ -1208,6 +1219,22 @@ export async function uploadSongAdmin(
           );
         }
         throw coverTicketErr;
+      }
+
+      const coverProjectMatch = verifySupabaseUploadProjectMatch({
+        configUrl: cfg.url,
+        anonKey: cfg.anonKey,
+        signedUrl: coverTicket.signedUrl,
+        publicUrl: coverTicket.publicUrl,
+      });
+      if (!coverProjectMatch.ok) {
+        await cleanupOrphanedEdgeUploadBestEffort(
+          verifiedAdminClient,
+          category,
+          { audioPath: audioTicket.path },
+          options
+        );
+        throw new MusicAdminError('request_failed', coverProjectMatch.reason || 'Supabase project mismatch for cover upload.');
       }
 
       const targetPublicClient = makeUnauthenticatedClient(category);
@@ -1491,9 +1518,21 @@ export async function replaceSongAudioAdmin(
       options
     );
 
+    const replaceTusEndpoint = ticket.tusEndpoint || deriveDirectStorageTusEndpoint(cfg.url);
+    const replaceMatch = verifySupabaseUploadProjectMatch({
+      configUrl: cfg.url,
+      anonKey: cfg.anonKey,
+      tusEndpoint: replaceTusEndpoint,
+      signedUrl: ticket.signedUrl,
+      publicUrl: ticket.publicUrl,
+    });
+    if (!replaceMatch.ok) {
+      throw new MusicAdminError('request_failed', replaceMatch.reason || 'Supabase project mismatch for audio replacement.');
+    }
+
     await uploadFileResumableTus({
       file,
-      tusEndpoint: ticket.tusEndpoint || deriveDirectStorageTusEndpoint(cfg.url),
+      tusEndpoint: replaceTusEndpoint,
       apikey: cfg.anonKey,
       bucketName: ticket.bucket || cfg.bucket || BUCKET_MUSIC,
       objectName: ticket.path,
@@ -1583,6 +1622,9 @@ export async function replaceSongCoverAdmin(
 
   const { client: verifiedAdminClient } = await requireOwnerAal2AccessToken(adminClient);
   const cfg = SupabaseService.getCategoryConfig(category);
+  if (!cfg.isConfigured || !cfg.url || !cfg.anonKey) {
+    throw new MusicAdminError('project_unconfigured', `${category} project URL or anon key is not configured.`);
+  }
   const timestamp = Date.now();
   const coverPath = buildSafeStoragePath('covers', `${timestamp}_${song.id}.jpg`);
   const blob = dataUrlToBlob(jpegDataUrl);
@@ -1605,6 +1647,16 @@ export async function replaceSongCoverAdmin(
       },
       options
     );
+
+    const coverReplaceMatch = verifySupabaseUploadProjectMatch({
+      configUrl: cfg.url,
+      anonKey: cfg.anonKey,
+      signedUrl: ticket.signedUrl,
+      publicUrl: ticket.publicUrl,
+    });
+    if (!coverReplaceMatch.ok) {
+      throw new MusicAdminError('request_failed', coverReplaceMatch.reason || 'Supabase project mismatch for cover replacement.');
+    }
 
     const targetPublicClient = makeUnauthenticatedClient(category);
     const { error: putErr } = await targetPublicClient.storage
