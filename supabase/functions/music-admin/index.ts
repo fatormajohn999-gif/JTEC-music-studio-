@@ -43,7 +43,7 @@ interface VerifiedOwnerContext {
 }
 
 const ALLOWED_PROJECTS = new Set<TargetProject>(['jtec_main', 'nasheed', 'love_chill']);
-const EDGE_FUNCTION_VERSION = '2026-12-26-ai-artwork-library-v8';
+const EDGE_FUNCTION_VERSION = '2026-12-26-cf-flux-steps-v9';
 const CLOUDFLARE_FLUX_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 const PROJECT_SCOPED_ACTIONS = new Set([
@@ -1648,7 +1648,6 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   scene: string;
   style: string;
   prompt: string;
-  numericSeed: number;
   promptSummary: string;
   analysisSource: ArtworkAnalysisSource;
   analysisSummary: string;
@@ -1726,7 +1725,6 @@ function buildOriginalNinjaPromptFromMetadata(input: {
   const expression = chosenProfile.expressions[(hash >>> 4) % chosenProfile.expressions.length];
   const pose = chosenProfile.poses[(hash >>> 7) % chosenProfile.poses.length];
   const scene = chosenProfile.scenes[(hash >>> 10) % chosenProfile.scenes.length];
-  const numericSeed = (hash % 2147483000) + 1;
   const style = 'Naruto Shippuden-inspired anime';
 
   const analysisSource: ArtworkAnalysisSource =
@@ -1767,7 +1765,6 @@ function buildOriginalNinjaPromptFromMetadata(input: {
     scene,
     style,
     prompt,
-    numericSeed,
     promptSummary: `${chosenProfile.name} · ${mood}`,
     analysisSource,
     analysisSummary,
@@ -1948,7 +1945,6 @@ async function analyzeSongIdentityForArtwork(
   scene: string;
   style: string;
   prompt: string;
-  numericSeed: number;
   promptSummary: string;
   analysisSource: ArtworkAnalysisSource;
   analysisSummary: string;
@@ -2025,7 +2021,6 @@ async function generateCoverWithCloudflareFlux(params: {
   accountId: string;
   apiToken: string;
   prompt: string;
-  seed: number;
 }): Promise<{
   ok: true;
   bytes: Uint8Array;
@@ -2053,10 +2048,7 @@ async function generateCoverWithCloudflareFlux(params: {
       },
       body: JSON.stringify({
         prompt: params.prompt,
-        num_steps: 4,
-        width: 768,
-        height: 768,
-        seed: params.seed,
+        steps: 4,
       }),
       signal: controller.signal,
     });
@@ -2600,7 +2592,6 @@ async function processArtworkQueueBatch(params: {
         accountId: cf.accountId,
         apiToken: cf.apiToken,
         prompt: analysis.prompt,
-        seed: analysis.numericSeed,
       });
 
       if (!gen.ok) {

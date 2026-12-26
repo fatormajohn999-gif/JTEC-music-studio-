@@ -296,7 +296,11 @@ function createMockSupabaseFactory(state: MockDbState) {
 function loadMusicAdminEdgeRuntime(
   envMap: Record<string, string | undefined>,
   state: MockDbState,
-  opts: { cloudflareRateLimit429?: boolean } = {}
+  opts: {
+    cloudflareRateLimit429?: boolean;
+    cloudflareBase64Response?: Uint8Array;
+    cloudflareRequests?: Array<{ url: string; body: Record<string, unknown> }>;
+  } = {}
 ) {
   const srcPath = path.resolve(process.cwd(), 'supabase/functions/music-admin/index.ts');
   const rawTs = fs.readFileSync(srcPath, 'utf8');
@@ -320,9 +324,15 @@ function loadMusicAdminEdgeRuntime(
   const validPng = new Uint8Array(1024);
   validPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
 
-  const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+  const mockFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
     if (url.includes('api.cloudflare.com/client/v4/accounts/')) {
+      if (opts.cloudflareRequests) {
+        opts.cloudflareRequests.push({
+          url,
+          body: init?.body ? JSON.parse(String(init.body)) : {},
+        });
+      }
       if (opts.cloudflareRateLimit429) {
         return new Response(
           JSON.stringify({
@@ -331,6 +341,13 @@ function loadMusicAdminEdgeRuntime(
           }),
           { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
         );
+      }
+      if (opts.cloudflareBase64Response) {
+        const b64 = Buffer.from(opts.cloudflareBase64Response).toString('base64');
+        return new Response(JSON.stringify({ result: { image: b64 }, success: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Ratelimit': '"default";r=48;t=60' },
+        });
       }
       return new Response(validPng, {
         status: 200,
@@ -914,5 +931,83 @@ describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrob
     assert.equal(galRes.status, 200);
     assert.equal(galRes.json.totalItems, 522);
     assert.equal(galRes.json.items.length, 24);
+  });
+
+  test('8. Cloudflare FLUX.1 Schnell sends only prompt and steps:4, decodes Base64 image accurately, uploads to Storage, and updates song + job records', async () => {
+    const edgeSrc = fs.readFileSync(path.resolve(process.cwd(), 'supabase/functions/music-admin/index.ts'), 'utf8');
+    assert.equal(/\bnum_steps\b/.test(edgeSrc), false, 'num_steps must be removed from music-admin Edge Function');
+    assert.equal(/\bnumericSeed\b/.test(edgeSrc), false, 'numericSeed must be removed from music-admin Edge Function');
+    assert.ok(edgeSrc.includes('const EDGE_FUNCTION_VERSION = \'2026-12-26-cf-flux-steps-v9\''));
+
+    const expectedPng = new Uint8Array(1024);
+    expectedPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    for (let i = 8; i < expectedPng.length; i++) {
+      expectedPng[i] = (i * 37) % 256;
+    }
+
+    const capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      state,
+      {
+        cloudflareBase64Response: expectedPng,
+        cloudflareRequests: capturedRequests,
+      }
+    );
+
+    // Enqueue song missing cover and run sequential processor (batchSize: 1)
+    const enqRes = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-1',
+    });
+    assert.equal(enqRes.status, 200);
+    assert.equal(enqRes.json.queued, true);
+
+    const procRes = await invokeEdge(runtime.handler, { action: 'process-artwork-queue', batchSize: 1 });
+    assert.equal(procRes.status, 200);
+    assert.equal(procRes.json.processed, 1);
+    assert.equal(procRes.json.completed, 1);
+
+    // 1. Cloudflare request contains ONLY prompt and steps: 4 (no num_steps, width, height, or seed)
+    assert.equal(capturedRequests.length, 1);
+    assert.ok(capturedRequests[0].url.endsWith('/ai/run/@cf/black-forest-labs/flux-1-schnell'));
+    assert.deepEqual(Object.keys(capturedRequests[0].body).sort(), ['prompt', 'steps']);
+    assert.equal(typeof capturedRequests[0].body.prompt, 'string');
+    assert.ok(String(capturedRequests[0].body.prompt).includes('Naruto Shippuden-inspired'));
+    assert.equal(capturedRequests[0].body.steps, 4);
+    assert.equal('num_steps' in capturedRequests[0].body, false);
+    assert.equal('width' in capturedRequests[0].body, false);
+    assert.equal('height' in capturedRequests[0].body, false);
+    assert.equal('seed' in capturedRequests[0].body, false);
+
+    // 2. Returned Base64 PNG decoded byte-for-byte and uploaded to Supabase Storage artwork bucket
+    const uploads = state.artworkUploadsByProjectUrl[mainUrl] || [];
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].bucket, 'artwork');
+    assert.equal(uploads[0].contentType, 'image/png');
+    assert.ok(uploads[0].path.startsWith('covers/ai_lc-song-1_'));
+    assert.deepEqual(Array.from(uploads[0].bytes), Array.from(expectedPng));
+
+    // 3. Song artwork URL updated to exact uploaded public URL
+    const expectedPublicUrl = `${mainUrl}/storage/v1/object/public/artwork/${uploads[0].path}`;
+    const updatedSong = state.songsByProjectUrl[mainUrl].find((s) => s.id === 'lc-song-1')!;
+    assert.equal(updatedSong.cover_url, expectedPublicUrl);
+    assert.equal(updatedSong.artwork_url, expectedPublicUrl);
+
+    // 4. Artwork job completed with matching storage path, public URL, and applied review metadata
+    const job = state.artworkJobs.find((j) => j.id === enqRes.json.job.id)!;
+    assert.equal(job.status, 'completed');
+    assert.equal(job.generated_cover_path, uploads[0].path);
+    assert.equal(job.generated_cover_url, expectedPublicUrl);
+    const meta = JSON.parse(job.prompt_summary);
+    assert.equal(meta.reviewStatus, 'applied');
+    assert.equal(meta.applied, true);
+    assert.equal(meta.autoApplied, true);
   });
 });
