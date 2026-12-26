@@ -159,6 +159,7 @@ function makeOwnerAal2Client(): SupabaseClient {
 
 describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & Performance', () => {
   const originalGetCategoryConfig = SupabaseService.getCategoryConfig;
+  const originalGetClientForCategory = SupabaseService.getClientForCategory;
 
   beforeEach(() => {
     mockLocalStorage.clear();
@@ -175,10 +176,23 @@ describe('AI Artwork Pipeline — Automatic Cloudflare FLUX, Queue Resilience & 
       tableName: 'songs',
       isConfigured: true,
     });
+
+    SupabaseService.getClientForCategory = () =>
+      ({
+        storage: {
+          from: () => ({
+            uploadToSignedUrl: async (filePath: string) => ({
+              data: { path: filePath },
+              error: null,
+            }),
+          }),
+        },
+      } as unknown as SupabaseClient);
   });
 
   afterEach(() => {
     SupabaseService.getCategoryConfig = originalGetCategoryConfig;
+    SupabaseService.getClientForCategory = originalGetClientForCategory;
   });
 
   test('1. SVG placeholder is never persisted as real cover and triggers automatic queuing', async () => {

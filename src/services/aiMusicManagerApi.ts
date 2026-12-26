@@ -178,6 +178,19 @@ export interface ScanMissingCoversResponse {
   >;
 }
 
+export interface ProcessArtworkQueueJobSummary {
+  id: string;
+  song_id: string;
+  target_project: ManagedCatalogTarget;
+  status: ArtworkJobStatus;
+  error_message: string | null;
+  generated_cover_path: string | null;
+  generated_cover_url: string | null;
+  review_status: ArtworkReviewStatus | null;
+  applied: boolean;
+  staged_for_review: boolean;
+}
+
 export interface ProcessArtworkQueueResponse {
   ok: true;
   processed: number;
@@ -188,6 +201,8 @@ export interface ProcessArtworkQueueResponse {
   blockedUntil: string | null;
   busy?: boolean;
   reason?: string;
+  lastError?: string | null;
+  lastJob?: ProcessArtworkQueueJobSummary | null;
 }
 
 export interface AiMetadataSuggestion {
@@ -390,7 +405,12 @@ export async function scanMissingCoversForQueue(
 
 export async function processArtworkQueueBatch(
   adminClient: SupabaseClient | null,
-  params: { batchSize?: number; targetProject?: ManagedCatalogTarget } = {},
+  params: {
+    batchSize?: number;
+    targetProject?: ManagedCatalogTarget;
+    jobId?: string;
+    forceRunRetryWait?: boolean;
+  } = {},
   options: MusicAdminApiOptions = {}
 ): Promise<ProcessArtworkQueueResponse> {
   if (params.targetProject !== undefined && !isManagedCatalogProject(params.targetProject)) {
@@ -399,12 +419,15 @@ export async function processArtworkQueueBatch(
       `Invalid target catalog "${String(params.targetProject)}". Only love_chill, nasheed, afrobeat, and jtec_main are permitted.`
     );
   }
+  const cleanJobId = params.jobId ? String(params.jobId).trim() : '';
   return invokeMusicAdminEdge<ProcessArtworkQueueResponse>(
     adminClient,
     {
       action: 'process-artwork-queue',
       batchSize: params.batchSize ?? 2,
       targetProject: params.targetProject,
+      ...(cleanJobId ? { jobId: cleanJobId } : {}),
+      ...(params.forceRunRetryWait ? { forceRunRetryWait: true } : {}),
     },
     options
   );

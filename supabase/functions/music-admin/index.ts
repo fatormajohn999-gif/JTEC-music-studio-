@@ -2280,6 +2280,8 @@ async function processArtworkQueueBatch(params: {
   mainUserClient: SupabaseClient;
   batchSize: number;
   targetProjectFilter?: ManagedCatalogTarget | null;
+  targetJobId?: string | null;
+  forceRunRetryWait?: boolean;
 }): Promise<{
   processed: number;
   completed: number;
@@ -2289,8 +2291,21 @@ async function processArtworkQueueBatch(params: {
   busy?: boolean;
   blockedUntil: string | null;
   reason?: string;
+  lastError?: string | null;
+  lastJob?: {
+    id: string;
+    song_id: string;
+    target_project: ManagedCatalogTarget;
+    status: string;
+    error_message: string | null;
+    generated_cover_path: string | null;
+    generated_cover_url: string | null;
+    review_status: 'pending_review' | 'approved' | 'applied' | 'rejected' | null;
+    applied: boolean;
+    staged_for_review: boolean;
+  } | null;
 }> {
-  const { mainAdminClient, mainUserClient, targetProjectFilter } = params;
+  const { mainAdminClient, mainUserClient, targetProjectFilter, targetJobId, forceRunRetryWait } = params;
   // Strictly process 1 song at a time for safe concurrency & Cloudflare quota stability
   const safeBatchSize = 1;
 
@@ -2396,23 +2411,43 @@ async function processArtworkQueueBatch(params: {
     // Non-blocking character variety lookup
   }
 
-  let candidateQuery = mainAdminClient
-    .from('ai_artwork_jobs')
-    .select('*')
-    .or(`status.eq.pending,and(status.eq.retry_wait,next_retry_at.is.null),and(status.eq.retry_wait,next_retry_at.lte.${nowIso})`)
-    .order('created_at', { ascending: true })
-    .limit(5);
+  let queueCandidates: Array<Record<string, any>> = [];
+  if (targetJobId) {
+    let targetedQ = mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*')
+      .eq('id', targetJobId)
+      .in('status', ['pending', 'retry_wait']);
+    if (targetProjectFilter) {
+      targetedQ = targetedQ.eq('target_project', targetProjectFilter);
+    }
+    const { data: targetedRow } = await targetedQ.maybeSingle();
+    if (targetedRow) {
+      const nextRetryMs = targetedRow.next_retry_at ? Date.parse(String(targetedRow.next_retry_at)) : 0;
+      const isDue = !nextRetryMs || !Number.isFinite(nextRetryMs) || nextRetryMs <= Date.now();
+      if (isDue || forceRunRetryWait) {
+        queueCandidates = [targetedRow];
+      }
+    }
+  } else {
+    let candidateQuery = mainAdminClient
+      .from('ai_artwork_jobs')
+      .select('*')
+      .or(`status.eq.pending,and(status.eq.retry_wait,next_retry_at.is.null),and(status.eq.retry_wait,next_retry_at.lte.${nowIso})`)
+      .order('created_at', { ascending: true })
+      .limit(5);
 
-  if (targetProjectFilter) {
-    candidateQuery = candidateQuery.eq('target_project', targetProjectFilter);
+    if (targetProjectFilter) {
+      candidateQuery = candidateQuery.eq('target_project', targetProjectFilter);
+    }
+
+    const { data: candidates, error: candErr } = await candidateQuery;
+    if (candErr) {
+      throw new Error(`Failed reading artwork job queue: ${candErr.message}`);
+    }
+    queueCandidates = Array.isArray(candidates) ? candidates : [];
   }
 
-  const { data: candidates, error: candErr } = await candidateQuery;
-  if (candErr) {
-    throw new Error(`Failed reading artwork job queue: ${candErr.message}`);
-  }
-
-  const queueCandidates = Array.isArray(candidates) ? candidates : [];
   let processed = 0;
   let completed = 0;
   let retryWait = 0;
@@ -2420,6 +2455,19 @@ async function processArtworkQueueBatch(params: {
   let throttled = false;
   let blockedUntil: string | null = null;
   let stopReason: string | undefined;
+  let lastError: string | null = null;
+  let lastJob: {
+    id: string;
+    song_id: string;
+    target_project: ManagedCatalogTarget;
+    status: string;
+    error_message: string | null;
+    generated_cover_path: string | null;
+    generated_cover_url: string | null;
+    review_status: 'pending_review' | 'approved' | 'applied' | 'rejected' | null;
+    applied: boolean;
+    staged_for_review: boolean;
+  } | null = null;
 
   for (const cand of queueCandidates) {
     if (processed >= safeBatchSize) break;
@@ -2445,29 +2493,57 @@ async function processArtworkQueueBatch(params: {
 
     const project = claimed.target_project as ManagedCatalogTarget;
     if (!isManagedCatalogTarget(project)) {
+      const errMsg = `Unsupported target project "${claimed.target_project}".`;
       await mainAdminClient
         .from('ai_artwork_jobs')
         .update({
           status: 'failed',
-          error_message: `Unsupported target project "${claimed.target_project}".`,
+          error_message: errMsg,
           updated_at: new Date().toISOString(),
         })
         .eq('id', claimed.id);
+      lastError = errMsg;
+      lastJob = {
+        id: claimed.id,
+        song_id: claimed.song_id,
+        target_project: claimed.target_project,
+        status: 'failed',
+        error_message: errMsg,
+        generated_cover_path: null,
+        generated_cover_url: null,
+        review_status: null,
+        applied: false,
+        staged_for_review: false,
+      };
       failed += 1;
       continue;
     }
 
     const cfg = getTargetProjectConfig(project);
     if (!cfg.isConfigured) {
+      const errMsg = `Target catalog "${cfg.label}" server credentials not configured (${cfg.missingEnvHints.join(', ')}).`;
       await mainAdminClient
         .from('ai_artwork_jobs')
         .update({
           status: 'retry_wait',
           next_retry_at: new Date(Date.now() + 300_000).toISOString(),
-          error_message: `Target catalog "${cfg.label}" server credentials not configured.`,
+          error_message: errMsg,
           updated_at: new Date().toISOString(),
         })
         .eq('id', claimed.id);
+      lastError = errMsg;
+      lastJob = {
+        id: claimed.id,
+        song_id: claimed.song_id,
+        target_project: project,
+        status: 'retry_wait',
+        error_message: errMsg,
+        generated_cover_path: null,
+        generated_cover_url: null,
+        review_status: null,
+        applied: false,
+        staged_for_review: false,
+      };
       retryWait += 1;
       continue;
     }
@@ -2486,14 +2562,42 @@ async function processArtworkQueueBatch(params: {
         throw new Error(`Target catalog read error: ${songErr.message}`);
       }
       if (!songRow) {
+        const errMsg = 'Song record no longer exists in target catalog.';
         await mainAdminClient
           .from('ai_artwork_jobs')
           .update({
             status: 'failed',
-            error_message: 'Song record no longer exists in target catalog.',
+            error_message: errMsg,
             updated_at: new Date().toISOString(),
           })
           .eq('id', claimed.id);
+        await appendArtworkNotification(
+          mainAdminClient,
+          {
+            type: 'failed',
+            title: 'Cover generation failed',
+            message: `${claimed.song_title || 'Track'}: ${errMsg}`,
+            jobId: claimed.id,
+            songId: claimed.song_id,
+            songTitle: claimed.song_title || 'Track',
+            targetProject: project,
+            coverUrl: null,
+          },
+          [cf.apiToken, cf.accountId]
+        );
+        lastError = errMsg;
+        lastJob = {
+          id: claimed.id,
+          song_id: claimed.song_id,
+          target_project: project,
+          status: 'failed',
+          error_message: errMsg,
+          generated_cover_path: null,
+          generated_cover_url: null,
+          review_status: null,
+          applied: false,
+          staged_for_review: false,
+        };
         failed += 1;
         continue;
       }
@@ -2511,6 +2615,19 @@ async function processArtworkQueueBatch(params: {
             updated_at: new Date().toISOString(),
           })
           .eq('id', claimed.id);
+        lastError = null;
+        lastJob = {
+          id: claimed.id,
+          song_id: claimed.song_id,
+          target_project: project,
+          status: 'completed',
+          error_message: null,
+          generated_cover_path: null,
+          generated_cover_url: coverCheck.validCoverUrl,
+          review_status: null,
+          applied: false,
+          staged_for_review: false,
+        };
         completed += 1;
         continue;
       }
@@ -2641,6 +2758,19 @@ async function processArtworkQueueBatch(params: {
           throttled = true;
           blockedUntil = retryIso;
           stopReason = gen.error;
+          lastError = gen.error;
+          lastJob = {
+            id: claimed.id,
+            song_id: claimed.song_id,
+            target_project: project,
+            status: 'retry_wait',
+            error_message: gen.error,
+            generated_cover_path: null,
+            generated_cover_url: null,
+            review_status: null,
+            applied: false,
+            staged_for_review: false,
+          };
           break;
         }
 
@@ -2658,6 +2788,19 @@ async function processArtworkQueueBatch(params: {
             })
             .eq('id', claimed.id);
           retryWait += 1;
+          lastError = gen.error;
+          lastJob = {
+            id: claimed.id,
+            song_id: claimed.song_id,
+            target_project: project,
+            status: 'retry_wait',
+            error_message: gen.error,
+            generated_cover_path: null,
+            generated_cover_url: null,
+            review_status: null,
+            applied: false,
+            staged_for_review: false,
+          };
         } else {
           await mainAdminClient
             .from('ai_artwork_jobs')
@@ -2682,6 +2825,19 @@ async function processArtworkQueueBatch(params: {
             [cf.apiToken, cf.accountId]
           );
           failed += 1;
+          lastError = gen.error;
+          lastJob = {
+            id: claimed.id,
+            song_id: claimed.song_id,
+            target_project: project,
+            status: 'failed',
+            error_message: gen.error,
+            generated_cover_path: null,
+            generated_cover_url: null,
+            review_status: null,
+            applied: false,
+            staged_for_review: false,
+          };
         }
         continue;
       }
@@ -2787,6 +2943,19 @@ async function processArtworkQueueBatch(params: {
         });
 
         completed += 1;
+        lastError = null;
+        lastJob = {
+          id: claimed.id,
+          song_id: claimed.song_id,
+          target_project: project,
+          status: 'completed',
+          error_message: null,
+          generated_cover_path: coverPath,
+          generated_cover_url: trustedPublicUrl,
+          review_status: 'pending_review',
+          applied: false,
+          staged_for_review: true,
+        };
         continue;
       }
 
@@ -2850,8 +3019,22 @@ async function processArtworkQueueBatch(params: {
       });
 
       completed += 1;
+      lastError = null;
+      lastJob = {
+        id: claimed.id,
+        song_id: claimed.song_id,
+        target_project: project,
+        status: 'completed',
+        error_message: null,
+        generated_cover_path: coverPath,
+        generated_cover_url: trustedPublicUrl,
+        review_status: 'applied',
+        applied: true,
+        staged_for_review: false,
+      };
     } catch (jobErr: any) {
-      const msg = sanitizeSecretMessage(jobErr, cf.apiToken, cf.accountId);
+      const msg = sanitizeSecretMessage(jobErr, cf.apiToken, cf.accountId, cfg.adminKey);
+      lastError = msg;
       const maxAttempts = Number(claimed.max_attempts) || 5;
       if (nextAttempts < maxAttempts) {
         const delaySec = Math.min(900, 15 * Math.pow(2, nextAttempts - 1));
@@ -2865,6 +3048,18 @@ async function processArtworkQueueBatch(params: {
           })
           .eq('id', claimed.id);
         retryWait += 1;
+        lastJob = {
+          id: claimed.id,
+          song_id: claimed.song_id,
+          target_project: project,
+          status: 'retry_wait',
+          error_message: msg,
+          generated_cover_path: null,
+          generated_cover_url: null,
+          review_status: null,
+          applied: false,
+          staged_for_review: false,
+        };
       } else {
         await mainAdminClient
           .from('ai_artwork_jobs')
@@ -2889,6 +3084,18 @@ async function processArtworkQueueBatch(params: {
           [cf.apiToken, cf.accountId]
         );
         failed += 1;
+        lastJob = {
+          id: claimed.id,
+          song_id: claimed.song_id,
+          target_project: project,
+          status: 'failed',
+          error_message: msg,
+          generated_cover_path: null,
+          generated_cover_url: null,
+          review_status: null,
+          applied: false,
+          staged_for_review: false,
+        };
       }
     }
   }
@@ -2901,6 +3108,8 @@ async function processArtworkQueueBatch(params: {
     throttled,
     blockedUntil,
     reason: stopReason,
+    lastError,
+    lastJob,
   };
 }
 
@@ -4199,12 +4408,16 @@ Deno.serve(async (req: Request) => {
   if (action === 'process-artwork-queue') {
     const batchSize = Number(body?.batchSize) || 2;
     const targetProjectFilter = isManagedCatalogTarget(body?.targetProject) ? body.targetProject : null;
+    const targetJobId = typeof body?.jobId === 'string' && body.jobId.trim() ? body.jobId.trim() : null;
+    const forceRunRetryWait = Boolean(body?.forceRunRetryWait);
     try {
       const result = await processArtworkQueueBatch({
         mainAdminClient: auth.mainAdminClient,
         mainUserClient: auth.mainUserClient,
         batchSize,
         targetProjectFilter,
+        targetJobId,
+        forceRunRetryWait,
       });
 
       if (result.reason === 'CLOUDFLARE_NOT_CONFIGURED') {
@@ -4453,6 +4666,9 @@ Deno.serve(async (req: Request) => {
           ok: true,
           rows: listRes.rows,
           totalCount: listRes.totalCount,
+          projectUrl: cfg.url,
+          musicBucket: cfg.musicBucket,
+          artworkBucket: cfg.artworkBucket,
           storageAudioCount: storageAudit ? (storageAudit.error ? null : storageAudit.count) : null,
           storageAuditError: storageAudit ? storageAudit.error || null : null,
         },

@@ -207,6 +207,16 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
   const [characterHint, setCharacterHint] = useState<string>('auto');
   const [isQueueingSingle, setIsQueueingSingle] = useState(false);
   const [queueingSongId, setQueueingSongId] = useState<string | null>(null);
+  const [songJobStatusById, setSongJobStatusById] = useState<
+    Record<
+      string,
+      {
+        status: 'queued' | 'generating' | 'completed' | 'retry_wait' | 'failed';
+        message: string;
+        coverUrl?: string | null;
+      }
+    >
+  >({});
 
   const [galleryData, setGalleryData] = useState<ArtworkGalleryResponse | null>(null);
   const [isLoadingGallery, setIsLoadingGallery] = useState(false);
@@ -567,7 +577,8 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     const cfReady = queueStatus?.cloudflareConfigured ?? cfStatus?.configured ?? false;
     const blockedUntil = queueStatus?.quota?.blockedUntil;
     const isQuotaBlocked = Boolean(blockedUntil && Date.parse(blockedUntil) > Date.now());
-    const hasPendingWork = (queueStatus?.counts?.pending || 0) > 0;
+    const hasPendingWork =
+      (queueStatus?.counts?.pending || 0) > 0 || (queueStatus?.counts?.retry_wait || 0) > 0;
 
     if (!autoOn || !cfReady || isQuotaBlocked || !hasPendingWork) return;
 
@@ -579,8 +590,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
       try {
         const res = await processArtworkQueueBatch(adminClient, { batchSize: 1 });
         if (isMountedRef.current && !res.busy) {
-          await refreshQueueStatusRef.current(true, true);
-          await refreshGalleryRef.current(true, true);
+          await Promise.all([
+            refreshQueueStatusRef.current(true, true),
+            refreshGalleryRef.current(true, true),
+          ]);
           if (res.completed > 0) {
             void loadCatalogSongsRef.current();
           }
@@ -600,6 +613,7 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     queueStatus?.autoEnabled,
     queueStatus?.cloudflareConfigured,
     queueStatus?.counts?.pending,
+    queueStatus?.counts?.retry_wait,
     queueStatus?.quota?.blockedUntil,
   ]);
 
@@ -784,12 +798,26 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
     const hasReal = inspectSongCoverFields(song).hasValidCover;
     const shouldForce = Boolean(options.forceRegenerate) || hasReal;
 
+    const setSongFeedback = (
+      status: 'queued' | 'generating' | 'completed' | 'retry_wait' | 'failed',
+      message: string,
+      coverUrl?: string | null
+    ) => {
+      if (!isMountedRef.current) return;
+      setSongJobStatusById((prev) => ({
+        ...prev,
+        [song.id]: { status, message, coverUrl: coverUrl ?? null },
+      }));
+    };
+
     setBannerError(null);
     setBannerSuccess(null);
     setIsQueueingSingle(true);
     setQueueingSongId(song.id);
+    setSongFeedback('generating', 'Queueing artwork job...');
+
     try {
-      const res = await enqueueSongArtworkJob(adminClient, {
+      const enqueueRes = await enqueueSongArtworkJob(adminClient, {
         targetProject: activeCategory,
         songId: song.id,
         forceRegenerate: shouldForce,
@@ -800,18 +828,104 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
         analysisSource: options.analysisSource,
         analysisSummary: options.analysisSummary,
       });
-      if (res.queued) {
-        setBannerSuccess(
-          hasReal
-            ? `Queued fresh Naruto Shippuden-inspired cover candidate for "${song.title}". Existing cover stays untouched until you approve in Gallery.`
-            : `Queued Naruto Shippuden-inspired artwork generation for "${song.title}".`
-        );
-      } else {
-        setBannerSuccess(`Track status: ${res.reason || 'Already queued'}.`);
-      }
+
+      const jobId = enqueueRes.job?.id;
       await refreshQueueStatus(true, false);
+
+      if (!enqueueRes.queued && !jobId) {
+        const msg = enqueueRes.reason || 'Artwork job could not be queued.';
+        setSongFeedback('queued', msg);
+        setBannerError(msg);
+        return;
+      }
+
+      if (workerRunningRef.current) {
+        const queuedMsg = hasReal
+          ? `Job queued for "${song.title}". Another cover is currently generating; existing cover stays untouched until approved.`
+          : `Job queued for "${song.title}". Another cover is currently generating.`;
+        setSongFeedback('queued', queuedMsg);
+        setBannerSuccess(queuedMsg);
+        return;
+      }
+
+      setSongFeedback('generating', 'Generating cover with Cloudflare FLUX.1 schnell...');
+      workerRunningRef.current = true;
+      let proc;
+      try {
+        proc = await processArtworkQueueBatch(adminClient, {
+          batchSize: 1,
+          targetProject: activeCategory,
+          jobId,
+          forceRunRetryWait: true,
+        });
+      } finally {
+        workerRunningRef.current = false;
+      }
+
+      if (!isMountedRef.current) return;
+
+      await Promise.all([refreshQueueStatus(true, true), refreshGallery(true, true)]);
+
+      const lastJob = proc.lastJob || null;
+      if (proc.busy) {
+        const msg = 'Another artwork job is running right now. This track remains queued.';
+        setSongFeedback('queued', msg);
+        setBannerSuccess(msg);
+      } else if (proc.throttled) {
+        const msg = sanitizeSecretText(
+          proc.reason ||
+            `Cloudflare quota pause active until ${proc.blockedUntil ? new Date(proc.blockedUntil).toLocaleString() : 'reset'}.`
+        );
+        setSongFeedback('retry_wait', msg);
+        setBannerError(msg);
+      } else if (lastJob?.status === 'completed' && lastJob.generated_cover_url) {
+        if (lastJob.staged_for_review || (hasReal && !lastJob.applied)) {
+          const msg = `New cover generated and staged in Gallery for review. Existing cover for "${song.title}" stays untouched until approved.`;
+          setSongFeedback('completed', msg, lastJob.generated_cover_url);
+          setBannerSuccess(msg);
+        } else if (lastJob.applied) {
+          const msg = `Cover generated and applied to "${song.title}".`;
+          setSongFeedback('completed', msg, lastJob.generated_cover_url);
+          setBannerSuccess(msg);
+          void loadCatalogSongs();
+        } else {
+          const msg = `Cover generated for "${song.title}" and saved to the artwork bucket.`;
+          setSongFeedback('completed', msg, lastJob.generated_cover_url);
+          setBannerSuccess(msg);
+        }
+      } else if (lastJob?.status === 'failed' || proc.failed > 0) {
+        const msg = sanitizeSecretText(
+          lastJob?.error_message || proc.lastError || `Cover generation failed for "${song.title}".`
+        );
+        setSongFeedback('failed', msg);
+        setBannerError(msg);
+      } else if (lastJob?.status === 'retry_wait' || proc.retryWait > 0) {
+        const msg = sanitizeSecretText(
+          lastJob?.error_message ||
+            proc.lastError ||
+            `Cover generation paused for retry on "${song.title}".`
+        );
+        setSongFeedback('retry_wait', msg);
+        setBannerError(msg);
+      } else {
+        const msg = sanitizeSecretText(
+          proc.reason ||
+            proc.lastError ||
+            `Job is queued for "${song.title}" — waiting for the next worker run.`
+        );
+        setSongFeedback('queued', msg);
+        if (proc.lastError) {
+          setBannerError(msg);
+        } else {
+          setBannerSuccess(msg);
+        }
+      }
     } catch (err) {
-      handleFailure(err, 'Failed to queue song artwork job.');
+      const msg = sanitizeSecretText(
+        err instanceof Error ? err.message : 'Failed to generate song artwork.'
+      );
+      setSongFeedback('failed', msg);
+      handleFailure(err, msg);
     } finally {
       if (isMountedRef.current) {
         setIsQueueingSingle(false);
@@ -1736,7 +1850,10 @@ export const AiMusicManagerPanel: React.FC<AiMusicManagerPanelProps> = ({
                 catalogLabel={activeCategoryMeta.title}
                 isLoadingSongs={isLoadingSongs}
                 loadProgress={catalogLoadProgress}
+                catalogError={catalogError}
+                onRetryLoadCatalog={() => void loadCatalogSongs()}
                 queueingSongId={queueingSongId}
+                songJobStatusById={songJobStatusById}
                 characterHint={characterHint}
                 onCharacterHintChange={setCharacterHint}
                 onGenerateOrRegenerate={handleQueueOrRegenerateSong}

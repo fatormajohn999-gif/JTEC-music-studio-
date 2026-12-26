@@ -1085,6 +1085,14 @@ export const SupabaseService = {
       if (categoryKey === 'afrobeat') {
         return [];
       }
+      if (categoryKey === 'nasheed') {
+        const missing: string[] = [];
+        if (!config.url) missing.push('VITE_SUPABASE_NASHEED_URL');
+        if (!config.anonKey) missing.push('VITE_SUPABASE_NASHEED_ANON_KEY');
+        throw new Error(
+          `NASHEED catalog is not configured. Missing frontend env variable(s): ${missing.join(', ')}. NASHEED never falls back to JTEC Main.`
+        );
+      }
       throw new Error(`Source "${categoryTitle}" is not configured. Missing build-time configuration.`);
     }
 
@@ -1138,8 +1146,28 @@ export const SupabaseService = {
             categoryKey
           );
 
-          // Keep technical details only in console.log / developer logs
-          throw new Error("Can't reach JTEC Cloud right now. Check your internet and try again.");
+          const sanitizedErr = sanitizeSecretText(error.message, [config.anonKey]);
+          const lowerMsg = sanitizedErr.toLowerCase();
+          if (status === 401 || lowerMsg.includes('invalid api key') || lowerMsg.includes('jwt')) {
+            throw new Error(
+              `${categoryTitle} authentication failed (HTTP 401): verify ${
+                categoryKey === 'nasheed'
+                  ? 'VITE_SUPABASE_NASHEED_URL and VITE_SUPABASE_NASHEED_ANON_KEY'
+                  : 'the project URL and anon key'
+              } belong to the same Supabase project.`
+            );
+          }
+          if (status === 403 || error.code === '42501' || lowerMsg.includes('permission denied') || lowerMsg.includes('row-level security')) {
+            throw new Error(
+              `${categoryTitle} read denied (HTTP 403 / RLS): check public SELECT policy on "${tableName}".`
+            );
+          }
+          if (error.code === '42P01' || lowerMsg.includes('does not exist')) {
+            throw new Error(
+              `${categoryTitle} table "${tableName}" was not found (PostgreSQL 42P01).`
+            );
+          }
+          throw new Error(`Can't reach ${categoryTitle} catalog right now: ${sanitizedErr}`);
         }
 
         const batch = data || [];

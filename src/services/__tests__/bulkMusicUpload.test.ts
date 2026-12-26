@@ -9,11 +9,14 @@ import {
   touchAdminActivity,
 } from '../adminAuth';
 import {
+  SIGNED_STANDARD_UPLOAD_MAX_BYTES,
   SUPABASE_TUS_CHUNK_SIZE,
   SUPABASE_TUS_RETRY_DELAYS,
   buildUniqueStoragePath,
   deriveDirectStorageTusEndpoint,
   extractSupabaseProjectRef,
+  isExpiredOrInvalidUploadSignatureError,
+  shouldUseResumableUpload,
   verifySupabaseUploadProjectMatch,
 } from '../musicAdminCore';
 import { extractAudioMetadata } from '../id3Parser';
@@ -59,6 +62,7 @@ const { SupabaseService } = await import('../supabase');
 const {
   MusicAdminError,
   computeStableFileHash,
+  listProjectSongsAdmin,
   uploadSongAdmin,
   replaceSongAudioAdmin,
   replaceSongCoverAdmin,
@@ -318,7 +322,15 @@ describe('Bulk Music Upload, 6 MB TUS Protocol, Orphan Cleanup & Duplicate Preve
       parallelUploadUrls: null,
     };
 
-    const audioFile = new File([new Uint8Array(2048)], 'nasheed_track.mp3', { type: 'audio/mpeg' });
+    assert.equal(SIGNED_STANDARD_UPLOAD_MAX_BYTES, 6 * 1024 * 1024);
+    assert.equal(shouldUseResumableUpload(3 * 1024 * 1024), false);
+    assert.equal(shouldUseResumableUpload(6 * 1024 * 1024), false);
+    assert.equal(shouldUseResumableUpload(6 * 1024 * 1024 + 1), true);
+    assert.equal(isExpiredOrInvalidUploadSignatureError('Invalid or expired signature token'), true);
+    assert.equal(isExpiredOrInvalidUploadSignatureError('Network connection reset'), false);
+
+    // >6 MB file MUST use TUS resumable upload
+    const audioFile = new File([new Uint8Array(7 * 1024 * 1024)], 'nasheed_track.mp3', { type: 'audio/mpeg' });
 
     const edgeActions: string[] = [];
     const result = await uploadSongAdmin(
@@ -910,7 +922,7 @@ describe('Bulk Music Upload, 6 MB TUS Protocol, Orphan Cleanup & Duplicate Preve
       };
     };
 
-    const audioFile = new File([new Uint8Array(1024)], 'velvet.mp3', { type: 'audio/mpeg' });
+    const audioFile = new File([new Uint8Array(7 * 1024 * 1024)], 'velvet.mp3', { type: 'audio/mpeg' });
     const coverFile = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'cover.jpg', { type: 'image/jpeg' });
 
     // Single Love & Chill upload (audio + cover) uses JTEC Main URL, anonKey, and x-signature (no Bearer)
@@ -1009,5 +1021,287 @@ describe('Bulk Music Upload, 6 MB TUS Protocol, Orphan Cleanup & Duplicate Preve
       (err: any) => err instanceof MusicAdminError && /mismatch/i.test(err.message)
     );
     assert.equal(capturedEndpoints.length, 2, 'Mismatched ticket must never initiate a TUS upload');
+  });
+
+  test('9. 3 MB file uses signed standard upload (zero Bearer), expired signature requests one fresh ticket, and failed insert cleans up orphan without duplicate row', async () => {
+    const mainRef = 'jtecmainref999';
+    const mainUrl = `https://${mainRef}.supabase.co`;
+    const makeRefJwt = (ref: string) => {
+      const b64 = (obj: Record<string, unknown>) =>
+        Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+      return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ role: 'anon', ref })}.sig`;
+    };
+    const mainAnonKey = makeRefJwt(mainRef);
+    SupabaseService.getCategoryConfig = () => ({
+      url: mainUrl,
+      anonKey: mainAnonKey,
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+
+    let signedUploadAttempts = 0;
+    let tusInvocations = 0;
+    const uploadedPaths: string[] = [];
+    const cleanedPaths: string[] = [];
+    const insertedRows: Array<Record<string, any>> = [];
+    let failFirstInsert = true;
+
+    const anonStorageClient = {
+      storage: {
+        from: (bucket: string) => ({
+          uploadToSignedUrl: async (filePath: string, token: string, _file: File) => {
+            signedUploadAttempts += 1;
+            uploadedPaths.push(`${bucket}:${filePath}:${token}`);
+            if (signedUploadAttempts === 1) {
+              return { data: null, error: { message: 'Invalid JWT signature: token expired' } };
+            }
+            return { data: { path: filePath }, error: null };
+          },
+          getPublicUrl: (p: string) => ({
+            data: { publicUrl: `${mainUrl}/storage/v1/object/public/${bucket}/${p}` },
+          }),
+        }),
+      },
+    } as unknown as SupabaseClient;
+
+    SupabaseService.getClientForCategory = () => anonStorageClient;
+    const adminClient = makeMockAdminAndStorageClient();
+
+    let ticketSeq = 0;
+    const edgeFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (body.action === 'create-upload-url') {
+        ticketSeq += 1;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            signedUrl: `${mainUrl}/storage/v1/object/upload/sign/${body.bucket}/${body.path}?token=tok-${ticketSeq}`,
+            token: `tok-${ticketSeq}`,
+            path: body.path,
+            bucket: body.bucket,
+            publicUrl: `${mainUrl}/storage/v1/object/public/${body.bucket}/${body.path}`,
+            tusEndpoint: `https://${mainRef}.storage.supabase.co/storage/v1/upload/resumable`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (body.action === 'cleanup-upload') {
+        cleanedPaths.push(String(body.audioPath || ''));
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (body.action === 'insert-song') {
+        if (failFirstInsert) {
+          failFirstInsert = false;
+          return new Response(JSON.stringify({ error: 'temporary database timeout' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        insertedRows.push(body.song);
+        return new Response(
+          JSON.stringify({ ok: true, row: { id: 'song-3mb-1', ...body.song } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const tusFactory = () => {
+      tusInvocations += 1;
+      throw new Error('3 MB file must NOT invoke TUS resumable upload');
+    };
+
+    const file3Mb = new File([new Uint8Array(3 * 1024 * 1024)], 'three_mb_song.mp3', { type: 'audio/mpeg' });
+
+    // First attempt: signed upload attempt 1 fails with expired signature -> auto requests fresh ticket (tok-2) -> succeeds, then insert-song fails -> orphan cleanup runs
+    await assert.rejects(
+      () =>
+        uploadSongAdmin(
+          adminClient,
+          'love_chill',
+          {
+            audioFile: file3Mb,
+            coverFile: null,
+            title: 'Three MB Track',
+            artist: 'Artist',
+            album: 'Single',
+            genre: 'Chill',
+            duration: 180,
+            fixedAudioPath: 'tracks/fixed_3mb.mp3',
+          },
+          undefined,
+          { fetchImpl: edgeFetch, tusUploadFactory: tusFactory }
+        ),
+      /temporary database timeout/i
+    );
+
+    assert.equal(tusInvocations, 0, '3 MB file must use signed standard upload, not TUS');
+    assert.equal(signedUploadAttempts, 2, 'Expired signature must automatically retry once with a fresh ticket');
+    assert.equal(ticketSeq, 2);
+    assert.ok(uploadedPaths[0].endsWith(':tok-1'));
+    assert.ok(uploadedPaths[1].endsWith(':tok-2'));
+    assert.deepEqual(cleanedPaths, ['tracks/fixed_3mb.mp3']);
+    assert.equal(insertedRows.length, 0);
+
+    // Retry upload: succeeds with exactly one DB row
+    const saved = await uploadSongAdmin(
+      adminClient,
+      'love_chill',
+      {
+        audioFile: file3Mb,
+        coverFile: null,
+        title: 'Three MB Track',
+        artist: 'Artist',
+        album: 'Single',
+        genre: 'Chill',
+        duration: 180,
+        fixedAudioPath: 'tracks/fixed_3mb.mp3',
+      },
+      undefined,
+      { fetchImpl: edgeFetch, tusUploadFactory: tusFactory }
+    );
+    assert.equal(saved?.id, 'song-3mb-1');
+    assert.equal(insertedRows.length, 1);
+
+    // Expired TUS signature retry requests fresh ticket and skips dead previous upload URL (forceFresh)
+    const file7Mb = new File([new Uint8Array(7 * 1024 * 1024)], 'seven_mb_song.mp3', { type: 'audio/mpeg' });
+    let tusAttempt = 0;
+    let findPrevCalledCount = 0;
+    let capturedTokens: string[] = [];
+    const tusRetryFactory = (_f: File | Blob, opts: TusUploadOptions) => {
+      tusAttempt += 1;
+      capturedTokens.push(String((opts.headers as Record<string, string>)['x-signature'] || ''));
+      return {
+        findPreviousUploads: async () => {
+          findPrevCalledCount += 1;
+          return [];
+        },
+        resumeFromPreviousUpload: () => {},
+        start: () => {
+          if (tusAttempt === 1) {
+            opts.onError?.(new Error('403 Invalid or expired signature'));
+          } else {
+            opts.onSuccess?.({ lastResponse: {} as any });
+          }
+        },
+        abort: async () => {},
+      };
+    };
+
+    await uploadSongAdmin(
+      adminClient,
+      'love_chill',
+      {
+        audioFile: file7Mb,
+        coverFile: null,
+        title: 'Seven MB Track',
+        artist: 'Artist',
+        album: 'Single',
+        genre: 'Chill',
+        duration: 240,
+      },
+      undefined,
+      { fetchImpl: edgeFetch, tusUploadFactory: tusRetryFactory }
+    );
+    assert.equal(tusAttempt, 2, 'Expired TUS signature must retry once with fresh ticket');
+    assert.equal(findPrevCalledCount, 1, 'Fresh TUS retry must NOT reuse dead previous upload URL');
+    assert.notEqual(capturedTokens[0], capturedTokens[1]);
+  });
+
+  test('10. NASHEED catalog loading returns explicit missing-env diagnostic, rejects project mismatch, and normalizes server project URLs', async () => {
+    const adminClient = makeMockAdminAndStorageClient();
+
+    // Missing NASHEED frontend env vars -> explicit error naming exact env vars (never falls back to JTEC Main)
+    SupabaseService.getCategoryConfig = (cat) => {
+      if (cat === 'nasheed') {
+        return {
+          url: '',
+          anonKey: '',
+          bucket: 'music',
+          tableName: 'songs',
+          isConfigured: false,
+        };
+      }
+      return {
+        url: 'https://main-only.supabase.co',
+        anonKey: 'main-anon',
+        bucket: 'music',
+        tableName: 'songs',
+        isConfigured: true,
+      };
+    };
+
+    await assert.rejects(
+      () =>
+        listProjectSongsAdmin(adminClient, 'nasheed', {
+          fetchImpl: async () => new Response('Not Found', { status: 404 }),
+        }),
+      (err: any) =>
+        err instanceof MusicAdminError &&
+        err.code === 'project_unconfigured' &&
+        err.message.includes('VITE_SUPABASE_NASHEED_URL') &&
+        err.message.includes('VITE_SUPABASE_NASHEED_ANON_KEY')
+    );
+
+    // Server & frontend project mismatch is rejected cleanly
+    SupabaseService.getCategoryConfig = () => ({
+      url: 'https://nasheed-frontend-a.supabase.co',
+      anonKey: 'ns-anon',
+      bucket: 'music',
+      tableName: 'songs',
+      isConfigured: true,
+    });
+
+    await assert.rejects(
+      () =>
+        listProjectSongsAdmin(adminClient, 'nasheed', {
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                ok: true,
+                rows: [],
+                totalCount: 0,
+                projectUrl: 'https://nasheed-server-b.supabase.co',
+                musicBucket: 'music',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            ),
+        }),
+      (err: any) => err instanceof MusicAdminError && /mismatch/i.test(err.message)
+    );
+
+    // Matching NASHEED server project normalizes relative storage paths against NASHEED URL
+    const listRes = await listProjectSongsAdmin(adminClient, 'nasheed', {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            projectUrl: 'https://nasheed-frontend-a.supabase.co',
+            musicBucket: 'music',
+            artworkBucket: 'artwork',
+            totalCount: 1,
+            rows: [
+              {
+                id: 'ns-1',
+                title: 'Serene Dawn',
+                artist: 'Vocalist',
+                file_path: 'tracks/serene.mp3',
+                audio_url: '',
+                cover_url: '',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(listRes.songs.length, 1);
+    assert.equal(
+      listRes.songs[0].audio_url,
+      'https://nasheed-frontend-a.supabase.co/storage/v1/object/public/music/tracks/serene.mp3'
+    );
   });
 });

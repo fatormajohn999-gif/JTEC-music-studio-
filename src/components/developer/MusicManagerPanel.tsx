@@ -990,10 +990,10 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
             : 0;
 
         return (
-          <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl my-auto">
+          <div className="fixed inset-0 z-[70] bg-slate-950/90 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[env(safe-area-inset-bottom)] overflow-hidden">
+            <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl w-full max-w-3xl max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-0.5rem)] sm:max-h-[90dvh] flex flex-col shadow-2xl overflow-hidden min-h-0">
               {/* Modal Header */}
-              <div className="flex items-center justify-between gap-3 p-4 sm:p-6 border-b border-slate-800 shrink-0">
+              <div className="flex items-start justify-between gap-3 p-4 sm:p-5 border-b border-slate-800 shrink-0">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2 mb-1">
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold uppercase tracking-wider">
@@ -1001,12 +1001,12 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
                       <span>Target Locked: {uploadTargetMeta?.title || uploadTargetCategory}</span>
                     </span>
                     <span className="text-[11px] font-mono text-slate-400">
-                      6 MB TUS Resumable · Sequential
+                      Signed ≤6 MB · TUS &gt;6 MB · Sequential
                     </span>
                   </div>
                   <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
                     <Upload className="w-5 h-5 text-cyan-400 shrink-0" />
-                    <span>Upload Music to {uploadTargetMeta?.title || uploadTargetCategory}</span>
+                    <span className="truncate">Upload Music to {uploadTargetMeta?.title || uploadTargetCategory}</span>
                   </h3>
                 </div>
 
@@ -1014,7 +1014,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
                   type="button"
                   disabled={isBatchUploading}
                   onClick={handleCloseUploadModal}
-                  className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                  className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer shrink-0"
                   title={isBatchUploading ? 'Cancel active upload batch before closing' : 'Close'}
                 >
                   <X className="w-5 h-5" />
@@ -1022,7 +1022,7 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
               </div>
 
               {/* Scrollable Queue Body */}
-              <div className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1">
+              <div className="p-4 sm:p-5 space-y-4 overflow-y-auto overscroll-contain flex-1 min-h-0">
                 {/* Multi-file Audio Dropzone / Picker */}
                 <div className="space-y-2">
                   <div
@@ -1145,8 +1145,8 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
                               className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl object-cover border border-slate-700 bg-slate-950 shrink-0"
                             />
                             <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="text-xs font-mono text-slate-400 truncate max-w-[260px]" title={item.file.name}>
+                              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                                <span className="text-xs font-mono text-slate-400 truncate flex-1 min-w-0" title={item.file.name}>
                                   #{idx + 1} · {item.file.name}
                                 </span>
                                 <div className="flex items-center gap-2 shrink-0">
@@ -1296,14 +1296,14 @@ export const MusicManagerPanel: React.FC<MusicManagerPanelProps> = ({ adminClien
               </div>
 
               {/* Modal Footer Controls */}
-              <div className="p-4 sm:p-6 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="p-4 sm:p-5 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-slate-800 bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
                 <div className="text-xs text-slate-400">
                   {totalCount === 0
                     ? 'Select files above to build your upload queue.'
                     : `${pendingCount} ready · ${completedCount} done · ${retryableCount} retryable`}
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-2.5">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   {isBatchUploading ? (
                     <button
                       type="button"

@@ -29,13 +29,22 @@ import {
 
 export type LibraryCoverFilter = 'all' | 'missing' | 'fallback' | 'invalid' | 'real';
 
+export interface SongArtworkJobFeedback {
+  status: 'queued' | 'generating' | 'completed' | 'retry_wait' | 'failed';
+  message: string;
+  coverUrl?: string | null;
+}
+
 interface ArtworkLibraryBrowserProps {
   songs: CloudSong[];
   activeCategory: CloudCategoryKey;
   catalogLabel: string;
   isLoadingSongs: boolean;
   loadProgress: { loaded: number; total: number | null } | null;
+  catalogError?: string | null;
+  onRetryLoadCatalog?: () => void;
   queueingSongId: string | null;
+  songJobStatusById?: Record<string, SongArtworkJobFeedback>;
   characterHint: string;
   onCharacterHintChange: (hint: string) => void;
   onGenerateOrRegenerate: (
@@ -92,7 +101,10 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
   catalogLabel,
   isLoadingSongs,
   loadProgress,
+  catalogError,
+  onRetryLoadCatalog,
   queueingSongId,
+  songJobStatusById,
   characterHint,
   onCharacterHintChange,
   onGenerateOrRegenerate,
@@ -318,6 +330,29 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
             </div>
           ))}
         </div>
+      ) : catalogError && songs.length === 0 ? (
+        <div
+          role="alert"
+          className="p-6 text-center rounded-xl bg-rose-950/35 border border-rose-500/40 text-xs text-rose-100 space-y-3"
+        >
+          <AlertTriangle className="w-7 h-7 text-rose-400 mx-auto" />
+          <p className="font-semibold text-sm text-white">
+            Unable to load {catalogLabel} catalog
+          </p>
+          <p className="text-rose-200/90 max-w-xl mx-auto break-words">
+            {catalogError}
+          </p>
+          {onRetryLoadCatalog && (
+            <button
+              type="button"
+              onClick={onRetryLoadCatalog}
+              className="min-h-[38px] px-4 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-xs font-semibold text-rose-100 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Retry Loading {catalogLabel}</span>
+            </button>
+          )}
+        </div>
       ) : pageItems.length === 0 ? (
         <div className="p-8 text-center rounded-lg bg-slate-950 border border-dashed border-slate-800 text-xs text-slate-400 space-y-1.5">
           <Music className="w-7 h-7 text-slate-600 mx-auto" />
@@ -335,7 +370,16 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
           {pageItems.map(({ song, cover }) => {
             const badge = getCoverBadge(cover.status);
             const displayUrl = cover.validCoverUrl || cover.rawArtworkUrl || cover.rawCoverUrl || null;
-            const isQueueing = queueingSongId === song.id;
+            const jobStatus = songJobStatusById?.[song.id];
+            const isQueueing = queueingSongId === song.id || jobStatus?.status === 'generating';
+            const jobTone =
+              jobStatus?.status === 'completed'
+                ? 'bg-emerald-950/75 border-emerald-500/40 text-emerald-200'
+                : jobStatus?.status === 'failed'
+                ? 'bg-rose-950/75 border-rose-500/40 text-rose-200'
+                : jobStatus?.status === 'retry_wait'
+                ? 'bg-amber-950/75 border-amber-500/40 text-amber-200'
+                : 'bg-cyan-950/75 border-cyan-500/40 text-cyan-200';
 
             return (
               <div
@@ -390,6 +434,14 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
                     )}
                   </button>
 
+                  {jobStatus && (
+                    <p
+                      className={`px-2 py-1 rounded border text-[10px] leading-snug break-words ${jobTone}`}
+                    >
+                      {jobStatus.message}
+                    </p>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => void handleTriggerGeneration(song, false)}
@@ -402,14 +454,18 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
                   >
                     {isQueueing ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    ) : cover.hasValidCover ? (
+                    ) : cover.hasValidCover || jobStatus?.status === 'failed' || jobStatus?.status === 'retry_wait' ? (
                       <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                     ) : (
                       <Sparkles className="w-3.5 h-3.5 shrink-0" />
                     )}
                     <span className="truncate">
                       {isQueueing
-                        ? 'Queueing...'
+                        ? jobStatus?.status === 'generating'
+                          ? 'Generating...'
+                          : 'Processing...'
+                        : jobStatus?.status === 'failed' || jobStatus?.status === 'retry_wait'
+                        ? 'Retry Cover'
                         : cover.hasValidCover
                         ? 'Regenerate Cover'
                         : 'Generate Cover'}
@@ -460,7 +516,8 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
           detailCoverCheck.rawArtworkUrl ||
           detailCoverCheck.rawCoverUrl ||
           null;
-        const isQueueing = queueingSongId === detailSong.id;
+        const detailJobStatus = songJobStatusById?.[detailSong.id];
+        const isQueueing = queueingSongId === detailSong.id || detailJobStatus?.status === 'generating';
 
         return (
           <div
@@ -608,6 +665,22 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
                 </p>
               )}
 
+              {detailJobStatus && (
+                <div
+                  className={`p-2.5 rounded-lg border text-xs break-words ${
+                    detailJobStatus.status === 'completed'
+                      ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200'
+                      : detailJobStatus.status === 'failed'
+                      ? 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+                      : detailJobStatus.status === 'retry_wait'
+                      ? 'bg-amber-950/50 border-amber-500/40 text-amber-200'
+                      : 'bg-cyan-950/50 border-cyan-500/40 text-cyan-200'
+                  }`}
+                >
+                  {detailJobStatus.message}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
                 <button
                   type="button"
@@ -624,14 +697,18 @@ export const ArtworkLibraryBrowser: React.FC<ArtworkLibraryBrowserProps> = ({
                 >
                   {isQueueing ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : detailCoverCheck.hasValidCover ? (
+                  ) : detailCoverCheck.hasValidCover || detailJobStatus?.status === 'failed' || detailJobStatus?.status === 'retry_wait' ? (
                     <RotateCcw className="w-3.5 h-3.5" />
                   ) : (
                     <Sparkles className="w-3.5 h-3.5" />
                   )}
                   <span>
                     {isQueueing
-                      ? 'Queueing...'
+                      ? detailJobStatus?.status === 'generating'
+                        ? 'Generating...'
+                        : 'Processing...'
+                      : detailJobStatus?.status === 'failed' || detailJobStatus?.status === 'retry_wait'
+                      ? 'Retry Cover'
                       : detailCoverCheck.hasValidCover
                       ? 'Regenerate Cover (Safe)'
                       : 'Generate Cover'}

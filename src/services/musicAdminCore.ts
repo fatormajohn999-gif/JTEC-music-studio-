@@ -31,8 +31,28 @@ export function assertManagedCatalogTarget(value: unknown): ManagedCatalogTarget
   );
 }
 
+export const SIGNED_STANDARD_UPLOAD_MAX_BYTES = 6 * 1024 * 1024; // Files <= 6 MB use signed standard upload; > 6 MB use TUS resumable
 export const SUPABASE_TUS_CHUNK_SIZE = 6 * 1024 * 1024; // Required 6 MB chunk size for Supabase Storage TUS
 export const SUPABASE_TUS_RETRY_DELAYS = [0, 3000, 5000, 10000, 20000] as const;
+
+export function shouldUseResumableUpload(fileSizeBytes: number): boolean {
+  return Number(fileSizeBytes) > SIGNED_STANDARD_UPLOAD_MAX_BYTES;
+}
+
+export function isExpiredOrInvalidUploadSignatureError(errorMessage: string | null | undefined): boolean {
+  const lower = String(errorMessage || '').toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes('signature') ||
+    lower.includes('expired') ||
+    lower.includes('invalid jwt') ||
+    lower.includes('invalid token') ||
+    lower.includes('unauthorized') ||
+    lower.includes('response code: 401') ||
+    lower.includes('response code: 403') ||
+    /\b(401|403)\b/.test(lower)
+  );
+}
 
 let uniquePathCounter = 0;
 

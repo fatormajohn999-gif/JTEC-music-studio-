@@ -1010,4 +1010,137 @@ describe('music-admin Edge Function — Love & Chill JTEC Main Ownership & Afrob
     assert.equal(meta.applied, true);
     assert.equal(meta.autoApplied, true);
   });
+
+  test('9. End-to-end NASHEED catalog loading, retry_wait resumption via jobId, lastJob summaries, and failure notifications', async () => {
+    const mainUrl = 'https://jtec-main-live.supabase.co';
+    const nasheedUrl = 'https://nasheed-isolated.supabase.co';
+    const state = makeBaseState(mainUrl);
+    const runtime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+        MUSIC_ADMIN_NASHEED_URL: nasheedUrl,
+        MUSIC_ADMIN_NASHEED_KEY: 'nasheed-service-role',
+      },
+      state
+    );
+
+    // a) list-songs returns projectUrl & bucket metadata for NASHEED, LOVE & CHILL, and JTEC Main
+    const nsList = await invokeEdge(runtime.handler, { action: 'list-songs', targetProject: 'nasheed' });
+    assert.equal(nsList.status, 200);
+    assert.equal(nsList.json.rows.length, 1);
+    assert.equal(nsList.json.projectUrl, nasheedUrl);
+    assert.equal(nsList.json.musicBucket, 'music');
+    assert.equal(nsList.json.artworkBucket, 'artwork');
+
+    const lcList = await invokeEdge(runtime.handler, { action: 'list-songs', targetProject: 'love_chill' });
+    assert.equal(lcList.status, 200);
+    assert.equal(lcList.json.projectUrl, mainUrl);
+
+    const jmList = await invokeEdge(runtime.handler, { action: 'list-songs', targetProject: 'jtec_main' });
+    assert.equal(jmList.status, 200);
+    assert.equal(jmList.json.projectUrl, mainUrl);
+
+    // b) JTEC Party is strictly rejected
+    const partyRes = await invokeEdge(runtime.handler, { action: 'list-songs', targetProject: 'jtec_party' });
+    assert.equal(partyRes.status, 403);
+
+    // c) Missing NASHEED env vars return 503 PROJECT_NOT_CONFIGURED (never falls back to JTEC Main)
+    const unconfRuntime = loadMusicAdminEdgeRuntime(
+      {
+        MUSIC_ADMIN_MAIN_URL: mainUrl,
+        MUSIC_ADMIN_MAIN_KEY: 'main-service-role',
+      },
+      makeBaseState(mainUrl)
+    );
+    const nsUnconf = await invokeEdge(unconfRuntime.handler, { action: 'list-songs', targetProject: 'nasheed' });
+    assert.equal(nsUnconf.status, 503);
+    assert.equal(nsUnconf.json.code, 'PROJECT_NOT_CONFIGURED');
+    assert.match(String(nsUnconf.json.error || ''), /NASHEED/i);
+
+    // d) retry_wait job with future next_retry_at resumes immediately when jobId + forceRunRetryWait are passed
+    state.artworkJobs.push({
+      id: 'job-retry-now',
+      target_project: 'love_chill',
+      song_id: 'lc-song-1',
+      song_title: 'Midnight Velvet',
+      song_artist: 'Luna Ray',
+      status: 'retry_wait',
+      attempts: 1,
+      max_attempts: 5,
+      next_retry_at: new Date(Date.now() + 3600_000).toISOString(),
+      error_message: 'Previous timeout',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    const procRetry = await invokeEdge(runtime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      targetProject: 'love_chill',
+      jobId: 'job-retry-now',
+      forceRunRetryWait: true,
+    });
+    assert.equal(procRetry.status, 200);
+    assert.equal(procRetry.json.processed, 1);
+    assert.equal(procRetry.json.completed, 1);
+    assert.equal(procRetry.json.lastJob?.id, 'job-retry-now');
+    assert.equal(procRetry.json.lastJob?.status, 'completed');
+    assert.equal(procRetry.json.lastJob?.applied, true);
+    assert.ok(procRetry.json.lastJob?.generated_cover_url?.startsWith(`${mainUrl}/storage/v1/object/public/artwork/`));
+
+    // e) Regenerating song with real existing cover stages candidate and preserves original cover
+    const originalCover = `${mainUrl}/storage/v1/object/public/artwork/covers/existing.jpg`;
+    const enqStaged = await invokeEdge(runtime.handler, {
+      action: 'enqueue-artwork-job',
+      targetProject: 'love_chill',
+      songId: 'lc-song-2',
+      forceRegenerate: true,
+    });
+    assert.equal(enqStaged.status, 200);
+    const procStaged = await invokeEdge(runtime.handler, {
+      action: 'process-artwork-queue',
+      batchSize: 1,
+      targetProject: 'love_chill',
+      jobId: enqStaged.json.job.id,
+      forceRunRetryWait: true,
+    });
+    assert.equal(procStaged.status, 200);
+    assert.equal(procStaged.json.lastJob?.status, 'completed');
+    assert.equal(procStaged.json.lastJob?.staged_for_review, true);
+    assert.equal(procStaged.json.lastJob?.applied, false);
+    assert.equal(procStaged.json.lastJob?.review_status, 'pending_review');
+    assert.equal(
+      state.songsByProjectUrl[mainUrl].find((s) => s.id === 'lc-song-2')!.cover_url,
+      originalCover
+    );
+
+    // f) Failure emits safe lastError + lastJob + failure notification when max_attempts reached
+    const failState = makeBaseState(mainUrl);
+    failState.songsByProjectUrl[mainUrl] = failState.songsByProjectUrl[mainUrl].filter((s) => s.id !== 'lc-song-1');
+    failState.artworkJobs.push({
+      id: 'job-will-fail',
+      target_project: 'love_chill',
+      song_id: 'missing-song-999',
+      song_title: 'Missing Song',
+      status: 'pending',
+      attempts: 4,
+      max_attempts: 5,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    const procFail = await invokeEdge(
+      loadMusicAdminEdgeRuntime(
+        { MUSIC_ADMIN_MAIN_URL: mainUrl, MUSIC_ADMIN_MAIN_KEY: 'main-service-role' },
+        failState
+      ).handler,
+      { action: 'process-artwork-queue', batchSize: 1, jobId: 'job-will-fail', forceRunRetryWait: true }
+    );
+    assert.equal(procFail.status, 200);
+    assert.equal(procFail.json.failed, 1);
+    assert.equal(procFail.json.lastJob?.status, 'failed');
+    assert.ok(procFail.json.lastError);
+    const failNotifs = String(failState.artworkSettingsById.notifications_log?.cloudflare_last_error || '');
+    assert.ok(failNotifs.includes('failed'), 'Failure notification should be persisted');
+  });
 });
