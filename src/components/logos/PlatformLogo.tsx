@@ -41,4 +41,5 @@ export const PlatformLogo: React.FC<PlatformLogoProps> = ({ platform, ...props }
 };
 
 export { AndroidApkLogo, WebsiteLogo, PwaLogo };
+export { JtecMusicLogo, type JtecMusicLogoProps } from './JtecMusicLogo';
 export type { BrandLogoProps };

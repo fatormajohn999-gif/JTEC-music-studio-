@@ -31,14 +31,14 @@ export const StartupScreen: React.FC<StartupScreenProps> = ({ onComplete }) => {
       }`}
       aria-hidden="true"
     >
-      {/* Ambient background glow */}
-      <div className="absolute w-72 h-72 rounded-full bg-gradient-to-tr from-cyan-500/20 via-purple-600/25 to-pink-500/20 blur-3xl" />
+      {/* Ambient background glow matching logo lighting */}
+      <div className="absolute w-72 h-72 rounded-full bg-gradient-to-tr from-amber-500/15 via-purple-600/25 to-blue-500/20 blur-3xl" />
 
-      {/* Rotating and pulsing neon ring around platform SVG logo */}
+      {/* Pure-SVG 3D JTEC Music app icon */}
       <div className="relative flex items-center justify-center mb-6">
-        <div className="absolute -inset-4 rounded-3xl bg-gradient-to-tr from-cyan-400 via-purple-500 to-pink-500 opacity-60 blur-md animate-pulse" />
-        <div className="relative w-32 h-32 rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl shadow-cyan-500/40 bg-[#080C17] flex items-center justify-center p-2">
-          <PlatformLogo iconOnly withBackground={false} className="w-full h-full" />
+        <div className="absolute -inset-3 rounded-[34px] bg-gradient-to-tr from-amber-500/25 via-purple-600/35 to-blue-500/25 opacity-75 blur-xl" />
+        <div className="relative w-36 h-36 flex items-center justify-center">
+          <PlatformLogo iconOnly withBackground className="w-full h-full drop-shadow-2xl" />
         </div>
       </div>
 
